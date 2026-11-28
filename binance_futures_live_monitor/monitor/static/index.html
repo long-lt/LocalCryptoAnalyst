@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Binance Futures Live Monitor</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1020;--panel:#121a2d;--panel2:#18233a;--line:#26334e;--text:#e7edf8;--muted:#8ea0bd;--green:#22c58b;--red:#ff647c;--yellow:#f5bd4f;--blue:#72a7ff}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 20% -10%,#1b2c4d 0,transparent 38%),var(--bg);color:var(--text);font:14px/1.45 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+.wrap{max-width:1500px;margin:auto;padding:24px}.top{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:22px}.brand h1{font-size:22px;margin:0 0 4px}.sub{color:var(--muted);font-size:12px}.actions{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
+button,.btn{border:1px solid var(--line);background:var(--panel2);color:var(--text);padding:9px 13px;border-radius:9px;text-decoration:none;cursor:pointer;font-size:12px}
+.status{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:99px;padding:7px 11px;color:var(--muted);font-size:12px}.dot{width:7px;height:7px;border-radius:50%;background:var(--yellow)}.ok .dot{background:var(--green);box-shadow:0 0 10px #22c58b88}.bad .dot{background:var(--red)}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px}.panel{background:linear-gradient(145deg,#151f35,#10182a);border:1px solid var(--line);border-radius:14px;padding:15px;min-width:0}.metric-label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}.metric{font-size:25px;font-weight:700;margin:7px 0 2px;font-variant-numeric:tabular-nums}.hint{font-size:11px;color:var(--muted)}.majors{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:12px}.coin{padding:16px}.coin-head{display:flex;justify-content:space-between;color:var(--muted);font-size:12px}.price{font-size:25px;font-weight:700;margin:8px 0 2px;font-variant-numeric:tabular-nums}.positive{color:var(--green)}.negative{color:var(--red)}
+.section{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:22px 0 10px}.section h2{font-size:15px;margin:0}.tools{display:flex;gap:8px;align-items:center}.tools input{background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:9px 11px;min-width:220px;outline:none}
+.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel)}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:right;padding:10px 13px;border-bottom:1px solid #24304a;font-variant-numeric:tabular-nums}th{color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.06em;position:sticky;top:0;background:#151f35;cursor:pointer}td:first-child,th:first-child{text-align:left}td:first-child{font-weight:650}tr:last-child td{border-bottom:0}tbody tr:hover{background:#1a2740}.small{font-size:11px;color:var(--muted)}.foot{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-size:11px;margin-top:10px}.depth-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.depth-item{display:flex;justify-content:space-between;gap:10px;font-size:12px;padding:8px 0;border-bottom:1px solid #26334e}.warn{color:var(--yellow)}.error{color:var(--red)}@media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}.majors{grid-template-columns:1fr}.depth-grid{grid-template-columns:1fr}.top{align-items:flex-start;flex-direction:column}}@media(max-width:520px){.wrap{padding:14px}.grid{grid-template-columns:repeat(2,1fr)}.metric{font-size:21px}.tools{width:100%}.tools input{min-width:0;width:100%}.section{align-items:flex-start;flex-direction:column}}
+</style>
+</head>
+<body><div class="wrap">
+<header class="top">
+ <div class="brand"><h1>Binance Futures <span style="color:var(--blue)">Live Monitor</span></h1><div class="sub">USDⓈ-M · Public market data · Local dashboard</div></div>
+ <div class="actions"><span id="conn" class="status"><i class="dot"></i><span>Connecting…</span></span><a class="btn" href="/download/latest">Download CSV</a></div>
+</header>
+<div class="grid">
+ <div class="panel"><div class="metric-label">Market WebSocket</div><div class="metric" id="marketStatus">—</div><div class="hint" id="marketHint">!ticker@arr + !markPrice@arr@1s</div></div>
+ <div class="panel"><div class="metric-label">Uptime</div><div class="metric" id="uptime">00:00:00</div><div class="hint">Since monitor process started</div></div>
+ <div class="panel"><div class="metric-label">Symbols tracked</div><div class="metric" id="symbols">0</div><div class="hint">USDT-M tickers received so far</div></div>
+ <div class="panel"><div class="metric-label">Reconnects</div><div class="metric" id="reconnects">0</div><div class="hint">Market stream + depth streams</div></div>
+</div>
+<div class="grid">
+ <div class="panel"><div class="metric-label">Event latency P50</div><div class="metric" id="p50">—</div><div class="hint">Receive time minus Binance event time</div></div>
+ <div class="panel"><div class="metric-label">Event latency P95</div><div class="metric" id="p95">—</div><div class="hint">Rolling window</div></div>
+ <div class="panel"><div class="metric-label">Event latency P99</div><div class="metric" id="p99">—</div><div class="hint">Rolling window</div></div>
+ <div class="panel"><div class="metric-label">WebSocket ping RTT</div><div class="metric" id="rtt">—</div><div class="hint">Application ping/pong round trip</div></div>
+</div>
+<div class="majors">
+ <div class="panel coin"><div class="coin-head"><b>BTCUSDT</b><span id="btcChange">—</span></div><div class="price" id="btcPrice">—</div><div class="hint" id="btcMark">Mark —</div></div>
+ <div class="panel coin"><div class="coin-head"><b>ETHUSDT</b><span id="ethChange">—</span></div><div class="price" id="ethPrice">—</div><div class="hint" id="ethMark">Mark —</div></div>
+ <div class="panel coin"><div class="coin-head"><b>BNBUSDT</b><span id="bnbChange">—</span></div><div class="price" id="bnbPrice">—</div><div class="hint" id="bnbMark">Mark —</div></div>
+</div>
+<div class="section"><h2>Depth sequence monitor</h2><span class="small">Depth diff streams: BTC / ETH / BNB · 100 ms</span></div>
+<div class="panel"><div class="depth-grid" id="depthGrid"></div><div class="hint" style="margin-top:10px">Sequence continuity is checked using Binance Futures pu / u update IDs. This is not an exchange-wide packet-loss measurement.</div></div>
+<div class="section"><h2>All USDT-M Futures symbols</h2><div class="tools"><input id="search" placeholder="Search symbol…" autocomplete="off"><span class="small" id="shown">0 rows</span></div></div>
+<div class="table-wrap"><table><thead><tr><th data-sort="symbol">Symbol</th><th data-sort="last_price">Last price</th><th data-sort="price_change_pct">24h %</th><th data-sort="mark_price">Mark price</th><th data-sort="funding_rate">Funding</th><th data-sort="quote_volume">Quote volume</th><th data-sort="ticker_lag_ms">Ticker lag</th></tr></thead><tbody id="rows"><tr><td colspan="7" style="text-align:center;color:var(--muted);padding:30px">Waiting for Binance market data…</td></tr></tbody></table></div>
+<div class="foot"><span id="updated">Waiting for first event</span><span id="csvRows">CSV rows: 0</span></div>
+<div class="hint" style="margin-top:18px">Note: !ticker@arr emits changed symbols only. A symbol absent from a message is not treated as packet loss. Event latency uses local wall clock; synchronize macOS time for meaningful values. CSV files are written under ./logs/.</div>
+</div>
+<script>
+const symbols = new Map(); let sortKey="quote_volume", sortDesc=true, socket, lastUpdate=0, stats={};
+const fmt=(v,d=4)=>{if(v===undefined||v===null||v==="")return "—";let n=Number(v);return Number.isFinite(n)?n.toLocaleString("en-US",{maximumFractionDigits:d}):String(v)};
+const pct=(v)=>{if(v===undefined)return "—";let n=Number(v);return (n>=0?"+":"")+n.toFixed(2)+"%";};
+const lag=(v)=>v===undefined?"—":fmt(v,1)+" ms";
+function mergeItems(items,field){for(const x of items||[]){const old=symbols.get(x.symbol)||{symbol:x.symbol};symbols.set(x.symbol,{...old,...x});}lastUpdate=Date.now();render();}
+function render(){
+ const q=document.getElementById("search").value.trim().toUpperCase();
+ const arr=[...symbols.values()].filter(x=>x.symbol.includes(q));
+ arr.sort((a,b)=>{let av=a[sortKey],bv=b[sortKey];if(sortKey==="symbol")return sortDesc?String(bv||"").localeCompare(String(av||"")):String(av||"").localeCompare(String(bv||""));av=Number(av)||0;bv=Number(bv)||0;return sortDesc?bv-av:av-bv;});
+ const body=document.getElementById("rows");
+ body.innerHTML=arr.slice(0,1000).map(x=>`<tr><td>${x.symbol}</td><td>${fmt(x.last_price,8)}</td><td class="${Number(x.price_change_pct)>=0?'positive':'negative'}">${pct(x.price_change_pct)}</td><td>${fmt(x.mark_price,8)}</td><td>${x.funding_rate===undefined?'—':(Number(x.funding_rate)*100).toFixed(4)+'%'}</td><td>${fmt(x.quote_volume,0)}</td><td>${lag(x.ticker_lag_ms)}</td></tr>`).join("")||'<tr><td colspan="7" style="text-align:center;padding:24px">No matching symbols</td></tr>';
+ document.getElementById("shown").textContent=`${arr.length.toLocaleString()} rows`;
+ for(const s of ["BTC","ETH","BNB"]){const x=symbols.get(s+"USDT")||{};document.getElementById(s.toLowerCase()+"Price").textContent=fmt(x.last_price,8);const c=document.getElementById(s.toLowerCase()+"Change");c.textContent=pct(x.price_change_pct);c.className=Number(x.price_change_pct)>=0?"positive":"negative";document.getElementById(s.toLowerCase()+"Mark").textContent="Mark "+fmt(x.mark_price,8)+" · Funding "+(x.funding_rate===undefined?"—":(Number(x.funding_rate)*100).toFixed(4)+"%");}
+ document.getElementById("updated").textContent="Last UI update: "+new Date().toLocaleTimeString();
+}
+function updateStats(s){
+ stats=s||stats; const connected=!!stats.market_connected;
+ document.getElementById("conn").className="status "+(connected?"ok":"bad");
+ document.querySelector("#conn span").textContent=connected?"Market connected":"Market disconnected";
+ document.getElementById("marketStatus").textContent=connected?"CONNECTED":"OFFLINE";
+ document.getElementById("marketStatus").className="metric "+(connected?"positive":"negative");
+ document.getElementById("uptime").textContent=duration(stats.uptime_seconds||0);
+ document.getElementById("symbols").textContent=(stats.symbols_count||symbols.size).toLocaleString();
+ const rec=(stats.market_reconnects||0)+Object.values(stats.depth_reconnects||{}).reduce((a,b)=>a+(b||0),0);
+ document.getElementById("reconnects").textContent=rec;
+ document.getElementById("p50").textContent=latency(stats.latency?.p50);
+ document.getElementById("p95").textContent=latency(stats.latency?.p95);
+ document.getElementById("p99").textContent=latency(stats.latency?.p99);
+ document.getElementById("rtt").textContent=latency(stats.ping_rtt_ms);
+ document.getElementById("csvRows").textContent="CSV rows: "+(stats.csv_rows||0).toLocaleString();
+ renderDepth(stats);
+}
+function latency(v){return v===null||v===undefined?"—":fmt(v,2)+" ms";}
+function duration(s){s=Math.max(0,Math.floor(s));let h=Math.floor(s/3600),m=Math.floor(s%3600/60),z=s%60;return [h,m,z].map(x=>String(x).padStart(2,"0")).join(":");}
+function renderDepth(s){const names=s.depth_symbols||["BTCUSDT","ETHUSDT","BNBUSDT"];document.getElementById("depthGrid").innerHTML=names.map(sym=>{let ok=s.depth_connected?.[sym],gap=s.depth_gaps?.[sym]||0,rec=s.depth_reconnects?.[sym]||0,msg=s.depth_messages?.[sym]||0;return `<div class="depth-item"><b>${sym}</b><span class="${gap?'warn':''}">${ok?'LIVE':'OFFLINE'} · gaps ${gap} · reconnect ${rec} · msgs ${msg}</span></div>`}).join("");}
+function connect(){const proto=location.protocol==="https:"?"wss":"ws";socket=new WebSocket(`${proto}://${location.host}/ws`);socket.onopen=()=>{};socket.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch{return}if(m.type==="snapshot"){mergeItems(m.symbols);updateStats(m.stats)}else if(m.type==="ticker_batch"){mergeItems(m.items)}else if(m.type==="mark_batch"){mergeItems(m.items)}else if(m.type==="status"){updateStats(m.stats)}else if(m.type==="depth_gap"){updateStats(stats);renderDepth({...stats,depth_gaps:{...stats.depth_gaps,[m.symbol]:m.count}})}else if(m.type==="depth_status"){stats.depth_messages={...(stats.depth_messages||{}),[m.symbol]:m.messages};stats.depth_gaps={...(stats.depth_gaps||{}),[m.symbol]:m.sequence_gaps};renderDepth(stats)}};socket.onclose=()=>{document.getElementById("conn").className="status bad";document.querySelector("#conn span").textContent="Dashboard reconnecting";setTimeout(connect,2000)};socket.onerror=()=>socket.close();}
+document.getElementById("search").addEventListener("input",render);
+document.querySelectorAll("th[data-sort]").forEach(th=>th.addEventListener("click",()=>{let k=th.dataset.sort;if(sortKey===k)sortDesc=!sortDesc;else{sortKey=k;sortDesc=k!=="symbol"}render()}));
+async function refreshStats(){try{let r=await fetch("/api/health");let d=await r.json();updateStats(d.stats)}catch{}}
+connect();setInterval(refreshStats,3000);setInterval(()=>{if(Date.now()-lastUpdate>5000)document.getElementById("updated").textContent="No market event in last 5s";},2000);
+</script></body></html>

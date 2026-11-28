@@ -1,0 +1,471 @@
+import json
+import sqlite3
+import time
+import zlib
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+
+def _pack(payload):
+    raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return zlib.compress(raw, level=6)
+
+
+def _unpack(raw):
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return json.loads(zlib.decompress(raw).decode("utf-8"))
+    return json.loads(raw)
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connection() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS records (
+                    id TEXT PRIMARY KEY, kind TEXT NOT NULL, symbol TEXT NOT NULL,
+                    created_at INTEGER NOT NULL, payload TEXT NOT NULL, decision TEXT
+                );
+                CREATE INDEX IF NOT EXISTS record_history
+                ON records(kind, created_at DESC, id DESC);
+                CREATE TABLE IF NOT EXISTS agent_turns (
+                    id INTEGER PRIMARY KEY, session TEXT NOT NULL, symbol TEXT NOT NULL, source TEXT NOT NULL,
+                    model TEXT NOT NULL, provider TEXT NOT NULL, role TEXT NOT NULL, started_at INTEGER NOT NULL,
+                    elapsed_ms INTEGER NOT NULL, success INTEGER NOT NULL, transcript BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS local_settings (
+                    id INTEGER PRIMARY KEY CHECK(id = 1), payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS skill_flags (
+                    name TEXT PRIMARY KEY, enabled INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS telegram_subscribers (
+                    chat_id TEXT PRIMARY KEY,
+                    chat_type TEXT NOT NULL DEFAULT 'private',
+                    username TEXT NOT NULL DEFAULT '',
+                    display_name TEXT NOT NULL DEFAULT '',
+                    active INTEGER NOT NULL DEFAULT 1,
+                    subscribed_at INTEGER NOT NULL,
+                    last_seen_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS telegram_state (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    last_update_id INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS trader_account (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    initial_capital REAL NOT NULL,
+                    cash REAL NOT NULL,
+                    risk_pct REAL NOT NULL DEFAULT 1.0,
+                    leverage REAL NOT NULL DEFAULT 1.0,
+                    fee_bps REAL NOT NULL DEFAULT 5.0,
+                    auto_trade INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS trader_positions (
+                    id TEXT PRIMARY KEY,
+                    analysis_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    entry REAL NOT NULL,
+                    stop REAL NOT NULL,
+                    target REAL NOT NULL,
+                    quantity REAL NOT NULL,
+                    margin REAL NOT NULL,
+                    leverage REAL NOT NULL,
+                    entry_fee REAL NOT NULL,
+                    exit_price REAL,
+                    exit_fee REAL,
+                    realized_pnl REAL,
+                    close_reason TEXT,
+                    opened_at INTEGER NOT NULL,
+                    closed_at INTEGER,
+                    confirmation_at INTEGER,
+                    confirmation_close REAL,
+                    risk_reward REAL,
+                    mark_event_at INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS trader_positions_status
+                ON trader_positions(status, opened_at DESC);
+                CREATE TABLE IF NOT EXISTS process_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at INTEGER NOT NULL,
+                    symbol TEXT NOT NULL DEFAULT '',
+                    stage TEXT NOT NULL,
+                    level TEXT NOT NULL DEFAULT 'INFO',
+                    message TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS process_logs_lookup
+                ON process_logs(symbol, id DESC);
+            """)
+            db.execute("BEGIN IMMEDIATE")
+            cols = {row["name"] for row in db.execute("PRAGMA table_info(records)")}
+            if "decision" not in cols:
+                db.execute("ALTER TABLE records ADD COLUMN decision TEXT")
+                db.execute("""
+                    UPDATE records
+                    SET decision = json_extract(payload, '$.decision.direction')
+                    WHERE kind = 'analysis' AND typeof(payload) = 'text'
+                """)
+            position_columns = {row["name"] for row in db.execute("PRAGMA table_info(trader_positions)")}
+            for name, sql_type in (("confirmation_at", "INTEGER"), ("confirmation_close", "REAL"),
+                                   ("risk_reward", "REAL"), ("mark_event_at", "INTEGER"),
+                                   ("risk_pct", "REAL"), ("risk_amount", "REAL"), ("risk_profile", "TEXT")):
+                if name not in position_columns:
+                    db.execute(f"ALTER TABLE trader_positions ADD COLUMN {name} {sql_type}")
+            account_columns = {row["name"] for row in db.execute("PRAGMA table_info(trader_account)")}
+            for name, sql_def in (
+                ("risk_profile", "TEXT NOT NULL DEFAULT 'balanced'"),
+                ("max_risk_pct", "REAL NOT NULL DEFAULT 1.5"),
+                ("max_leverage", "REAL NOT NULL DEFAULT 3.0"),
+            ):
+                if name not in account_columns:
+                    db.execute(f"ALTER TABLE trader_account ADD COLUMN {name} {sql_def}")
+            sub_columns = {row["name"] for row in db.execute("PRAGMA table_info(telegram_subscribers)")}
+            for name in ("notify_analysis", "notify_trader"):
+                if name not in sub_columns:
+                    db.execute(f"ALTER TABLE telegram_subscribers ADD COLUMN {name} INTEGER NOT NULL DEFAULT 1")
+                    db.execute(f"UPDATE telegram_subscribers SET {name} = active")
+
+    @contextmanager
+    def connection(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def save_agent_turn(self, session, symbol, source, model, provider, role, started_at, elapsed_ms, transcript):
+        with self.connection() as db:
+            db.execute("""
+                INSERT INTO agent_turns(session, symbol, source, model, provider, role, started_at,
+                                        elapsed_ms, success, transcript) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (session, symbol, source, model, provider, role, started_at, elapsed_ms,
+                  transcript["error"] is None, _pack(transcript)))
+
+    def agent_turns(self, before, limit):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT id, session, symbol, source, model, provider, role, started_at, elapsed_ms, success
+                FROM agent_turns WHERE id < ? ORDER BY id DESC LIMIT ?
+            """, (before, limit))]
+
+    def agent_transcript(self, turn_id):
+        with self.connection() as db:
+            row = db.execute("SELECT transcript FROM agent_turns WHERE id=?", (turn_id,)).fetchone()
+        return _unpack(row[0]) if row else None
+
+    def save(self, kind, symbol, payload):
+        record_id = uuid4().hex
+        decision = (payload.get("decision") or {}).get("direction") if isinstance(payload, dict) else None
+        with self.connection() as db:
+            db.execute("INSERT INTO records (id, kind, symbol, created_at, payload, decision) VALUES (?, ?, ?, ?, ?, ?)", (
+                record_id, kind, symbol, time.time_ns() // 1_000_000, _pack(payload), decision,
+            ))
+        return record_id
+
+    def history(self, kind, limit, offset=0, symbol=""):
+        sym = (symbol or "").strip().upper()
+        with self.connection() as db:
+            if sym:
+                return [dict(row) for row in db.execute("""
+                    SELECT id, kind, symbol, created_at,
+                        COALESCE(decision, CASE WHEN typeof(payload) = 'text' THEN json_extract(payload, '$.decision.direction') END) AS decision
+                    FROM records WHERE kind=? AND symbol=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+                """, (kind, sym, limit, offset))]
+            return [dict(row) for row in db.execute("""
+                SELECT id, kind, symbol, created_at,
+                    COALESCE(decision, CASE WHEN typeof(payload) = 'text' THEN json_extract(payload, '$.decision.direction') END) AS decision
+                FROM records WHERE kind=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
+            """, (kind, limit, offset))]
+
+    def get(self, record_id):
+        with self.connection() as db:
+            row = db.execute("SELECT id, kind, symbol, created_at, payload FROM records WHERE id=?", (record_id,)).fetchone()
+        return {**dict(row), "payload": _unpack(row["payload"])} if row else None
+
+    def finish_alert(self, record_id, payload):
+        with self.connection() as db:
+            db.execute("UPDATE records SET payload=? WHERE id=? AND kind='alert'", (
+                _pack(payload), record_id,
+            ))
+
+    def settings(self):
+        with self.connection() as db:
+            row = db.execute("SELECT payload FROM local_settings WHERE id=1").fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def save_settings(self, settings):
+        with self.connection() as db:
+            db.execute("INSERT OR REPLACE INTO local_settings VALUES (1, ?)", (
+                json.dumps(settings, allow_nan=False),
+            ))
+
+    def skill_flags(self):
+        with self.connection() as db:
+            return {row[0]: bool(row[1]) for row in db.execute("SELECT name, enabled FROM skill_flags")}
+
+    def set_skill_flag(self, name, enabled):
+        with self.connection() as db:
+            db.execute("INSERT OR REPLACE INTO skill_flags VALUES (?, ?)", (name, enabled))
+
+    def telegram_offset(self):
+        with self.connection() as db:
+            row = db.execute("SELECT last_update_id FROM telegram_state WHERE id=1").fetchone()
+        return int(row[0]) if row else 0
+
+    def set_telegram_offset(self, update_id):
+        with self.connection() as db:
+            db.execute("INSERT OR REPLACE INTO telegram_state VALUES (1, ?)", (int(update_id),))
+
+    def upsert_subscriber(self, chat_id, chat_type="private", username="", display_name="", active=True):
+        now = time.time_ns() // 1_000_000
+        chat_id = str(chat_id)
+        flag = int(bool(active))
+        with self.connection() as db:
+            existing = db.execute(
+                "SELECT subscribed_at, active FROM telegram_subscribers WHERE chat_id=?", (chat_id,)
+            ).fetchone()
+            if existing:
+                db.execute("""
+                    UPDATE telegram_subscribers
+                    SET chat_type=?, username=CASE WHEN ?!='' THEN ? ELSE username END,
+                        display_name=CASE WHEN ?!='' THEN ? ELSE display_name END,
+                        active=?, notify_analysis=?, notify_trader=?, last_seen_at=?
+                    WHERE chat_id=?
+                """, (chat_type, username, username, display_name, display_name, flag, flag, flag, now, chat_id))
+                return False
+            db.execute("""
+                INSERT INTO telegram_subscribers (
+                    chat_id, chat_type, username, display_name, active,
+                    notify_analysis, notify_trader, subscribed_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (chat_id, chat_type, username, display_name, flag, flag, flag, now, now))
+            return True
+
+    def set_subscriber_active(self, chat_id, active=None, *, notify_analysis=None, notify_trader=None):
+        chat_id = str(chat_id)
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT active, notify_analysis, notify_trader FROM telegram_subscribers WHERE chat_id=?",
+                (chat_id,),
+            ).fetchone()
+            if not row:
+                return False
+            na = int(bool(row["notify_analysis"])) if notify_analysis is None else int(bool(notify_analysis))
+            nt = int(bool(row["notify_trader"])) if notify_trader is None else int(bool(notify_trader))
+            if active is not None and notify_analysis is None and notify_trader is None:
+                na = nt = int(bool(active))
+            act = int(bool(na or nt)) if (notify_analysis is not None or notify_trader is not None) else int(bool(active))
+            cur = db.execute("""
+                UPDATE telegram_subscribers
+                SET active=?, notify_analysis=?, notify_trader=?
+                WHERE chat_id=?
+            """, (act, na, nt, chat_id))
+            return cur.rowcount > 0
+
+    def set_all_subscribers_active(self, active=None, *, notify_analysis=None, notify_trader=None):
+        with self.connection() as db:
+            if notify_analysis is not None or notify_trader is not None:
+                if notify_analysis is not None:
+                    db.execute("UPDATE telegram_subscribers SET notify_analysis=?", (int(bool(notify_analysis)),))
+                if notify_trader is not None:
+                    db.execute("UPDATE telegram_subscribers SET notify_trader=?", (int(bool(notify_trader)),))
+                cur = db.execute("""
+                    UPDATE telegram_subscribers
+                    SET active = CASE WHEN notify_analysis = 1 OR notify_trader = 1 THEN 1 ELSE 0 END
+                """)
+                return cur.rowcount
+            flag = int(bool(active))
+            cur = db.execute(
+                "UPDATE telegram_subscribers SET active=?, notify_analysis=?, notify_trader=?",
+                (flag, flag, flag),
+            )
+            return cur.rowcount
+
+    def delete_subscriber(self, chat_id):
+        with self.connection() as db:
+            cur = db.execute("DELETE FROM telegram_subscribers WHERE chat_id=?", (str(chat_id),))
+            return cur.rowcount > 0
+
+    def list_subscribers(self, active_only=False):
+        sql = "SELECT * FROM telegram_subscribers"
+        if active_only:
+            sql += " WHERE active = 1"
+        sql += " ORDER BY subscribed_at DESC"
+        with self.connection() as db:
+            return [{
+                **dict(row),
+                "active": bool(row["active"]),
+                "notify_analysis": bool(row["notify_analysis"]) if "notify_analysis" in row.keys() else bool(row["active"]),
+                "notify_trader": bool(row["notify_trader"]) if "notify_trader" in row.keys() else bool(row["active"]),
+            } for row in db.execute(sql)]
+
+    def trader_account(self):
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
+            if row:
+                return {**dict(row), "auto_trade": bool(row["auto_trade"])}
+            now = time.time_ns() // 1_000_000
+            db.execute("""
+                INSERT INTO trader_account (id, initial_capital, cash, risk_pct, leverage, fee_bps, auto_trade, updated_at)
+                VALUES (1, 1000.0, 1000.0, 1.0, 1.0, 5.0, 1, ?)
+            """, (now,))
+            row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
+            return {**dict(row), "auto_trade": bool(row["auto_trade"])}
+
+    def save_trader_account(
+        self, initial_capital, cash, risk_pct, leverage, fee_bps, auto_trade,
+        *, risk_profile="balanced", max_risk_pct=1.5, max_leverage=3.0,
+    ):
+        now = time.time_ns() // 1_000_000
+        with self.connection() as db:
+            db.execute("""
+                INSERT OR REPLACE INTO trader_account
+                (id, initial_capital, cash, risk_pct, leverage, fee_bps, auto_trade, updated_at,
+                 risk_profile, max_risk_pct, max_leverage)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (float(initial_capital), float(cash), float(risk_pct), float(leverage),
+                  float(fee_bps), int(bool(auto_trade)), now,
+                  str(risk_profile), float(max_risk_pct), float(max_leverage)))
+        return self.trader_account()
+
+    def create_position(self, pos, *, risk_pct, fee_bps, force):
+        pos_id = uuid4().hex
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("""
+                SELECT 1 FROM trader_positions
+                WHERE analysis_id=? OR (symbol=? AND (status='OPEN' OR confirmation_at=?))
+            """, (pos["analysis_id"], pos["symbol"], pos["confirmation_at"])).fetchone():
+                return None
+            debit = pos["margin"] + pos["entry_fee"]
+            updated = db.execute("""
+                UPDATE trader_account SET cash=cash-?, risk_pct=?, leverage=?, updated_at=?
+                WHERE id=1 AND cash >= ? AND fee_bps=? AND (auto_trade=1 OR ?)
+            """, (debit, risk_pct, pos["leverage"], pos["opened_at"], debit, fee_bps, force))
+            if not updated.rowcount:
+                return None
+            db.execute("""
+                INSERT INTO trader_positions (
+                    id, analysis_id, symbol, direction, status, entry, stop, target,
+                    quantity, margin, leverage, entry_fee, opened_at, confirmation_at,
+                    confirmation_close, risk_reward, mark_event_at,
+                    risk_pct, risk_amount, risk_profile
+                ) VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                pos_id, pos["analysis_id"], pos["symbol"], pos["direction"],
+                pos["entry"], pos["stop"], pos["target"], pos["quantity"],
+                pos["margin"], pos["leverage"], pos["entry_fee"], pos["opened_at"],
+                pos["confirmation_at"], pos["confirmation_close"], pos["risk_reward"], pos["mark_event_at"],
+                pos.get("risk_pct", risk_pct), pos.get("risk_amount"), pos.get("risk_profile"),
+            ))
+        return self.get_position(pos_id)
+
+    def get_position(self, pos_id):
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM trader_positions WHERE id=?", (pos_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_positions(self, status=None, limit=50):
+        with self.connection() as db:
+            if status:
+                rows = db.execute(
+                    "SELECT * FROM trader_positions WHERE status=? ORDER BY opened_at DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM trader_positions ORDER BY opened_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [dict(row) for row in rows]
+
+    def close_position(self, pos_id, exit_price, exit_fee, realized_pnl, close_reason, cash_return):
+        now = time.time_ns() // 1_000_000
+        with self.connection() as db:
+            updated = db.execute("""
+                UPDATE trader_positions
+                SET status='CLOSED', exit_price=?, exit_fee=?, realized_pnl=?, close_reason=?, closed_at=?
+                WHERE id=? AND status='OPEN'
+            """, (float(exit_price), float(exit_fee), float(realized_pnl), close_reason, now, pos_id))
+            if not updated.rowcount:
+                return None
+            db.execute("UPDATE trader_account SET cash=cash+?, updated_at=? WHERE id=1", (cash_return, now))
+        return self.get_position(pos_id)
+
+    def clear_positions(self):
+        with self.connection() as db:
+            db.execute("DELETE FROM trader_positions")
+
+    def recent_signals(self, limit=15, *, since=0):
+        with self.connection() as db:
+            rows = db.execute("""
+                SELECT id, symbol, created_at, payload
+                FROM records
+                WHERE kind='analysis' AND created_at >= ?
+                  AND COALESCE(decision, CASE WHEN typeof(payload)='text' THEN json_extract(payload, '$.decision.direction') END) IN ('LONG', 'SHORT')
+                ORDER BY created_at DESC LIMIT ?
+            """, (since, limit)).fetchall()
+        output = []
+        for row in rows:
+            payload = _unpack(row["payload"])
+            d = payload.get("decision") or {}
+            if d.get("direction") in ("LONG", "SHORT") and d.get("entry") and d.get("stop") and d.get("target"):
+                output.append({
+                    "id": row["id"],
+                    "symbol": row["symbol"],
+                    "created_at": row["created_at"],
+                    "direction": d["direction"],
+                    "entry": d["entry"],
+                    "stop": d["stop"],
+                    "target": d["target"],
+                    "risk_reward": d.get("risk_reward"),
+                    "confidence": d.get("confidence"),
+                    "entry_condition": d.get("entry_condition"),
+                    "confirmation_at": d.get("confirmation_at"),
+                    "expires_at": d.get("expires_at"),
+                })
+        return output
+
+    def add_log(self, symbol, stage, message, level="INFO"):
+        now = time.time_ns() // 1_000_000
+        sym = (symbol or "SYSTEM").strip().upper()
+        with self.connection() as db:
+            db.execute(
+                "INSERT INTO process_logs (created_at, symbol, stage, level, message) VALUES (?, ?, ?, ?, ?)",
+                (now, sym, stage, level, str(message)[:1000]),
+            )
+            db.execute(
+                "DELETE FROM process_logs WHERE id <= (SELECT MAX(id) - 2000 FROM process_logs)"
+            )
+
+    def list_logs(self, symbol="", limit=150):
+        sym = symbol.strip().upper()
+        with self.connection() as db:
+            symbols = [row[0] for row in db.execute(
+                "SELECT DISTINCT symbol FROM process_logs ORDER BY symbol ASC"
+            )]
+            if sym:
+                rows = db.execute(
+                    "SELECT id, created_at, symbol, stage, level, message FROM process_logs "
+                    "WHERE symbol=? ORDER BY id DESC LIMIT ?",
+                    (sym, limit),
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT id, created_at, symbol, stage, level, message FROM process_logs "
+                    "ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return {"symbols": symbols, "logs": [dict(r) for r in rows]}
+
+    def clear_logs(self):
+        with self.connection() as db:
+            db.execute("DELETE FROM process_logs")
