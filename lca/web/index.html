@@ -240,6 +240,20 @@
       <p id="trader-status" class="status trader-banner-status" role="status"></p>
       <div class="metrics grid-4" id="trader-stats"></div>
       <article>
+        <div class="panel-header">
+          <div>
+            <h2>Sao lưu Trader</h2>
+            <p>Chuyển số dư, vị thế và lịch sử lệnh sang máy khác.</p>
+          </div>
+          <div class="controls">
+            <a href="/api/trader/backup" class="btn-link secondary" download>Tải backup</a>
+            <button type="button" class="secondary" id="trader-restore">Nhập backup</button>
+            <input type="file" id="trader-restore-file" accept=".json,application/json" hidden>
+          </div>
+        </div>
+        <p id="trader-backup-status" class="status" role="status"></p>
+      </article>
+      <article>
         <h2>Vị thế đang mở</h2>
         <div id="trader-open"></div>
       </article>

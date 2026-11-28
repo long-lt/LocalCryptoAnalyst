@@ -7,7 +7,61 @@ from fastapi.testclient import TestClient
 from lca.api import create_app
 from lca.binance import INTERVALS
 from lca.config import Settings
+from lca.store import Store
 from test_market import row
+
+
+def test_trader_backup_restores_into_another_database(tmp_path):
+    source_settings = Settings(db=tmp_path / "source.db")
+    target_settings = Settings(db=tmp_path / "target.db")
+    source = Store(source_settings.db)
+    source.upsert_subscriber("1111", "private", "source-user", "Source User")
+    source.save_trader_account(2000, 2000, 1.5, 2, 5, False, risk_profile="safe")
+    entry = {
+        "analysis_id": "analysis-open", "symbol": "BTCUSDT", "direction": "LONG",
+        "entry": 100, "stop": 98, "target": 106, "quantity": 2, "margin": 100,
+        "leverage": 2, "entry_fee": 0.10, "opened_at": 900010, "confirmation_at": 900000,
+        "confirmation_close": 101, "risk_reward": 3, "mark_event_at": 900005,
+    }
+    source.create_position(entry, risk_pct=1.5, fee_bps=5, force=True)
+    closed = source.create_position({**entry, "analysis_id": "analysis-closed", "symbol": "ETHUSDT"},
+                                    risk_pct=1.5, fee_bps=5, force=True)
+    source.close_position(closed["id"], 106, 0.11, 11.79, "TP", 111.89)
+    target = Store(target_settings.db)
+    target.upsert_subscriber("2222", "private", "target-user", "Target User")
+    target.create_position(entry, risk_pct=1, fee_bps=5, force=True)
+
+    def offline(request):
+        raise AssertionError("Backup và restore không cần truy cập mạng")
+
+    transport = httpx.MockTransport(offline)
+    with TestClient(create_app(source_settings, transport=transport)) as client:
+        download = client.get("/api/trader/backup")
+        assert download.status_code == 200
+        assert download.headers["content-disposition"].startswith('attachment; filename="trader-backup-')
+        backup = download.json()
+        assert set(backup) == {"format", "version", "exported_at", "account", "positions"}
+        assert "source-user" not in download.text
+
+    with TestClient(create_app(target_settings, transport=transport)) as client:
+        before = client.get("/api/trader/backup").json()
+        summary = client.post("/api/trader/restore", content=download.content)
+        assert summary.status_code == 200
+        assert summary.json()["cash"] == backup["account"]["cash"]
+        assert summary.json()["open_positions"] == summary.json()["closed_positions"] == 1
+        apply = "/api/trader/restore?preview=false"
+        for invalid in ({**backup, "version": 2},
+                        {**backup, "positions": backup["positions"] * 2}):
+            assert client.post(apply, json=invalid).status_code == 422
+        unchanged = client.get("/api/trader/backup").json()
+        assert unchanged["positions"] == before["positions"]
+        assert unchanged["account"] == before["account"]
+        for _ in range(2):
+            assert client.post(apply, content=download.content).status_code == 200
+        restored = client.get("/api/trader/backup").json()
+        assert restored["account"] == backup["account"]
+        assert restored["positions"] == backup["positions"]
+        assert [user["chat_id"] for user in target.list_subscribers()] == ["2222"]
 
 
 def test_http_routes_and_audit(tmp_path):

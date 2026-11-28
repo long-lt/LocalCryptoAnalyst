@@ -12,7 +12,7 @@ from uuid import uuid4
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -35,6 +35,7 @@ from .scanner import Scanner
 from .skills import NAME, Skills
 from .store import Store
 from .trader import Trader, TraderConfigRequest
+from .trader_backup import MAX_BACKUP_BYTES, TraderBackup
 
 WEB = Path(__file__).parent / "web"
 log = logging.getLogger("lca")
@@ -605,6 +606,32 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     @app.get("/api/trader")
     async def get_trader():
         return await state.trader.state(settings())
+
+    @app.get("/api/trader/backup")
+    async def download_trader_backup():
+        backup = state.store.trader_backup()
+        content = backup.model_dump_json().encode("utf-8")
+        if len(content) > MAX_BACKUP_BYTES:
+            raise HTTPException(413, "Bản sao lưu Trader vượt quá 16 MB")
+        stamp = datetime.fromtimestamp(backup.exported_at / 1000, timezone.utc).strftime("%Y%m%d-%H%M%SZ")
+        return Response(content, media_type="application/json", headers={
+            "Content-Disposition": f'attachment; filename="trader-backup-{stamp}.json"',
+        })
+
+    @app.post("/api/trader/restore")
+    async def restore_trader_backup(request: Request, preview: bool = True):
+        content = bytearray()
+        async for chunk in request.stream():
+            if len(content) + len(chunk) > MAX_BACKUP_BYTES:
+                raise HTTPException(413, "Tệp sao lưu Trader vượt quá 16 MB")
+            content.extend(chunk)
+        try:
+            backup = TraderBackup.model_validate_json(content)
+        except ValidationError as exc:
+            raise HTTPException(422, "Tệp sao lưu Trader không hợp lệ hoặc sai phiên bản") from exc
+        if not preview:
+            state.store.restore_trader(backup)
+        return backup.summary()
 
     @app.websocket("/api/trader/ws")
     async def trader_websocket(websocket: WebSocket):

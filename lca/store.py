@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from .trader_backup import BackupAccount, BackupPosition, TraderBackup
+
 
 def _pack(payload):
     raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -319,6 +321,39 @@ class Store:
             """, (now,))
             row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
             return {**dict(row), "auto_trade": bool(row["auto_trade"])}
+
+    def trader_backup(self):
+        self.trader_account()
+        with self.connection() as db:
+            db.execute("BEGIN")
+            account = dict(db.execute("SELECT * FROM trader_account WHERE id=1").fetchone())
+            account["auto_trade"] = bool(account["auto_trade"])
+            positions = db.execute("SELECT * FROM trader_positions ORDER BY opened_at, id").fetchall()
+            return TraderBackup(
+                format="local-crypto-analyst-trader",
+                version=1,
+                exported_at=time.time_ns() // 1_000_000,
+                account=BackupAccount(**account),
+                positions=[BackupPosition(**dict(row)) for row in positions],
+            )
+
+    def restore_trader(self, backup: TraderBackup):
+        account = backup.account.model_dump()
+        account_columns = ", ".join(account)
+        account_params = ", ".join(f":{column}" for column in account)
+        position_columns = ", ".join(BackupPosition.model_fields)
+        position_params = ", ".join(f":{column}" for column in BackupPosition.model_fields)
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM trader_positions")
+            db.execute(
+                f"INSERT OR REPLACE INTO trader_account ({account_columns}) VALUES ({account_params})",
+                account,
+            )
+            db.executemany(
+                f"INSERT INTO trader_positions ({position_columns}) VALUES ({position_params})",
+                (position.model_dump() for position in backup.positions),
+            )
 
     def save_trader_account(
         self, initial_capital, cash, risk_pct, leverage, fee_bps, auto_trade,

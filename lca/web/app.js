@@ -62,7 +62,10 @@ function button(label, handler, cls = "secondary") {
 async function api(path, method = "GET", data) {
   const response = await fetch("/api/" + path, {
     method,
-    ...(data !== undefined ? {headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)} : {}),
+    ...(data !== undefined ? {
+      headers: {"Content-Type": "application/json"},
+      body: data instanceof Blob ? data : JSON.stringify(data),
+    } : {}),
   });
   if (response.status === 204) return null;
   const body = await response.json();
@@ -1770,6 +1773,37 @@ const bindBulkUserToggle = (id, labelText, buildBody) => {
 bindBulkUserToggle("users-toggle-all", "tất cả thông báo Telegram", (val) => ({enabled: val}));
 bindBulkUserToggle("users-toggle-analysis", "Noti Phân tích AI", (val) => ({notify_analysis: val}));
 bindBulkUserToggle("users-toggle-trader", "Noti Giao dịch Trader", (val) => ({notify_trader: val}));
+$("trader-restore").addEventListener("click", () => $("trader-restore-file").click());
+$("trader-restore-file").addEventListener("change", async (event) => {
+  const input = event.target;
+  const file = input.files[0];
+  input.value = "";
+  if (!file) return;
+  const restore = $("trader-restore");
+  restore.disabled = true;
+  status("trader-backup-status", "Đang kiểm tra tệp sao lưu…");
+  try {
+    const backup = await api("trader/restore", "POST", file);
+    const confirmed = confirm([
+      `Bản sao lưu lúc ${time(backup.exported_at)}`,
+      `Số dư khả dụng: ${dec(backup.cash, 2)} USDT`,
+      `${backup.open_positions} vị thế đang mở · ${backup.closed_positions} lệnh đã đóng`,
+      "",
+      "Khôi phục sẽ thay số dư và toàn bộ vị thế Trader hiện có trên máy này. Tiếp tục?",
+    ].join("\n"));
+    if (!confirmed) {
+      status("trader-backup-status", "Đã hủy khôi phục.");
+      return;
+    }
+    await api("trader/restore?preview=false", "POST", file);
+    await loadTrader();
+    status("trader-backup-status", "Đã khôi phục số dư, vị thế và lịch sử lệnh Trader.");
+  } catch (error) {
+    status("trader-backup-status", error.message, true);
+  } finally {
+    restore.disabled = false;
+  }
+});
 $("trader-risk-profile").addEventListener("change", (event) => {
   const preset = riskProfilePresets[event.target.value];
   if (!preset) return;
