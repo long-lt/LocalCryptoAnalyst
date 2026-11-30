@@ -61,7 +61,9 @@ class LiveMonitor:
         log_dir: Path,
         depth_symbols: list[str] | None = None,
         latency_window: int = 5000,
+        csv_enabled: bool = True,
     ):
+        self.csv_enabled = csv_enabled
         self.http = http
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -137,6 +139,8 @@ class LiveMonitor:
         return row
 
     def enqueue_csv(self, row: dict[str, Any]) -> None:
+        if not self.csv_enabled:
+            return
         try:
             self.csv_queue.put_nowait(row)
         except asyncio.QueueFull:
@@ -501,7 +505,8 @@ class LiveMonitor:
     def start(self) -> None:
         if self._tasks:
             return
-        self._tasks.append(asyncio.create_task(self._csv_writer()))
+        if self.csv_enabled:
+            self._tasks.append(asyncio.create_task(self._csv_writer()))
         self._tasks.append(asyncio.create_task(self._broadcaster()))
         self._tasks.append(asyncio.create_task(self._market_stream_worker()))
         for symbol in self.depth_symbols:

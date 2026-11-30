@@ -10,66 +10,38 @@
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
+<a class="skip-link" href="#main">Bỏ qua đến nội dung chính</a>
 <div class="layout">
-  <aside>
-    <a class="brand" href="#market">
-      <span class="mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15.5 8.5 10l4 3.5L21 5.5"/><path d="M16 5.5h5v5"/></svg>
-      </span>
-      <span class="brand-name">Local Crypto <span>Analyst</span></span>
-    </a>
-    <nav aria-label="Điều hướng chính">
+  <aside id="app-aside">
+    <div class="aside-head">
+      <a class="brand" href="#market">
+        <span class="mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15.5 8.5 10l4 3.5L21 5.5"/><path d="M16 5.5h5v5"/></svg>
+        </span>
+        <span class="brand-name">Local Crypto <span>Analyst</span></span>
+      </a>
+      <button type="button" id="nav-toggle" class="nav-toggle secondary" aria-expanded="false" aria-controls="primary-nav" aria-label="Mở menu điều hướng">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+        <span id="mobile-route-label">Tổng quan</span>
+      </button>
+    </div>
+    <nav id="primary-nav" aria-label="Điều hướng chính">
       <div class="nav-group">
-        <span class="nav-label">Giao dịch</span>
         <a href="#market">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 14 4-4 3 3 5-6"/></svg>
-          Thị trường
-        </a>
-        <a href="#live-monitor">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>
-          Live Monitor
+          Tổng quan
         </a>
         <a href="#analysis">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9Z"/><path d="M12 12 4 7.5M12 12l8-4.5M12 12v9"/></svg>
-          Phân tích AI
-        </a>
-        <a href="#agent-chat">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M4 4h16v12H9l-5 4zM8 8h8M8 12h5"/></svg>
-          Trao đổi AI
+          Tín hiệu
         </a>
         <a href="#trader">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18"/><path d="M7 15h4"/></svg>
-          Trader
-        </a>
-      </div>
-      <div class="nav-group">
-        <span class="nav-label">Nghiên cứu</span>
-        <a href="#scanner">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-          Scanner
+          Ví paper
         </a>
         <a href="#backtest">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-          Backtest
-        </a>
-        <a href="#history">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-          Lịch sử
-        </a>
-      </div>
-      <div class="nav-group">
-        <span class="nav-label">Hệ thống</span>
-        <a href="#logs">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg>
-          Log
-        </a>
-        <a href="#users">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></svg>
-          Telegram
-        </a>
-        <a href="#skills">
-          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h6"/></svg>
-          Skill
+          Nghiên cứu
         </a>
         <a href="#settings">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
@@ -79,21 +51,38 @@
     </nav>
     <div class="local"><span class="dot ok" aria-hidden="true"></span> Máy chủ local</div>
   </aside>
+  <div id="nav-backdrop" class="nav-backdrop" hidden></div>
 
   <main id="main">
     <header class="top">
-      <span class="venue">BINANCE USDⓈ-M FUTURES</span>
-      <div id="connection" class="conn-pills" role="status">Đang kiểm tra hệ thống…</div>
+      <span class="venue">Binance USDⓈ-M Futures</span>
+      <div class="top-right">
+        <a id="global-job-pill" class="badge running" href="#analysis" hidden></a>
+        <div id="connection" class="conn-pills" role="status">Đang kiểm tra hệ thống…</div>
+      </div>
     </header>
 
+    <div id="section-links" class="section-links" role="navigation" aria-label="Trong mục này" hidden></div>
     <section id="market" aria-labelledby="market-title">
       <div class="section-head">
         <div>
-          <h1 id="market-title">Thị trường</h1>
+          <h1 id="market-title">Tổng quan</h1>
           <p>Mark price trực tiếp từ Binance WebSocket; biểu đồ và chỉ báo cập nhật theo nến đã đóng.</p>
         </div>
-        <button id="refresh" class="secondary">Làm mới</button>
+        <div class="controls">
+          <button type="button" id="market-analyze-btn" class="secondary">Phân tích AI mã này</button>
+          <button id="refresh" class="secondary">Làm mới</button>
+        </div>
       </div>
+      <article aria-label="Trạng thái tự động">
+        <div class="panel-header"><h2>Vận hành tự động</h2><a href="#trader">Xem ví paper</a></div>
+        <dl class="operation-grid">
+          <div><dt>Nguồn giá Binance</dt><dd id="ops-feed">Đang tải…</dd></div>
+          <div><dt>Bộ quét AI</dt><dd id="ops-scan">Đang tải…</dd></div>
+          <div><dt>Kiểm tra SL/TP gần nhất</dt><dd id="ops-watch">Đang tải…</dd></div>
+          <div><dt>Vị thế mở</dt><dd id="ops-open">Đang tải…</dd></div>
+        </dl>
+      </article>
       <div class="quotes" id="quotes"></div>
       <article class="chart-panel">
         <div class="panel-header">
@@ -108,20 +97,27 @@
             <button type="submit" class="secondary">Tải lại</button>
           </form>
         </div>
+        <div class="chart-meta-bar">
+          <span id="chart-hover" class="sub-line">Di chuột vào biểu đồ để xem OHLCV chi tiết</span>
+          <div class="chart-toggles">
+            <label class="check-sm"><input type="checkbox" id="toggle-ema" checked> EMA 20 / 50</label>
+            <label class="check-sm"><input type="checkbox" id="toggle-sr" checked> Hỗ trợ / Kháng cự</label>
+          </div>
+        </div>
         <div class="chart-wrap">
           <canvas id="chart" role="img" aria-label="Biểu đồ nến giá theo thời gian"></canvas>
-          <p id="chart-empty">Chưa có dữ liệu biểu đồ</p>
+          <p id="chart-empty">Đang tải biểu đồ nến &amp; chỉ báo…</p>
         </div>
         <div class="metrics grid-4" id="indicators"></div>
       </article>
       <div class="pair">
         <article>
           <h2>Cấu trúc giá</h2>
-          <div id="structure" class="output"><p>Chưa có dữ liệu.</p></div>
+          <div id="structure" class="output"><p>Đang tải cấu trúc giá…</p></div>
         </article>
         <article>
           <h2>Futures</h2>
-          <div id="futures" class="output"><p>Chưa có dữ liệu.</p></div>
+          <div id="futures" class="output"><p>Đang tải dữ liệu Futures…</p></div>
         </article>
       </div>
     </section>
@@ -143,10 +139,10 @@
         <div class="metric"><span>Uptime</span><strong id="lm-uptime">00:00:00</strong></div>
         <div class="metric"><span>Symbols theo dõi</span><strong id="lm-symbols-count">0</strong></div>
         <div class="metric"><span>Reconnects</span><strong id="lm-reconnects">0</strong></div>
-        <div class="metric"><span>Latency P50</span><strong id="lm-p50">—</strong></div>
-        <div class="metric"><span>Latency P95</span><strong id="lm-p95">—</strong></div>
-        <div class="metric"><span>Latency P99</span><strong id="lm-p99">—</strong></div>
-        <div class="metric"><span>WebSocket Ping RTT</span><strong id="lm-rtt">—</strong></div>
+        <div class="metric"><span title="Độ trễ trung vị từ lúc Binance phát sự kiện đến máy local">Latency P50</span><strong id="lm-p50">—</strong></div>
+        <div class="metric"><span title="95% sự kiện có độ trễ thấp hơn ngưỡng này">Latency P95</span><strong id="lm-p95">—</strong></div>
+        <div class="metric"><span title="99% sự kiện có độ trễ thấp hơn ngưỡng này">Latency P99</span><strong id="lm-p99">—</strong></div>
+        <div class="metric"><span title="Thời gian khứ hồi Ping/Pong WebSocket">WebSocket Ping RTT</span><strong id="lm-rtt">—</strong></div>
       </div>
 
       <div class="quotes" id="lm-majors"></div>
@@ -155,7 +151,7 @@
         <div class="panel-header">
           <div>
             <h2>Depth Sequence Monitor</h2>
-            <p class="sub-line">Kiểm tra tính liên tục <code>pu / u</code> trên luồng <code>@depth@100ms</code> (BTC, ETH, BNB).</p>
+            <p class="sub-line" title="Chỉ số liên tục chuỗi cập nhật sổ lệnh theo chuẩn Binance pu / u">Kiểm tra tính liên tục <code>pu / u</code> trên luồng <code>@depth@100ms</code> (BTC, ETH, BNB).</p>
           </div>
           <span id="lm-gaps-summary" class="badge">Tổng gaps: 0</span>
         </div>
@@ -170,7 +166,7 @@
           </div>
           <div class="controls">
             <label class="sr" for="lm-search">Tìm symbol</label>
-            <input id="lm-search" type="search" placeholder="Tìm symbol (vd: BTC, SOL…)" autocomplete="off">
+            <input id="lm-search" type="search" placeholder="Tìm symbol (phím / · vd: BTC, SOL)" autocomplete="off">
             <span class="step-meta" id="lm-shown">0 mã</span>
           </div>
         </div>
@@ -178,17 +174,17 @@
           <table id="lm-table">
             <thead>
               <tr>
-                <th scope="col" class="sortable" data-sort="symbol">Symbol</th>
-                <th scope="col" class="sortable num" data-sort="last_price">Last price</th>
-                <th scope="col" class="sortable num" data-sort="price_change_pct">24h %</th>
-                <th scope="col" class="sortable num" data-sort="mark_price">Mark price</th>
-                <th scope="col" class="sortable num" data-sort="funding_rate">Funding</th>
-                <th scope="col" class="sortable num" data-sort="quote_volume">Volume 24h</th>
-                <th scope="col" class="sortable num" data-sort="ticker_lag_ms">Lag</th>
+                <th scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="symbol">Symbol <span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th scope="col" class="num" aria-sort="none"><button type="button" class="th-sort" data-sort="last_price">Last price <span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th scope="col" class="num" aria-sort="none"><button type="button" class="th-sort" data-sort="price_change_pct">24h % <span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th scope="col" class="num" aria-sort="none"><button type="button" class="th-sort" data-sort="mark_price">Mark price <span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th scope="col" class="num" aria-sort="none"><button type="button" class="th-sort" data-sort="funding_rate">Funding <span class="sort-ind" aria-hidden="true"></span></button></th>
+                <th scope="col" class="num" aria-sort="descending"><button type="button" class="th-sort" data-sort="quote_volume">Volume 24h <span class="sort-ind" aria-hidden="true">▼</span></button></th>
+                <th scope="col" class="num" aria-sort="none"><button type="button" class="th-sort" data-sort="ticker_lag_ms">Lag <span class="sort-ind" aria-hidden="true"></span></button></th>
               </tr>
             </thead>
             <tbody id="lm-rows">
-              <tr><td colspan="7" style="color:var(--muted);text-align:center;padding:24px">Đang chờ dữ liệu Binance WebSocket…</td></tr>
+              <tr><td colspan="7" class="table-empty-cell">Đang chờ dữ liệu Binance WebSocket…</td></tr>
             </tbody>
           </table>
         </div>
@@ -209,7 +205,7 @@
     <section id="analysis" hidden aria-labelledby="analysis-title">
       <div class="section-head">
         <div>
-          <h1 id="analysis-title">Phân tích AI</h1>
+          <h1 id="analysis-title">Tín hiệu</h1>
           <p>Luận điểm Analyst, phản biện Reviewer và quyết định cuối cùng qua Gate kiểm chứng.</p>
         </div>
       </div>
@@ -220,6 +216,7 @@
           </label>
           <label class="check"><input type="checkbox" id="analysis-notify"> Gửi Telegram</label>
           <button type="submit">Chạy phân tích</button>
+          <button type="button" id="analysis-cancel" class="secondary" hidden>Ngừng theo dõi</button>
         </form>
         <p class="status" id="analysis-status" role="status"></p>
       </article>
@@ -229,7 +226,7 @@
     <section id="trader" hidden aria-labelledby="trader-title">
       <div class="section-head">
         <div>
-          <h1 id="trader-title">Trader (Auto AI)</h1>
+          <h1 id="trader-title">Ví paper</h1>
           <p>Hệ thống &amp; AI Agent tự động vào lệnh, chốt lời (TP) và cắt lỗ (SL) theo giá Binance thật.</p>
         </div>
         <div class="controls">
@@ -239,20 +236,6 @@
       </div>
       <p id="trader-status" class="status trader-banner-status" role="status"></p>
       <div class="metrics grid-4" id="trader-stats"></div>
-      <article>
-        <div class="panel-header">
-          <div>
-            <h2>Sao lưu Trader</h2>
-            <p>Chuyển số dư, vị thế và lịch sử lệnh sang máy khác.</p>
-          </div>
-          <div class="controls">
-            <a href="/api/trader/backup" class="btn-link secondary" download>Tải backup</a>
-            <button type="button" class="secondary" id="trader-restore">Nhập backup</button>
-            <input type="file" id="trader-restore-file" accept=".json,application/json" hidden>
-          </div>
-        </div>
-        <p id="trader-backup-status" class="status" role="status"></p>
-      </article>
       <article>
         <h2>Vị thế đang mở</h2>
         <div id="trader-open"></div>
@@ -266,11 +249,26 @@
         <h2>Lịch sử lệnh đã đóng</h2>
         <div id="trader-closed"></div>
       </article>
+      <article>
+        <div class="panel-header">
+          <div>
+            <h2>Sao lưu Trader</h2>
+            <p class="sub-line">Chuyển số dư, vị thế và lịch sử lệnh sang máy khác.</p>
+          </div>
+          <div class="controls">
+            <a href="/api/trader/backup" class="btn-link secondary" download>Tải backup</a>
+            <button type="button" class="secondary" id="trader-restore">Nhập backup</button>
+            <input type="file" id="trader-restore-file" accept=".json,application/json" hidden>
+          </div>
+        </div>
+        <p id="trader-backup-status" class="status" role="status"></p>
+      </article>
       <article class="toolbar-card">
         <details id="trader-capital-details">
-          <summary id="trader-capital-summary">Vốn ban đầu: 1.000 USDT · Rủi ro: Cân bằng (≤1,5%/lệnh · ≤3x) · Chỉnh sửa</summary>
-          <p class="panel-note" style="margin-top:8px">Thiết lập vốn ban đầu và khẩu vị rủi ro tối đa. Trong giới hạn này, AI sẽ tự chọn khối lượng, % rủi ro thực tế và đòn bẩy phù hợp theo từng kèo và ghi log kèm mỗi lệnh.</p>
+          <summary id="trader-capital-summary">Cấu hình vốn &amp; rủi ro · Đang tải…</summary>
+          <p class="panel-note">Thiết lập vốn ban đầu và khẩu vị rủi ro tối đa. Trong giới hạn này, AI sẽ tự chọn khối lượng, % rủi ro thực tế và đòn bẩy phù hợp theo từng kèo và ghi log kèm mỗi lệnh.</p>
           <form id="trader-form" class="form-grid-4 form-row trader-form-grid">
+            <label class="check"><input type="checkbox" name="auto_trade"> Tự mở lệnh paper mới</label>
             <label>Số vốn ban đầu (USDT)<input name="initial_capital" type="number" min="1" step="any" value="1000" required></label>
             <label>Khẩu vị rủi ro
               <select name="risk_profile" id="trader-risk-profile">
@@ -311,6 +309,7 @@
           <label class="check"><input type="checkbox" id="scan-tech-only"> Chỉ quét kỹ thuật (không AI)</label>
           <label class="check"><input type="checkbox" id="scan-notify"> Gửi Telegram</label>
           <button type="submit">Quét thị trường</button>
+          <button type="button" id="scanner-cancel" class="secondary" hidden>Ngừng theo dõi</button>
         </form>
         <p class="status" id="scanner-status" role="status"></p>
         <div id="scan-out">
@@ -357,6 +356,17 @@
       </div>
     </section>
 
+    <section id="benchmark" hidden aria-labelledby="benchmark-title">
+      <h1 id="benchmark-title">So sánh model</h1>
+      <p id="benchmark-empty" class="panel-note">Đang tải kết quả…</p>
+      <article id="agent-benchmark" hidden>
+        <h2>So sánh Analyst trên 3 tình huống</h2>
+        <p id="benchmark-date" class="sub-line"></p>
+        <div id="benchmark-table"></div>
+        <div id="benchmark-detail" aria-live="polite"></div>
+      </article>
+    </section>
+
     <section id="history" hidden aria-labelledby="history-title">
       <div class="section-head">
         <div>
@@ -375,27 +385,29 @@
             </select>
           </label>
           <button id="history-prev" class="secondary">Trang trước</button>
+          <span id="history-page-info" class="step-meta">Trang 1</span>
           <button id="history-next" class="secondary">Trang sau</button>
         </div>
         <p id="history-status" class="status" role="status"></p>
         <div id="history-out"></div>
       </article>
+      <div id="compare-actions" class="compare-actions" hidden>
+        <span id="compare-title" class="step-meta">Đang xem chi tiết bản ghi</span>
+        <button type="button" id="compare-close" class="secondary">Đóng khung xem</button>
+      </div>
       <div id="compare" class="pair"></div>
     </section>
 
     <section id="agent-chat" hidden aria-labelledby="agent-chat-title">
       <div class="section-head">
-        <div><h1 id="agent-chat-title">Trao đổi AI</h1>
-        <p>Mở từng lượt để xem hướng dẫn, dữ liệu đã gửi và phản hồi của agent.</p></div>
+        <div>
+          <h1 id="agent-chat-title">Nhật ký Agent</h1>
+          <p>Mở từng lượt chạy để kiểm tra prompt, dữ liệu gửi và phản hồi của AI.</p>
+        </div>
         <button id="agent-refresh" class="secondary">Làm mới</button>
       </div>
       <p id="agent-status" role="status" class="status"></p>
-      <article id="agent-benchmark" hidden>
-        <h2>So sánh Analyst trên 3 tình huống</h2>
-        <p id="benchmark-date"></p>
-        <div id="benchmark-table"></div>
-        <div id="benchmark-detail" aria-live="polite"></div>
-      </article>
+
       <div id="agent-sessions"></div>
       <button id="agent-older" hidden class="secondary">Xem các lượt trước</button>
     </section>
@@ -416,6 +428,9 @@
         </div>
         <p id="logs-status" class="status" role="status"></p>
         <div id="logs-out"></div>
+        <div id="logs-more-wrap" class="logs-more-wrap" hidden>
+          <button type="button" id="log-more" class="secondary">Xem thêm 50 dòng</button>
+        </div>
       </article>
     </section>
 
@@ -472,7 +487,10 @@
         <article>
           <h2>Trình sửa Markdown</h2>
           <form id="skill-form">
-            <label>Tên Skill<input name="name" pattern="[a-z0-9][a-z0-9\-]{0,63}" required></label>
+            <label>Tên Skill
+              <input name="name" pattern="[a-z0-9][a-z0-9\-]{0,63}" aria-describedby="skill-name-hint" required>
+              <small id="skill-name-hint" class="field-hint">Chỉ dùng chữ thường, số và dấu gạch ngang (vd: breakout-15m).</small>
+            </label>
             <label>Nội dung<textarea name="text" rows="16" required maxlength="12000"></textarea></label>
             <div class="controls">
               <label class="check"><input type="checkbox" name="enabled" checked> Bật</label>
@@ -501,14 +519,12 @@
               <option value="agy">Agy CLI (Online)</option>
             </select>
           </label>
-          <label>Địa chỉ Ollama<input name="ollama_url" required></label>
-          <label>Model Ollama đã cài<select name="ollama_model" required></select></label>
+          <label class="span-2">Địa chỉ Ollama<input name="ollama_url" required></label>
           <label>Ollama Timeout (giây)<input name="ollama_timeout" type="number" min="5" max="600" required></label>
 
-          <label>Lệnh Agy CLI<input name="agy_bin" required></label>
-          <label>Model từ Agy CLI<select name="agy_model" required></select></label>
-          <label>Agy Effort
-            <select name="agy_effort">
+          <label hidden>Lệnh Agy CLI<input name="agy_bin" required disabled></label>
+          <label hidden>Agy Effort
+            <select name="agy_effort" disabled>
               <option value="low">Low</option>
               <option value="medium">Medium</option>
               <option value="high">High</option>
@@ -516,11 +532,18 @@
               <option value="max">Max</option>
             </select>
           </label>
-          <label>Agy Timeout (giây)<input name="agy_timeout" type="number" min="15" max="600" required></label>
+          <label hidden>Agy Timeout (giây)<input name="agy_timeout" type="number" min="15" max="600" required disabled></label>
 
-          <div class="span-all">
-            <button type="button" id="scan-models" class="secondary">Quét lại</button>
-            <button type="button" id="test-local-model" class="secondary" disabled>Thử model đã chọn</button>
+          <div class="provider-model-row span-all">
+            <label>Model Ollama đã cài<select name="ollama_model" required></select></label>
+            <label hidden>Model từ Agy CLI<select name="agy_model" required disabled></select></label>
+            <div class="controls provider-model-actions">
+              <button type="button" id="scan-models" class="secondary">Quét lại</button>
+              <button type="button" id="test-local-model" class="secondary" disabled>Thử model đã chọn</button>
+            </div>
+          </div>
+
+          <div class="span-all settings-scan-meta">
             <p id="model-scan-status" role="status"></p>
             <div id="local-recommendations"></div>
             <p id="model-test-status" role="status"></p>
@@ -541,7 +564,7 @@
         <div class="panel-header">
           <div>
             <h2>Trạng thái kết nối</h2>
-            <p id="telegram-config"></p>
+            <p id="telegram-config" class="sub-line"></p>
           </div>
           <button id="connection-check" class="secondary">Kiểm tra lại</button>
         </div>

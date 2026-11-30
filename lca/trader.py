@@ -52,25 +52,13 @@ class Trader:
         self._entry_checks = {}
 
     async def configure(self, req: TraderConfigRequest, settings=None):
-        current = self.store.trader_account()
-        if req.reset_wallet:
-            self.store.clear_positions()
-            cash = req.initial_capital
-        else:
-            delta = req.initial_capital - current["initial_capital"]
-            cash = max(0.0, current["cash"] + delta)
-        profile_key = req.risk_profile or current.get("risk_profile") or "balanced"
-        profile_def = RISK_PROFILES.get(profile_key, RISK_PROFILES["balanced"])
-        max_risk_pct = req.max_risk_pct if req.max_risk_pct is not None else (
-            profile_def["max_risk_pct"] if req.risk_profile else current.get("max_risk_pct", 1.5)
+        defaults = RISK_PROFILES.get(req.risk_profile, {})
+        updated = self.store.configure_trader_account(
+            req.initial_capital, req.auto_trade, req.reset_wallet, req.risk_profile,
+            req.max_risk_pct or defaults.get("max_risk_pct"),
+            req.max_leverage or defaults.get("max_leverage"),
         )
-        max_leverage = req.max_leverage if req.max_leverage is not None else (
-            profile_def["max_leverage"] if req.risk_profile else current.get("max_leverage", 3.0)
-        )
-        updated = self.store.save_trader_account(
-            req.initial_capital, cash, current["risk_pct"], current["leverage"], current["fee_bps"], req.auto_trade,
-            risk_profile=profile_key, max_risk_pct=max_risk_pct, max_leverage=max_leverage,
-        )
+        profile_def = RISK_PROFILES[updated["risk_profile"]]
         self.store.add_log(
             "SYSTEM", "TRADER",
             f"{'Reset ví' if req.reset_wallet else 'Cập nhật cấu hình'} · Vốn {updated['initial_capital']:g} USDT · "
@@ -144,7 +132,11 @@ class Trader:
                 confirmed = confirmed and candle.low <= trigger <= candle.high
         if not confirmed:
             raise EntryBlocked(
-                f"Nến xác nhận 15m đóng {candle.close:g}, không đạt điều kiện {kind} tại {trigger:g}",
+                f"Nến xác nhận 15m đóng {candle.close:g}. Điều kiện {kind}: "
+                f"đóng {('≥' if sign > 0 else '≤') if kind == 'pullback' else ('>' if sign > 0 else '<')} "
+                f"{hold_level if kind == 'pullback' else trigger:g}. "
+                + (f"Nến phải giữ SL {stop:g} (đáy {candle.low:g}, đỉnh {candle.high:g})." if kind == "pullback"
+                   else f"Nến phải chạm {trigger:g} (đáy {candle.low:g}, đỉnh {candle.high:g})." if kind == "retest" else ""),
                 terminal=True,
             )
 
@@ -197,6 +189,9 @@ class Trader:
                 raise ValueError(f"Đang có lệnh mở cho {symbol}, hãy đóng lệnh cũ trước")
             return None
 
+        valued = [await self.value_position(pos) for pos in open_positions]
+        if any(pos["mark_price"] is None for pos in valued):
+            raise EntryBlocked("Thiếu mark price live để đánh giá rủi ro của vị thế đang mở")
         minimum_rr = max(MIN_AUTO_TRADE_RR, settings.min_rr) if settings else MIN_AUTO_TRADE_RR
         entry, stop, target, rr, candle, opened_at, mark_event_at = await self.confirmed_fill(record, decision, minimum_rr)
         account = self.store.trader_account()
@@ -204,13 +199,17 @@ class Trader:
             raise ValueError("Vốn khả dụng không đủ để mở lệnh mới")
 
         open_positions = self.store.list_positions(status="OPEN")
-        closed_positions = self.store.list_positions(status="CLOSED", limit=50)
+        if {p["id"] for p in open_positions} != {p["id"] for p in valued}:
+            raise EntryBlocked("Danh sách vị thế vừa thay đổi, cần kiểm tra lại")
+        if any(opened_at - p["mark_event_at_live"] > STALE_MS for p in valued):
+            raise EntryBlocked("Mark price của vị thế đang mở đã cũ")
+        history = self.store.closed_stats(opened_at)
         risk_check = evaluate_trade_intent(
             payload,
             {**decision, "entry": entry, "stop": stop, "target": target, "risk_reward": rr},
             account,
-            open_positions=open_positions,
-            closed_positions=closed_positions,
+            open_positions=valued,
+            closed_stats=history,
             minimum_rr=minimum_rr,
             now_ms=opened_at,
         )
@@ -265,7 +264,7 @@ class Trader:
                 f"🎯 Entry thực tế: <code>{_fmt_price(entry)}</code> · R/R: <code>{rr:.4f}</code>\n"
                 f"🛑 SL: <code>{_fmt_price(stop)}</code>\n"
                 f"🏆 TP: <code>{_fmt_price(target)}</code>\n"
-                f"🧠 AI chọn: Rủi ro <code>{risk_pct:g}%</code> · Đòn bẩy <code>{leverage:g}x</code>\n"
+                f"🛡 Quản lý vốn: Rủi ro <code>{risk_pct:g}%</code> · Đòn bẩy <code>{leverage:g}x</code>\n"
                 f"📦 Khối lượng: <code>{quantity:.6g}</code> · Ký quỹ: <code>{margin:,.2f} USDT</code>"
                 f"</blockquote>"
             )
@@ -287,19 +286,22 @@ class Trader:
                 # Tín hiệu chờ nến kế tiếp không che mất tín hiệu vừa đến kỳ xác nhận.
                 cohort.setdefault(signal["symbol"], signal)
         active = {signal["id"] for signal in cohort.values()}
+        saved = self.store.executions(list(active))
         self._entry_checks = {key: value for key, value in self._entry_checks.items() if key in active}
         open_symbols = {pos["symbol"] for pos in self.store.list_positions(status="OPEN")}
         traded_analyses = {pos["analysis_id"] for pos in self.store.list_positions()}
         for sym, signal in cohort.items():
             analysis_id = signal["id"]
             previous = self._entry_checks.get(analysis_id)
-            if sym in open_symbols or analysis_id in traded_analyses or (previous and previous[1]):
+            if (sym in open_symbols or analysis_id in traded_analyses or (previous and previous[1])
+                    or saved.get(analysis_id, {}).get("terminal")):
                 continue
             try:
                 await self.open_from_analysis(analysis_id, settings=settings)
             except (ValueError, KeyError, TypeError, OverflowError) as exc:
                 issue = str(exc) if isinstance(exc, ValueError) else "Dữ liệu giá live sai định dạng"
                 if not previous or previous[0] != issue:
+                    self.store.save_entry_check(analysis_id, issue, isinstance(exc, EntryBlocked) and exc.terminal)
                     self.store.add_log(signal["symbol"], "TRADER", f"Chưa mở lệnh · {issue}", level="WARN")
                 self._entry_checks[analysis_id] = (issue, isinstance(exc, EntryBlocked) and exc.terminal)
 
@@ -314,8 +316,8 @@ class Trader:
         sign = 1 if pos["direction"] == "LONG" else -1
         gross = sign * (price - pos["entry"]) * pos["quantity"]
         exit_fee = price * pos["quantity"] * fee_rate
-        realized = gross - pos["entry_fee"] - exit_fee
         returned = max(0.0, pos["margin"] + gross - exit_fee)
+        realized = returned - pos["margin"] - pos["entry_fee"]
         closed = self.store.close_position(pos_id, price, exit_fee, realized, reason, returned)
         if closed is None:
             raise ValueError("Vị thế đã được đóng")
@@ -334,7 +336,7 @@ class Trader:
             icon = "🏆 CHỐT LỜI (TP)" if reason == "TP" else "🛑 CẮT LỖ (SL)" if reason == "SL" else "⚪ ĐÓNG LỆNH THỦ CÔNG"
             pnl_icon = "🟢" if realized >= 0 else "🔴"
             msg = (
-                f"{icon} — <b>{escape(pos['symbol'])} ({pos['direction']})</b>\n"
+                f"{icon} (PAPER) — <b>{escape(pos['symbol'])} ({pos['direction']})</b>\n"
                 f"<blockquote>"
                 f"🎯 Entry: <code>{_fmt_price(pos['entry'])}</code> → Exit: <code>{_fmt_price(price)}</code>\n"
                 f"{pnl_icon} <b>Lãi/Lỗ ròng:</b> <code>{realized:+,.2f} USDT</code>\n"
@@ -344,30 +346,42 @@ class Trader:
             await self.telegram.publish(settings, pos["symbol"], pos_id, msg, parse_mode="HTML", channel="trader")
         return closed
 
+    async def value_position(self, pos):
+        try:
+            quote = await self.live_quotes.mark_quote(pos["symbol"])
+            mark = quote["mark_price"]
+            event_at = quote["event_at"]
+        except (DataError, KeyError, TypeError, ValueError):
+            return {**pos, "mark_price": None, "unrealized_pnl": None,
+                    "price_pnl": None, "roe_pct": None}
+        sign = 1 if pos["direction"] == "LONG" else -1
+        gross = sign * (mark - pos["entry"]) * pos["quantity"]
+        net = gross - pos["entry_fee"]
+        return {**pos, "mark_price": mark, "mark_event_at_live": event_at, "price_pnl": gross,
+                "unrealized_pnl": net, "roe_pct": net / pos["margin"] * 100 if pos["margin"] else 0.0}
+
     async def sync_positions(self, settings=None):
         open_positions = self.store.list_positions(status="OPEN")
         closed_events = []
         enriched = []
         for pos in open_positions:
-            try:
-                mark = await self.mark_price(pos["symbol"])
-            except (DataError, KeyError, TypeError, ValueError):
-                enriched.append({**pos, "mark_price": None, "unrealized_pnl": None, "roe_pct": None})
+            pos = await self.value_position(pos)
+            mark = pos["mark_price"]
+            if mark is None:
+                enriched.append(pos)
                 continue
             sign = 1 if pos["direction"] == "LONG" else -1
             hit_stop = mark <= pos["stop"] if sign > 0 else mark >= pos["stop"]
             hit_target = mark >= pos["target"] if sign > 0 else mark <= pos["target"]
             if hit_stop:
-                closed = await self.close_position(pos["id"], pos["stop"], "SL", settings=settings)
+                closed = await self.close_position(pos["id"], mark, "SL", settings=settings)
                 closed_events.append(closed)
                 continue
             if hit_target:
                 closed = await self.close_position(pos["id"], pos["target"], "TP", settings=settings)
                 closed_events.append(closed)
                 continue
-            unrealized = sign * (mark - pos["entry"]) * pos["quantity"] - pos["entry_fee"]
-            roe = (unrealized / pos["margin"] * 100.0) if pos["margin"] > 0 else 0.0
-            enriched.append({**pos, "mark_price": mark, "unrealized_pnl": unrealized, "roe_pct": roe})
+            enriched.append(pos)
         return enriched, closed_events
 
     async def state(self, settings=None):
@@ -381,11 +395,12 @@ class Trader:
         closed_positions = self.store.list_positions(status="CLOSED", limit=50)
         used_margin = sum(p["margin"] for p in open_positions)
         unrealized_total = sum(p["unrealized_pnl"] or 0.0 for p in open_positions)
-        realized_total = sum(p["realized_pnl"] or 0.0 for p in closed_positions)
-        equity = account["cash"] + used_margin + unrealized_total
-        wins = sum(1 for p in closed_positions if (p["realized_pnl"] or 0.0) > 0)
-        win_rate = (wins / len(closed_positions) * 100.0) if closed_positions else None
-        circuit_breaker = evaluate_circuit_breaker(account, open_positions, closed_positions)
+        now = time.time_ns() // 1_000_000
+        history = self.store.closed_stats(now)
+        equity = account["cash"] + used_margin + sum(p["price_pnl"] or 0.0 for p in open_positions)
+        count = history["closed_count"]
+        win_rate = history["wins"] / count * 100 if count else None
+        circuit_breaker = evaluate_circuit_breaker(account, open_positions, closed_stats=history, now_ms=now)
 
         live_prices = {p["symbol"]: p.get("mark_price") for p in open_positions if p.get("mark_price") is not None}
         if hasattr(self.live_quotes, "snapshot"):
@@ -395,7 +410,9 @@ class Trader:
                     live_prices[q["symbol"]] = float(q["mark_price"])
 
         recent_signals = []
-        for sig in self.store.recent_signals(15):
+        signals = self.store.recent_signals(15)
+        executions = self.store.executions([sig["id"] for sig in signals])
+        for sig in signals:
             mark = live_prices.get(sig["symbol"])
             live_rr = None
             if mark is not None and sig.get("stop") and sig.get("target"):
@@ -404,7 +421,7 @@ class Trader:
                 reward = sign * (float(sig["target"]) - mark)
                 if risk > 0 and reward > 0:
                     live_rr = round(reward / risk, 2)
-            recent_signals.append({**sig, "mark_price": mark, "live_rr": live_rr})
+            recent_signals.append({**sig, "execution": executions.get(sig["id"]), "mark_price": mark, "live_rr": live_rr})
 
         return {
             "mode": "paper",
@@ -416,10 +433,10 @@ class Trader:
                 "cash": account["cash"],
                 "used_margin": used_margin,
                 "unrealized_pnl": unrealized_total,
-                "realized_pnl": realized_total,
+                "realized_pnl": history["realized_pnl"],
                 "total_return_pct": ((equity / account["initial_capital"]) - 1.0) * 100.0 if account["initial_capital"] > 0 else 0.0,
                 "open_count": len(open_positions),
-                "closed_count": len(closed_positions),
+                "closed_count": count,
                 "win_rate_pct": win_rate,
             },
             "open_positions": open_positions,

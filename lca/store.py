@@ -93,6 +93,12 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS trader_positions_status
                 ON trader_positions(status, opened_at DESC);
+                CREATE INDEX IF NOT EXISTS trader_positions_closed_at
+                ON trader_positions(status, closed_at);
+                CREATE TABLE IF NOT EXISTS entry_checks (
+                    analysis_id TEXT PRIMARY KEY, reason TEXT NOT NULL, terminal INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS trader_positions_analysis ON trader_positions(analysis_id);
                 CREATE TABLE IF NOT EXISTS process_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     created_at INTEGER NOT NULL,
@@ -157,6 +163,13 @@ class Store:
                 SELECT id, session, symbol, source, model, provider, role, started_at, elapsed_ms, success
                 FROM agent_turns WHERE id < ? ORDER BY id DESC LIMIT ?
             """, (before, limit))]
+
+    def session_turns(self, session):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("""
+                SELECT id, role, provider, model, elapsed_ms, success FROM agent_turns
+                WHERE session=? ORDER BY id
+            """, (session,))]
 
     def agent_transcript(self, turn_id):
         with self.connection() as db:
@@ -316,7 +329,7 @@ class Store:
                 return {**dict(row), "auto_trade": bool(row["auto_trade"])}
             now = time.time_ns() // 1_000_000
             db.execute("""
-                INSERT INTO trader_account (id, initial_capital, cash, risk_pct, leverage, fee_bps, auto_trade, updated_at)
+                INSERT OR IGNORE INTO trader_account (id, initial_capital, cash, risk_pct, leverage, fee_bps, auto_trade, updated_at)
                 VALUES (1, 1000.0, 1000.0, 1.0, 1.0, 5.0, 1, ?)
             """, (now,))
             row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
@@ -371,6 +384,43 @@ class Store:
                   str(risk_profile), float(max_risk_pct), float(max_leverage)))
         return self.trader_account()
 
+    def configure_trader_account(self, capital, auto_trade, reset, profile, max_risk, max_leverage):
+        self.trader_account()
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            account = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
+            cash = capital if reset else account["cash"] + (capital - account["initial_capital"])
+            if cash < 0:
+                raise ValueError("Khoản rút vượt quá số dư khả dụng")
+            if reset:
+                db.execute("DELETE FROM trader_positions")
+            db.execute("""
+                UPDATE trader_account SET initial_capital=?, cash=?, auto_trade=?,
+                    risk_profile=COALESCE(?, risk_profile), max_risk_pct=COALESCE(?, max_risk_pct),
+                    max_leverage=COALESCE(?, max_leverage), updated_at=? WHERE id=1
+            """, (capital, cash, auto_trade, profile, max_risk, max_leverage, time.time_ns() // 1_000_000))
+            row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
+            return {**dict(row), "auto_trade": bool(row["auto_trade"])}
+
+    def closed_stats(self, now_ms):
+        day_start = now_ms - now_ms % 86_400_000
+        with self.connection() as db:
+            row = db.execute("""
+                WITH closed AS (
+                    SELECT realized_pnl, closed_at,
+                        COUNT(CASE WHEN COALESCE(realized_pnl, 0) >= 0 THEN 1 END)
+                            OVER (ORDER BY closed_at DESC, rowid DESC ROWS UNBOUNDED PRECEDING) AS nonlosses
+                    FROM trader_positions WHERE status='CLOSED'
+                )
+                SELECT COUNT(*) AS closed_count, COUNT(CASE WHEN realized_pnl > 0 THEN 1 END) AS wins,
+                    TOTAL(realized_pnl) AS realized_pnl,
+                    TOTAL(CASE WHEN closed_at >= ? THEN realized_pnl END) AS realized_today,
+                    COUNT(CASE WHEN nonlosses=0 AND closed_at IS NOT NULL THEN 1 END) AS losing_streak,
+                    MAX(CASE WHEN nonlosses=0 THEN closed_at END) AS last_loss_at
+                FROM closed
+            """, (day_start,)).fetchone()
+            return dict(row)
+
     def create_position(self, pos, *, risk_pct, fee_bps, force):
         pos_id = uuid4().hex
         with self.connection() as db:
@@ -411,8 +461,9 @@ class Store:
     def list_positions(self, status=None, limit=50):
         with self.connection() as db:
             if status:
+                order = "closed_at" if status == "CLOSED" else "opened_at"
                 rows = db.execute(
-                    "SELECT * FROM trader_positions WHERE status=? ORDER BY opened_at DESC LIMIT ?",
+                    f"SELECT * FROM trader_positions WHERE status=? ORDER BY {order} DESC, rowid DESC LIMIT ?",
                     (status, limit),
                 ).fetchall()
             else:
@@ -438,6 +489,22 @@ class Store:
     def clear_positions(self):
         with self.connection() as db:
             db.execute("DELETE FROM trader_positions")
+
+    def save_entry_check(self, analysis_id, reason, terminal):
+        with self.connection() as db:
+            db.execute("INSERT OR REPLACE INTO entry_checks VALUES (?, ?, ?)", (analysis_id, reason, terminal))
+
+    def executions(self, ids):
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with self.connection() as db:
+            checks = {row["analysis_id"]: {"reason": row["reason"], "terminal": bool(row["terminal"])}
+                      for row in db.execute(f"SELECT * FROM entry_checks WHERE analysis_id IN ({placeholders})", ids)}
+            for row in db.execute(f"""SELECT analysis_id, status, close_reason, entry, exit_price
+                                      FROM trader_positions WHERE analysis_id IN ({placeholders})""", ids):
+                checks[row["analysis_id"]] = dict(row)
+        return checks
 
     def recent_signals(self, limit=15, *, since=0):
         with self.connection() as db:

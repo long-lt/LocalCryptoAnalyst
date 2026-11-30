@@ -2,6 +2,8 @@ import argparse
 import asyncio
 from datetime import datetime
 import logging
+import sqlite3
+from contextlib import closing
 import time
 
 import httpx
@@ -18,7 +20,7 @@ from .store import Store
 from .trader import MIN_AUTO_TRADE_RR, Trader
 
 log = logging.getLogger("lca.monitor")
-MONITOR_MODEL = "qwen3:8b"
+DEFAULT_INTERVAL = 240
 
 
 def _load_effective_settings(base: Settings, store: Store) -> Settings:
@@ -31,8 +33,6 @@ def _load_effective_settings(base: Settings, store: Store) -> Settings:
 async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, trader=None):
     settings = _load_effective_settings(base_settings, store)
     updates = {"min_rr": max(settings.min_rr, MIN_AUTO_TRADE_RR)}
-    if settings.ai_provider == "ollama":
-        updates["ollama_model"] = MONITOR_MODEL
     settings = settings.model_copy(update=updates)
     if trader is not None:
         try:
@@ -71,6 +71,7 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
                         await trader.process_pending(settings, (sym,))
                     except Exception:
                         log.exception("Trader immediate process_pending failed")
+            if telegram is not None:
                 status = await telegram.analysis(settings, result)
                 signals_sent += status == "sent"
             if trader is not None:
@@ -94,16 +95,60 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
             "signals": signals_sent, "pending": pending_signals}
 
 
-async def watch_entries(trader, store, settings, symbols):
+async def watch_entries(trader, store, settings, symbols, status):
     store.add_log("SYSTEM", "TRADER", "Theo dõi tín hiệu mỗi 2 giây · xác nhận nến 15m, kiểm tra R/R tại mark price WebSocket và theo dõi SL/TP")
     while True:
         try:
             eff = _load_effective_settings(settings, store)
             await trader.sync_positions(settings=eff)
             await trader.process_pending(eff, symbols)
+            status["last_wallet_check"] = time.time_ns() // 1_000_000
         except Exception:
             log.exception("Không kiểm tra được tín hiệu hoặc vị thế realtime")
         await asyncio.sleep(2)
+
+
+async def run_automation(symbols, store, market, pipeline, telegram, settings, trader,
+                         status, *, interval=DEFAULT_INTERVAL, once=False):
+    # A separate SQLite file holds the process lock without blocking wallet transactions.
+    with closing(sqlite3.connect(str(settings.db.resolve()) + ".monitor.sqlite3", timeout=0)) as lock:
+        while True:
+            try:
+                lock.execute("BEGIN IMMEDIATE")
+                break
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY:
+                    raise
+                status["state"] = "standby"
+                if once:
+                    raise RuntimeError("Một Monitor khác đang quản lý ví paper này") from exc
+                await asyncio.sleep(5)
+
+        status["state"] = "running"
+        selected = ANALYSIS_SYMBOLS if symbols is None else symbols
+        watcher = None if once else asyncio.create_task(watch_entries(trader, store, settings, selected, status))
+        try:
+            while True:
+                started = time.monotonic()
+                status["last_cycle_started"] = time.time_ns() // 1_000_000
+                try:
+                    summary = await run_cycle(selected, store, market, pipeline, telegram, settings,
+                                              trader=trader if once else None)
+                    status["last_cycle"] = summary
+                    status["last_cycle_finished"] = time.time_ns() // 1_000_000
+                    status.pop("cycle_error", None)
+                except Exception as exc:
+                    status["cycle_error"] = type(exc).__name__
+                    log.exception("Monitor cycle failed")
+                if once:
+                    await trader.process_pending(_load_effective_settings(settings, store), selected)
+                    return
+                await asyncio.sleep(max(5, interval - (time.monotonic() - started)))
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+            status["state"] = "stopped"
 
 
 async def main():
@@ -129,26 +174,8 @@ async def main():
         pipeline = Pipeline(market, agents, skills, store)
         trader = Trader(client, store, telegram, live_quotes=LocalLiveQuotes(http))
 
-        symbols = fixed if fixed is not None else ANALYSIS_SYMBOLS
-        entry_watch = asyncio.create_task(watch_entries(trader, store, base, symbols)) if not args.once else None
-        try:
-            while True:
-                started = time.monotonic()
-                try:
-                    await run_cycle(fixed, store, market, pipeline, telegram, base, trader=trader)
-                except Exception:
-                    log.exception("Monitor cycle failed")
-                if args.once:
-                    await trader.process_pending(_load_effective_settings(base, store), symbols)
-                    break
-                elapsed = time.monotonic() - started
-                wait = max(5.0, args.interval - elapsed)
-                print(f"Vòng vừa chạy {elapsed:.0f}s · vòng kế tiếp sau {wait:.0f}s...", flush=True)
-                await asyncio.sleep(wait)
-        finally:
-            if entry_watch is not None:
-                entry_watch.cancel()
-                await asyncio.gather(entry_watch, return_exceptions=True)
+        await run_automation(fixed, store, market, pipeline, telegram, base, trader, {},
+                             interval=args.interval, once=args.once)
 
 
 if __name__ == "__main__":

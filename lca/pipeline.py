@@ -1,4 +1,5 @@
 import time
+from uuid import uuid4
 
 from .agents import (agent_conversation, ANALYST, CRITIC, PERIODIC_ANALYST, PERIODIC_CRITIC, PERIODIC_PROMPT_VERSION,
                      PROMPT_VERSION, SYNTH, AgentError, Review, Summary, Thesis, active_model_label)
@@ -121,10 +122,11 @@ class Pipeline:
 
     async def analyze(self, symbol, settings, universe=None, on_step=None, *, periodic=False):
         symbol = analysis_symbol(symbol)
-        with agent_conversation(symbol, "Monitor" if periodic else "Phân tích"):
-            return await self._analyze(symbol, settings, universe, on_step, periodic=periodic)
+        session = uuid4().hex
+        with agent_conversation(symbol, "Monitor" if periodic else "Phân tích", session_id=session):
+            return await self._analyze(symbol, settings, universe, on_step, periodic=periodic, session=session)
 
-    async def _analyze(self, symbol, settings, universe, on_step, *, periodic):
+    async def _analyze(self, symbol, settings, universe, on_step, *, periodic, session):
         trace = []
 
         def emit(step_id, title, kind, status, summary="", details=None, duration_ms=None):
@@ -148,7 +150,7 @@ class Pipeline:
                 self.store.add_log(symbol, stage, f"{title}{dur}: {summary}", level=level)
 
         model_label = active_model_label(settings)
-        result = {"symbol": symbol, "venue": VENUE, "snapshot": None, "model": model_label,
+        result = {"agent_session": session, "symbol": symbol, "venue": VENUE, "snapshot": None, "model": model_label,
                   "started_at": time.time_ns() // 1_000_000,
                   "prompt_version": PROMPT_VERSION, "policy": {"min_rr": settings.min_rr},
                   "skill_refs": [], "attempts": [], "summary": None, "timeframes": TIMEFRAMES, "trace": trace}

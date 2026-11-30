@@ -29,6 +29,7 @@ from .indicators import indicators, normalize
 from .live import LiveQuotes
 from .live_monitor import LiveMonitor, parse_depth_symbols
 from .market import Market, TIMEFRAMES
+from .monitor import run_automation
 from .notifications import Telegram
 from .pipeline import Pipeline
 from .scanner import Scanner
@@ -127,14 +128,24 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 log_dir=state.base.live_log_dir,
                 depth_symbols=parse_depth_symbols(state.base.live_depth_symbols),
                 latency_window=state.base.live_latency_window,
+                csv_enabled=state.base.live_csv_enabled,
             )
             state.trader = Trader(state.binance, state.store, state.telegram, live_quotes=state.live)
             live_task = asyncio.create_task(state.live.run()) if transport is None else None
+            state.automation = {"state": "inactive", "last_wallet_check": None, "last_cycle_started": None}
+            worker = None
             if transport is None:
                 state.live_monitor.start()
+                worker = asyncio.create_task(run_automation(
+                    ANALYSIS_SYMBOLS, state.store, state.market, state.pipeline, state.telegram,
+                    state.base, state.trader, state.automation,
+                ))
             try:
                 yield
             finally:
+                if worker is not None:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
                 await state.live_monitor.stop()
                 if live_task is not None:
                     live_task.cancel()
@@ -392,12 +403,18 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             "selector_notes": notes,
         }
 
+    @app.get("/api/automation")
+    async def automation_status():
+        return {**state.automation, "symbols": ANALYSIS_SYMBOLS,
+                "open_symbols": [p["symbol"] for p in state.store.list_positions(status="OPEN")],
+                "auto_trade": state.store.trader_account()["auto_trade"]}
+
     @app.get("/api/risk/status")
     async def risk_status():
-        account = state.store.trader_account()
         open_positions, _ = await state.trader.sync_positions(settings=settings())
-        closed_positions = state.store.list_positions(status="CLOSED", limit=50)
-        return evaluate_circuit_breaker(account, open_positions, closed_positions)
+        now = time.time_ns() // 1_000_000
+        return evaluate_circuit_breaker(state.store.trader_account(), open_positions,
+                                        closed_stats=state.store.closed_stats(now), now_ms=now)
 
     @app.get("/api/live-monitor/health")
     async def live_monitor_health():
@@ -506,6 +523,9 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         record = state.store.get(record_id)
         if not record:
             raise HTTPException(404, "Không tìm thấy bản ghi")
+        if record["kind"] == "analysis":
+            record["execution"] = state.store.executions([record_id]).get(record_id)
+            record["turns"] = state.store.session_turns(record["payload"].get("agent_session"))
         return record
 
     @app.get("/api/agent-turns")
@@ -635,6 +655,11 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.websocket("/api/trader/ws")
     async def trader_websocket(websocket: WebSocket):
+        scheme = "https" if websocket.url.scheme == "wss" else "http"
+        expected = f"{scheme}://{websocket.headers.get('host', '')}"
+        if websocket.headers.getlist("origin") != [expected]:
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         try:
             while True:
@@ -652,7 +677,10 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     @app.put("/api/trader/config")
     async def update_trader_config(body: TraderConfigRequest):
         current = settings()
-        await state.trader.configure(body, settings=current)
+        try:
+            await state.trader.configure(body, settings=current)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         return await state.trader.state(current)
 
     @app.post("/api/trader/open/{analysis_id}")

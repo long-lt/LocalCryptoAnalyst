@@ -14,6 +14,7 @@ class Settings(BaseModel):
     skills: Path = Path("skills")
     live_log_dir: Path = Path("data/live_logs")
     live_depth_symbols: str = "BTCUSDT,ETHUSDT,BNBUSDT"
+    live_csv_enabled: bool = True
     live_latency_window: int = Field(default=5000, ge=100, le=50000)
     ai_provider: Literal["ollama", "agy"] = "ollama"
     ollama_url: str = "http://127.0.0.1:11434"
@@ -30,7 +31,7 @@ class Settings(BaseModel):
     monitor_skip_no_setup: bool = True
     telegram_token: str = Field(default="", repr=False)
     telegram_chat_id: str = Field(default="", repr=False)
-    telegram_notify_no_trade: bool = False
+    telegram_notify_no_trade: bool = True
 
     @field_validator("scan_max_symbols", "scan_ai_limit")
     @classmethod

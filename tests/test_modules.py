@@ -395,7 +395,7 @@ def test_monitor_only_analyzes_selected_three_symbols(tmp_path):
     async def analyze(symbol, settings, *, universe, periodic):
         analyzed.append(symbol)
         assert periodic
-        assert settings.ollama_model == "qwen3:8b" and settings.min_rr == 1.5
+        assert settings.ollama_model == "other:8b" and settings.min_rr == 1.5
         return {"decision": {"direction": "NO TRADE"}, "plans": {},
                 "snapshot": _snapshot(100), "attempts": [{"reviewer": {"verdict": "ACCEPT"}}]}
 

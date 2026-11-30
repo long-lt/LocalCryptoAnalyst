@@ -2,16 +2,50 @@
 
 const $ = (id) => document.getElementById(id);
 const fmt = new Intl.NumberFormat("vi-VN", {maximumSignificantDigits: 6});
-const decFmt = (digits) => new Intl.NumberFormat("vi-VN", {maximumFractionDigits: digits});
+const fixedFmtCache = new Map();
+const fixedFmt = (digits) => {
+  if (!fixedFmtCache.has(digits)) {
+    fixedFmtCache.set(digits, new Intl.NumberFormat("vi-VN", {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    }));
+  }
+  return fixedFmtCache.get(digits);
+};
 const time = (value) => value == null ? "—" : new Date(value).toLocaleString("vi-VN");
+const shortTime = (value) => {
+  if (value == null) return "—";
+  const d = new Date(value);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mo = String(d.getMonth() + 1).padStart(2, "0");
+  return `${hh}:${mm} ${dd}/${mo}`;
+};
 const num = (value) => value == null || Number.isNaN(Number(value)) ? "—" : fmt.format(Number(value));
-const dec = (value, digits = 2) => value == null || Number.isNaN(Number(value)) ? "—" : decFmt(digits).format(Number(value));
+const dec = (value, digits = 2) => value == null || Number.isNaN(Number(value)) ? "—" : fixedFmt(digits).format(Number(value));
+const priceDigits = (value) => {
+  const a = Math.abs(Number(value));
+  return a >= 100 ? 2 : a >= 1 ? 4 : 6;
+};
 const price = (value) => {
   if (value == null || Number.isNaN(Number(value))) return "—";
-  const v = Number(value), a = Math.abs(v);
-  return decFmt(a >= 1000 ? 2 : a >= 1 ? 4 : 6).format(v);
+  const v = Number(value);
+  return fixedFmt(priceDigits(v)).format(v);
 };
 const pct = (value, digits = 2) => value == null || Number.isNaN(Number(value)) ? "—" : dec(Number(value) * 100, digits) + "%";
+const signedCls = (value, eps = 0.0001) => {
+  const v = Number(value);
+  if (!Number.isFinite(v) || Math.abs(v) < eps) return "";
+  return v > 0 ? "positive" : "negative";
+};
+const signedDec = (value, digits = 2, suffix = "", eps = 0.0001) => {
+  if (value == null || Number.isNaN(Number(value))) return "—";
+  const v = Number(value);
+  const clean = Math.abs(v) < eps ? 0 : v;
+  const prefix = clean > 0 ? "+" : "";
+  return prefix + dec(clean, digits) + suffix;
+};
 
 let snapshot;
 let timeframe = "15m";
@@ -26,7 +60,13 @@ let liveRequest = false;
 let liveQuotes = new Map();
 let backtestObservers = [];
 let logTimer = null;
+let logLimit = 50;
 let traderTimer = null;
+let traderInitialLoaded = false;
+
+/* Chart interactive state */
+let chartHoverIndex = -1;
+let chartMeta = null;
 
 /* Live Monitor state */
 const lmSymbols = new Map();
@@ -39,6 +79,9 @@ let lmStatsTimer = null;
 let lmRenderPending = false;
 let lmActive = false;
 let lmLastUpdate = 0;
+
+/* Active background jobs tracking */
+const activeJobWatchers = new Map();
 
 function clearBacktestObservers() {
   for (const observer of backtestObservers) observer.disconnect();
@@ -59,6 +102,31 @@ function button(label, handler, cls = "secondary") {
   return result;
 }
 
+function skeletonBlock(lines = 3) {
+  const wrap = el("div", null, "skeleton-stack");
+  const widths = ["w-40", "w-85", "w-65"];
+  for (let i = 0; i < lines; i++) {
+    wrap.append(el("div", null, `skeleton-line ${widths[i % widths.length]}`));
+  }
+  return wrap;
+}
+
+function themeTokens() {
+  const cs = getComputedStyle(document.documentElement);
+  const read = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
+  return {
+    line: read("--line", "#242830"),
+    lineStrong: read("--line-strong", "#343a46"),
+    muted: read("--muted", "#9aa2b1"),
+    text: read("--text", "#f1f3f6"),
+    accent: read("--accent", "#e5be73"),
+    green: read("--green", "#4ec898"),
+    red: read("--red", "#ec7a84"),
+    blue: read("--blue", "#8cbef7"),
+    surface: read("--surface", "#111316"),
+  };
+}
+
 async function api(path, method = "GET", data) {
   const response = await fetch("/api/" + path, {
     method,
@@ -68,20 +136,37 @@ async function api(path, method = "GET", data) {
     } : {}),
   });
   if (response.status === 204) return null;
-  const body = await response.json();
+  const raw = await response.text();
+  let body = null;
+  if (raw) {
+    try {
+      body = JSON.parse(raw);
+    } catch {
+      body = null;
+    }
+  }
   if (!response.ok) {
-    const detail = Array.isArray(body.detail) ? body.detail.map((issue) =>
-      [issue.loc?.at(-1), issue.msg].filter(Boolean).join(" · ")).join(" / ") : body.detail;
-    throw new Error(detail || "Yêu cầu thất bại");
+    const detail = body && Array.isArray(body.detail)
+      ? body.detail.map((issue) => [issue.loc?.at(-1), issue.msg].filter(Boolean).join(" · ")).join(" / ")
+      : body?.detail;
+    throw new Error(detail || `Máy chủ gặp lỗi (HTTP ${response.status}). Vui lòng thử lại.`);
+  }
+  if (raw.trim() && body === null) {
+    throw new Error("Phản hồi máy chủ không đúng định dạng JSON.");
   }
   return body;
 }
 
-function status(id, message, error = false) {
+function status(id, message, error = false, retryFn = null) {
   const target = $(id);
   if (!target) return;
-  target.textContent = message;
+  target.replaceChildren();
   target.classList.toggle("error", error);
+  if (!message) return;
+  target.append(el("span", message));
+  if (error && typeof retryFn === "function") {
+    target.append(button("Thử lại", retryFn, "secondary status-retry"));
+  }
 }
 
 function task(formId, statusId, pending, action) {
@@ -105,23 +190,26 @@ function table(columns, rows, emptyText = "Chưa có kết quả.") {
   const root = el("div", null, "table-scroll");
   const grid = el("table");
   const header = grid.createTHead().insertRow();
-  for (const col of columns) {
-    const th = el("th", col);
+  const colDefs = columns.map((col) => typeof col === "string" ? {label: col, cls: ""} : col);
+  for (const col of colDefs) {
+    const th = el("th", col.label, col.cls || "");
     th.scope = "col";
     header.append(th);
   }
   const body = grid.createTBody();
   for (const row of rows) {
     const tr = body.insertRow();
-    for (const value of row) {
+    row.forEach((value, idx) => {
+      const cls = colDefs[idx]?.cls || "";
       const cell = tr.insertCell();
+      if (cls) cell.className = cls;
       if (value instanceof Node) cell.append(value);
       else cell.textContent = value ?? "—";
-    }
+    });
   }
   if (!rows.length) {
     const cell = body.insertRow().insertCell();
-    cell.colSpan = columns.length;
+    cell.colSpan = colDefs.length;
     cell.textContent = emptyText;
     cell.style.color = "var(--muted)";
   }
@@ -160,6 +248,7 @@ const trend = (value) => trendLabels[value] || value;
 const trendCls = (value) => value === "BULLISH" || value === "UPTREND" ? "positive"
   : value === "BEARISH" || value === "DOWNTREND" ? "negative" : "";
 const dirBadgeCls = (dir) => dir === "LONG" ? "done" : dir === "SHORT" ? "error" : "blocked";
+const verdictBadgeCls = (v) => v === "ACCEPT" ? "done" : v === "REJECT" ? "error" : "blocked";
 const notification = (value) => ({
   sent: "Đã gửi qua Telegram.", failed: "Gửi Telegram thất bại.",
   disabled: "Telegram chưa được cấu hình.", filtered: "Không gửi vì đang lọc NO TRADE.",
@@ -197,7 +286,9 @@ async function overview() {
     syncActiveQuote();
     renderLiveQuotes();
   } catch (error) {
-    $("quotes").replaceChildren(el("p", error.message, "status error"));
+    const box = el("p", null, "status error");
+    box.append(el("span", error.message), button("Thử lại", overview, "secondary status-retry"));
+    $("quotes").replaceChildren(box);
   }
 }
 
@@ -229,6 +320,8 @@ async function refreshLiveQuotes() {
     const {quotes} = await api("market/live");
     liveQuotes = new Map(quotes.map((quote) => [quote.symbol, quote]));
     renderLiveQuotes();
+    const current = quotes.filter(q => q.status === "live");
+    $("ops-feed").textContent = current.length ? `${current.length}/${quotes.length} mã trực tiếp · ${time(Math.max(...current.map(q => q.event_at)))}` : "Chưa có giá mới";
     const selected = liveQuotes.get(snapshot?.symbol);
     const lastClose = snapshot?.timeframes["15m"]?.last_closed_at;
     if (liveTimer && !marketLoading && selected?.status === "live" && lastClose
@@ -238,6 +331,7 @@ async function refreshLiveQuotes() {
       overview();
     }
   } catch {
+    $("ops-feed").textContent = "Mất kết nối";
     for (const item of liveQuotes.values()) item.status = "stale";
     renderLiveQuotes();
   } finally {
@@ -256,6 +350,7 @@ async function loadMarket(symbol, {refresh = false} = {}) {
   marketLoading = true;
   if (!refresh) {
     snapshot = null;
+    chartHoverIndex = -1;
     renderFrame();
     status("frame-status", `Đang tải ${symbol.toUpperCase()}…`);
   }
@@ -263,21 +358,47 @@ async function loadMarket(symbol, {refresh = false} = {}) {
     const result = await api("market/" + encodeURIComponent(symbol.trim()));
     if (request !== marketRequest) return;
     snapshot = result;
+    marketLoading = false;
     syncActiveQuote();
     renderFrame();
     renderLiveQuotes();
   } catch (error) {
     if (request !== marketRequest) return;
-    status("frame-status", error.message, true);
-  } finally {
-    if (request === marketRequest) marketLoading = false;
+    marketLoading = false;
+    renderFrame();
+    status("frame-status", error.message, true, () => loadMarket(symbol));
   }
+}
+
+function computeEmaSeries(candles, period) {
+  const out = new Array(candles.length).fill(null);
+  if (candles.length < period) return out;
+  let sum = 0;
+  for (let i = 0; i < period; i++) sum += Number(candles[i].close);
+  let ema = sum / period;
+  out[period - 1] = ema;
+  const k = 2 / (period + 1);
+  for (let i = period; i < candles.length; i++) {
+    ema = Number(candles[i].close) * k + ema * (1 - k);
+    out[i] = ema;
+  }
+  return out;
+}
+
+function niceStep(range, count = 4) {
+  const rough = range / count;
+  if (!Number.isFinite(rough) || rough <= 0) return 1;
+  const pow = Math.pow(10, Math.floor(Math.log10(rough)));
+  const frac = rough / pow;
+  const mult = frac <= 1.5 ? 1 : frac <= 3 ? 2 : frac <= 7 ? 5 : 10;
+  return mult * pow;
 }
 
 function renderFrame() {
   $("frames").replaceChildren(...["15m", "1h", "4h", "1d"].map((tf) => {
     const tab = button(tf.toUpperCase(), () => {
       timeframe = tf;
+      chartHoverIndex = -1;
       renderFrame();
       $("frames").querySelector("[aria-pressed=true]")?.focus();
     });
@@ -287,9 +408,17 @@ function renderFrame() {
   }));
   const frame = snapshot?.timeframes[timeframe];
   if (!frame) {
-    $("indicators").replaceChildren();
-    $("structure").replaceChildren(el("p", "Chưa có dữ liệu."));
-    $("futures").replaceChildren(el("p", "Chưa có dữ liệu."));
+    if (marketLoading) {
+      $("indicators").replaceChildren();
+      $("structure").replaceChildren(skeletonBlock(3));
+      $("futures").replaceChildren(skeletonBlock(4));
+      $("chart-empty").textContent = "Đang tải biểu đồ nến & chỉ báo…";
+    } else {
+      $("indicators").replaceChildren();
+      $("structure").replaceChildren(el("p", "Chưa có dữ liệu."));
+      $("futures").replaceChildren(el("p", "Chưa có dữ liệu."));
+      $("chart-empty").textContent = "Chưa có dữ liệu biểu đồ";
+    }
     $("chart").hidden = false;
     $("chart-empty").hidden = false;
     chart();
@@ -300,38 +429,52 @@ function renderFrame() {
   $("chart-empty").hidden = true;
   const atrPct = i.close ? (i.atr14 / i.close) : null;
   const rsiCls = i.rsi14 >= 70 ? "negative" : i.rsi14 <= 30 ? "positive" : "";
-  const histCls = i.macd_histogram > 0 ? "positive" : i.macd_histogram < 0 ? "negative" : "";
-  $("indicators").replaceChildren(...[
-    ["Giá đóng", price(i.close)],
-    ["Xu hướng", trend(i.trend), trendCls(i.trend)],
+  const histCls = signedCls(i.macd_histogram);
+  const indicators = [
+    ["Giá đóng", price(i.close), "", "Giá đóng cửa cây nến gần nhất đã khép"],
+    ["Xu hướng", trend(i.trend), trendCls(i.trend), "Định hướng tổng hợp từ EMA 20/50/200"],
     ["EMA 20", price(i.ema20)],
     ["EMA 50", price(i.ema50)],
     ["EMA 200", price(i.ema200)],
-    ["RSI 14", dec(i.rsi14, 2), rsiCls],
+    ["RSI 14", dec(i.rsi14, 2), rsiCls, "Relative Strength Index (14 nến): ≥70 quá mua, ≤30 quá bán"],
     ["MACD", dec(i.macd, 2)],
     ["Signal", dec(i.macd_signal, 2)],
     ["Histogram", dec(i.macd_histogram, 2), histCls],
-    ["ATR 14", price(i.atr14)],
-    ["Biến động (ATR%)", pct(atrPct, 2)],
+    ["ATR 14", price(i.atr14), "", "Average True Range — biên độ biến động trung bình 14 nến"],
+    ["Biến động (ATR%)", pct(atrPct, 2), "", "Tỷ lệ ATR14 trên giá đóng cửa"],
     ["Volume", dec(i.volume, 2)],
     ["Volume SMA 20", dec(i.volume_sma20, 2)],
     ["Tỷ lệ volume", `${dec(i.volume_ratio, 2)}x`],
-    ["Hỗ trợ", price(i.support)],
-    ["Kháng cự", price(i.resistance)],
-  ].map(([name, value, cls]) => {
+    ["Hỗ trợ", price(i.support), "", "Vùng hỗ trợ kỹ thuật gần nhất trên khung đang xem"],
+    ["Kháng cự", price(i.resistance), "", "Vùng kháng cự kỹ thuật gần nhất trên khung đang xem"],
+  ];
+  $("indicators").replaceChildren(...indicators.map(([name, value, cls, hint]) => {
     const node = el("div", null, "metric");
-    node.append(el("span", name), el("strong", value, cls || ""));
+    const label = el("span", name);
+    if (hint) label.title = hint;
+    node.append(label, el("strong", value, cls || ""));
     return node;
   }));
 
   const s = frame.structure;
   const biasLine = el("p");
   biasLine.append(el("span", "Thiên hướng: "), el("strong", trend(s.bias), trendCls(s.bias)));
+  const eventHints = {
+    SWEEP: "SWEEP: Quét thanh khoản qua đỉnh/đáy cũ rồi rút chân",
+    BOS: "BOS: Break of Structure — phá vỡ cấu trúc thuận xu hướng",
+    CHOCH: "CHOCH: Change of Character — tín hiệu đảo chiều cấu trúc",
+  };
   $("structure").replaceChildren(
     biasLine,
-    table(["Sự kiện", "Mức giá", "Thời điểm"],
-      [...s.events].reverse().map((e) => [e.kind, price(e.price), time(e.time)]),
-      "Chưa ghi nhận sự kiện cấu trúc."),
+    table(
+      ["Sự kiện", {label: "Mức giá", cls: "num"}, "Thời điểm"],
+      [...s.events].reverse().map((e) => {
+        const kindNode = el("span", e.kind);
+        if (eventHints[e.kind]) kindNode.title = eventHints[e.kind];
+        return [kindNode, price(e.price), time(e.time)];
+      }),
+      "Chưa ghi nhận sự kiện cấu trúc.",
+    ),
     detail("Swing đã xác nhận và tạm thời", {highs: s.swing_highs, lows: s.swing_lows, provisional: s.provisional}),
   );
 
@@ -340,8 +483,8 @@ function renderFrame() {
     definitions([
       ["Mark price", price(f.funding?.mark_price)],
       ["Funding", pct(f.funding?.rate, 4)],
-      ["Open Interest", dec(f.open_interest?.quantity, 2)],
-      ["Thay đổi OI", pct(f.oi_context?.oi_change, 2)],
+      ["Open Interest (OI)", dec(f.open_interest?.quantity, 2)],
+      ["Thay đổi OI (kỳ trước)", pct(f.oi_context?.oi_change, 2)],
       ["Taker buy / sell", `${dec(f.taker.buy_volume, 2)} / ${dec(f.taker.sell_volume, 2)}`],
       ["Tỷ trọng taker buy", pct(f.taker.buy_share, 2)],
       ["Lệch sổ lệnh", pct(f.order_book?.imbalance, 2)],
@@ -355,7 +498,7 @@ function renderFrame() {
   chart();
 }
 
-function draw(canvas, points) {
+function draw(canvas, points, options = {}) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   if (!width || !height) return;
@@ -364,62 +507,247 @@ function draw(canvas, points) {
   canvas.height = height * ratio;
   const ctx = canvas.getContext("2d");
   ctx.scale(ratio, ratio);
-  if (!points.length) return;
+  if (!points.length) {
+    if (canvas.id === "chart") chartMeta = null;
+    return;
+  }
+
+  const colors = themeTokens();
   const candleChart = "high" in points[0];
-  const high = Math.max(...points.map((c) => candleChart ? c.high : c.equity));
-  const low = Math.min(...points.map((c) => candleChart ? c.low : c.equity));
-  const spread = high - low || high * 0.01 || 1;
-  const pad = 14, bottom = height - 28, right = Math.max(pad + 15, width - 86);
+  const rawHigh = Math.max(...points.map((c) => candleChart ? c.high : c.equity));
+  const rawLow = Math.min(...points.map((c) => candleChart ? c.low : c.equity));
+  const rawSpread = rawHigh - rawLow || rawHigh * 0.01 || 1;
+  const paddedLow = rawLow - rawSpread * 0.08;
+  const paddedHigh = rawHigh + rawSpread * 0.08;
+  const tickStep = niceStep(paddedHigh - paddedLow, 4);
+  const low = Math.floor(paddedLow / tickStep) * tickStep;
+  const high = Math.ceil(paddedHigh / tickStep) * tickStep;
+  const spread = high - low || 1;
+
+  const pad = 14;
+  const bottom = height - 28;
+  const right = Math.max(pad + 20, width - 88);
   const y = (value) => bottom - (value - low) * (bottom - pad) / spread;
   const step = (right - pad) / points.length;
   const x = (index) => pad + (index + 0.5) * step;
+
   ctx.font = "11px -apple-system, system-ui, sans-serif";
-  for (let j = 0; j <= 4; j++) {
-    const level = low + (high - low) * j / 4;
-    const cy = bottom - j * (bottom - pad) / 4;
-    ctx.strokeStyle = "#1f2937";
-    ctx.beginPath(); ctx.moveTo(pad, cy); ctx.lineTo(right, cy); ctx.stroke();
-    ctx.fillStyle = "#8e9eb2";
-    ctx.fillText(num(level), right + 6, cy + 4);
+  const tickCount = Math.max(2, Math.min(6, Math.round((high - low) / tickStep)));
+  for (let j = 0; j <= tickCount; j++) {
+    const level = low + (high - low) * j / tickCount;
+    const cy = bottom - j * (bottom - pad) / tickCount;
+    ctx.strokeStyle = j === 0 ? colors.lineStrong : colors.line;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pad, cy);
+    ctx.lineTo(right, cy);
+    ctx.stroke();
+    ctx.fillStyle = colors.muted;
+    ctx.fillText(candleChart ? price(level) : num(level), right + 6, cy + 4);
   }
+
   if (!candleChart) {
-    ctx.strokeStyle = "#e5be73";
-    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = colors.accent;
+    ctx.lineWidth = 1.75;
     ctx.beginPath();
     points.forEach((c, i) => i ? ctx.lineTo(x(i), y(c.equity)) : ctx.moveTo(x(i), y(c.equity)));
     ctx.stroke();
   } else {
+    // Optional Support / Resistance dashed overlays
+    if (options.showSR && options.indicators) {
+      const drawLevel = (val, color, label) => {
+        if (val == null || val < low || val > high) return;
+        const ly = y(val);
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.globalAlpha = 0.55;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pad, ly);
+        ctx.lineTo(right, ly);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = color;
+        ctx.fillText(`${label} ${price(val)}`, pad + 6, Math.max(pad + 10, ly - 4));
+        ctx.restore();
+      };
+      drawLevel(options.indicators.support, colors.green, "HT");
+      drawLevel(options.indicators.resistance, colors.red, "KC");
+    }
+
+    // Candlesticks
     points.forEach((c, i) => {
-      ctx.fillStyle = ctx.strokeStyle = c.close >= c.open ? "#52c99f" : "#eb7d87";
-      ctx.beginPath(); ctx.moveTo(x(i), y(c.high)); ctx.lineTo(x(i), y(c.low)); ctx.stroke();
+      ctx.fillStyle = ctx.strokeStyle = c.close >= c.open ? colors.green : colors.red;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(x(i), y(c.high));
+      ctx.lineTo(x(i), y(c.low));
+      ctx.stroke();
       const body = Math.max(1.5, Math.min(8, step * 0.68));
       ctx.fillRect(x(i) - body / 2, y(Math.max(c.open, c.close)), body, Math.max(1.5, Math.abs(y(c.open) - y(c.close))));
     });
+
+    // Optional EMA 20 & EMA 50 overlays
+    if (options.showEma && options.allCandles?.length) {
+      const sliceOffset = Math.max(0, options.allCandles.length - points.length);
+      const drawEma = (series, color) => {
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        let started = false;
+        for (let i = 0; i < points.length; i++) {
+          const val = series[sliceOffset + i];
+          if (val == null) continue;
+          const px = x(i), py = y(val);
+          if (!started) {
+            ctx.moveTo(px, py);
+            started = true;
+          } else {
+            ctx.lineTo(px, py);
+          }
+        }
+        ctx.stroke();
+        ctx.restore();
+      };
+      drawEma(computeEmaSeries(options.allCandles, 20), colors.accent);
+      drawEma(computeEmaSeries(options.allCandles, 50), colors.blue);
+    }
   }
-  ctx.fillStyle = "#8e9eb2";
-  ctx.fillText(time(points[0].start ?? points[0].at), pad, height - 8);
-  if (width > 340) {
-    const last = time(points.at(-1).start ?? points.at(-1).at);
-    ctx.fillText(last, right - ctx.measureText(last).width, height - 8);
+
+  // Evenly distributed X-axis timestamps (3 on narrow, 5 on desktop)
+  ctx.fillStyle = colors.muted;
+  const xMarks = width > 560 ? 5 : 3;
+  for (let m = 0; m < xMarks; m++) {
+    const idx = Math.min(points.length - 1, Math.round((points.length - 1) * m / (xMarks - 1)));
+    const label = shortTime(points[idx].start ?? points[idx].at);
+    const labelW = ctx.measureText(label).width;
+    let tx = x(idx) - labelW / 2;
+    if (m === 0) tx = pad;
+    if (m === xMarks - 1) tx = right - labelW;
+    ctx.fillText(label, tx, height - 8);
+  }
+
+  // Hover crosshair on #chart
+  if (candleChart && canvas.id === "chart") {
+    chartMeta = {points, pad, right, bottom, step, x, y};
+    if (chartHoverIndex >= 0 && chartHoverIndex < points.length) {
+      const c = points[chartHoverIndex];
+      const cx = x(chartHoverIndex);
+      const cy = y(c.close);
+      ctx.save();
+      ctx.strokeStyle = colors.muted;
+      ctx.globalAlpha = 0.45;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(cx, pad);
+      ctx.lineTo(cx, bottom);
+      ctx.moveTo(pad, cy);
+      ctx.lineTo(right, cy);
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 }
 
 function chart() {
-  draw($("chart"), snapshot?.timeframes[timeframe].candles.slice(-90) || []);
+  const frame = snapshot?.timeframes[timeframe];
+  const allCandles = frame?.candles || [];
+  const visible = allCandles.slice(-90);
+  draw($("chart"), visible, {
+    allCandles,
+    indicators: frame?.indicators,
+    showEma: $("toggle-ema")?.checked ?? true,
+    showSR: $("toggle-sr")?.checked ?? true,
+  });
+}
+
+function updateChartHoverReadout(idx) {
+  const out = $("chart-hover");
+  if (!out || !chartMeta || idx < 0 || idx >= chartMeta.points.length) {
+    if (out) out.textContent = "Di chuột vào biểu đồ để xem OHLCV chi tiết";
+    return;
+  }
+  const c = chartMeta.points[idx];
+  out.textContent = `${time(c.start)} · O ${price(c.open)} · H ${price(c.high)} · L ${price(c.low)} · C ${price(c.close)} · Vol ${dec(c.volume, 2)}`;
+}
+
+function priceLadder(result, expired) {
+  const d = result.decision;
+  if (d.entry == null || d.stop == null || d.target == null) return null;
+  const entry = Number(d.entry);
+  const stop = Number(d.stop);
+  const target = Number(d.target);
+  const minP = Math.min(stop, entry, target);
+  const maxP = Math.max(stop, entry, target);
+  const span = maxP - minP;
+  if (!Number.isFinite(span) || span <= 0) return null;
+
+  const isShort = d.direction === "SHORT";
+  const riskPct = Math.abs(entry - stop) / span * 100;
+  const rewardPct = Math.abs(target - entry) / span * 100;
+
+  const wrap = el("div", null, "price-ladder");
+  const head = el("div", null, "price-ladder-head");
+  const liveMark = liveQuotes.get(result.symbol)?.mark_price;
+  head.append(
+    el("span", "Thước kế hoạch Entry / SL / TP"),
+    el("span", liveMark != null ? `Mark live: ${price(liveMark)}` : `R/R ${dec(d.risk_reward, 2)}`),
+  );
+
+  const bar = el("div", null, `price-ladder-bar${isShort ? " ladder-bar-short" : ""}`);
+  const riskSeg = el("div", null, "ladder-risk");
+  riskSeg.style.width = `${riskPct.toFixed(2)}%`;
+  const rewardSeg = el("div", null, "ladder-reward");
+  rewardSeg.style.width = `${rewardPct.toFixed(2)}%`;
+  if (isShort) bar.append(rewardSeg, riskSeg);
+  else bar.append(riskSeg, rewardSeg);
+
+  if (liveMark != null && !expired) {
+    const pos = Math.max(0, Math.min(100, (Number(liveMark) - minP) / span * 100));
+    const marker = el("div", null, "ladder-marker");
+    marker.style.left = `${pos.toFixed(2)}%`;
+    marker.title = `Mark live: ${price(liveMark)}`;
+    bar.append(marker);
+  }
+
+  const labels = el("div", null, "price-ladder-labels");
+  if (isShort) {
+    labels.append(
+      el("span", `TP ${price(target)}`),
+      el("strong", `Entry ${price(entry)}`),
+      el("span", `SL ${price(stop)}`),
+    );
+  } else {
+    labels.append(
+      el("span", `SL ${price(stop)}`),
+      el("strong", `Entry ${price(entry)}`),
+      el("span", `TP ${price(target)}`),
+    );
+  }
+  wrap.append(head, bar, labels);
+  return wrap;
 }
 
 function decisionCard(result) {
   const d = result.decision;
   const box = el("article");
+  const expired = d.direction !== "NO TRADE" && d.expires_at != null && Date.now() >= d.expires_at;
   const head = el("div", null, "decision-head");
   const titleWrap = el("div", null, "decision-title");
   titleWrap.append(
     el("h2", result.symbol),
-    el("span", d.direction, `badge lg ${dirBadgeCls(d.direction)}`),
-    d.confidence ? el("span", `Độ tin cậy: ${d.confidence}`, "badge") : el("span"),
+    el("span", d.direction, `badge lg ${expired ? "" : dirBadgeCls(d.direction)}`),
   );
+  if (expired) titleWrap.append(el("span", "Đã hết hạn", "badge blocked lg"));
+  if (d.confidence) titleWrap.append(el("span", `Độ tin cậy: ${d.confidence}`, "badge"));
   head.append(titleWrap, el("span", time(result.snapshot?.as_of ?? result.started_at), "step-meta"));
   box.append(head);
+
+  if (expired) {
+    box.append(el("div", `Tín hiệu đã hết hiệu lực lúc ${time(d.expires_at)} — chỉ dùng để tham khảo lịch sử.`, "notice-strip"));
+  }
 
   if (d.direction === "NO TRADE") {
     const rows = [
@@ -431,7 +759,7 @@ function decisionCard(result) {
     return box;
   }
 
-  const metrics = el("div", null, "metrics grid-4");
+  const metrics = el("div", null, "metrics grid-4 flat-strip");
   for (const [label, value] of [
     ["Entry", price(d.entry)],
     ["Stop Loss", price(d.stop)],
@@ -442,7 +770,10 @@ function decisionCard(result) {
     m.append(el("span", label), el("strong", value));
     metrics.append(m);
   }
-  box.append(metrics, definitions([
+  box.append(metrics);
+  const ladder = priceLadder(result, expired);
+  if (ladder) box.append(ladder);
+  box.append(definitions([
     ["Kích hoạt", d.entry_condition],
     ["Vô hiệu hóa", d.invalidation],
     ["Logic Stop / Target", [d.stop_logic, d.target_logic].filter(Boolean).join(" · ") || "—"],
@@ -506,7 +837,7 @@ function pipelineList(steps) {
       el("span", step.title),
     );
     const meta = el("div", null, "step-meta");
-    if (step.duration_ms != null) meta.append(el("span", `${(step.duration_ms / 1000).toFixed(1)}s`));
+    if (step.duration_ms != null) meta.append(el("span", `${dec(step.duration_ms / 1000, 1)}s`));
     meta.append(el("span", stepStatusLabels[step.status] || step.status, `badge ${step.status || ""}`));
     head.append(title, meta);
     box.append(head);
@@ -541,29 +872,47 @@ function analysisResult(result) {
   const r = last?.reviewer;
   const steps = result.trace?.length ? result.trace : fallbackTrace(result);
   const nodes = [decisionCard(result)];
+  const execution = executionLabel(result.execution);
+  if (execution) nodes.push(card("Thực thi paper", el("p", execution)));
   if (a || r) {
     const pair = el("div", null, "pair");
-    pair.append(
-      card("Analyst", el("p", a?.thesis || "—"), definitions([
-        ["Đề xuất", a?.direction],
-        ["Bằng chứng", a?.supporting_evidence?.join(" · ") || "—"],
-        ["Luận điểm đối lập", a?.counter_thesis],
-        ["Kích hoạt", a?.activation],
-        ["Vô hiệu hóa", a?.invalidation],
-      ])),
-      card("Reviewer", el("p", r?.verdict || "—"), definitions([
-        ["Vấn đề chặn", r?.blocking_issues?.join(" · ") || "—"],
-        ["Lưu ý", r?.non_blocking_issues?.join(" · ") || "—"],
-        ["Luận điểm đối lập", r?.counter_thesis],
-        ["Điều chỉnh", r?.corrections?.join(" · ") || "—"],
-      ])),
+    const evidenceNode = a?.supporting_evidence?.length
+      ? (() => {
+          const wrap = el("div", null, "step-tags");
+          for (const item of a.supporting_evidence) wrap.append(el("span", item, "badge"));
+          return wrap;
+        })()
+      : "—";
+    const analystCard = card("Analyst", el("p", a?.thesis || "—"), definitions([
+      ["Đề xuất", a?.direction ? el("span", a.direction, `badge ${dirBadgeCls(a.direction)}`) : "—"],
+      ["Luận điểm đối lập", a?.counter_thesis],
+      ["Kích hoạt", a?.activation],
+      ["Vô hiệu hóa", a?.invalidation],
+      ["Nguồn dữ liệu", evidenceNode],
+    ]));
+
+    const reviewerHead = el("div", null, "decision-title");
+    reviewerHead.append(
+      el("h2", "Reviewer"),
+      r?.verdict ? el("span", r.verdict, `badge ${verdictBadgeCls(r.verdict)}`) : el("span", "—"),
     );
-    nodes.push(pair);
+    const reviewerCard = el("article");
+    reviewerCard.append(reviewerHead, definitions([
+      ["Vấn đề chặn", r?.blocking_issues?.join(" · ") || "—"],
+      ["Lưu ý", r?.non_blocking_issues?.join(" · ") || "—"],
+      ["Luận điểm đối lập", r?.counter_thesis],
+      ["Điều chỉnh", r?.corrections?.join(" · ") || "—"],
+    ]));
+    pair.append(analystCard, reviewerCard);
+    const discussion = el("details");
+    discussion.append(el("summary", "Xem Analyst và Reviewer"), pair);
+    for (const turn of result.turns || []) discussion.append(renderAgentTurn(turn));
+    nodes.push(discussion);
   }
   if (result.snapshot) {
     const frames = Object.entries(result.snapshot.timeframes);
     nodes.push(card("Đa khung thời gian", table(
-      ["Khung", "Xu hướng", "Cấu trúc", "RSI", "ATR", "Volume", "Nến đóng"],
+      ["Khung", "Xu hướng", "Cấu trúc", {label: "RSI", cls: "num"}, {label: "ATR", cls: "num"}, {label: "Volume", cls: "num"}, "Nến đóng"],
       frames.map(([tf, frame]) => [
         tf.toUpperCase(),
         el("span", trend(frame.indicators.trend), trendCls(frame.indicators.trend)),
@@ -606,7 +955,8 @@ function analysisResult(result) {
 function scanResult(result, filter = "") {
   return [
     el("p", `${result.eligible} cặp qua lọc thanh khoản · ${result.ranking.length} cặp xếp hạng · ${result.excluded.length} cặp thiếu dữ liệu`, "panel-note"),
-    table(["Hạng", "Symbol", "Điểm", "Volume 24h", "Trạng thái", "Reviewer"],
+    table(
+      [{label: "Hạng", cls: "num"}, "Symbol", {label: "Điểm", cls: "num"}, {label: "Volume 24h", cls: "num"}, "Trạng thái", "Reviewer"],
       result.ranking.map((item, i) => ({...item, place: i + 1})).filter((item) => !filter || item.signal === filter)
         .map((item) => [
           item.place,
@@ -634,10 +984,10 @@ function backtestResult(result) {
     const observer = new ResizeObserver(() => draw(canvas, pass.equity_curve));
     observer.observe(canvas);
     backtestObservers.push(observer);
-    const kpi = el("div", null, "metrics grid-4");
+    const kpi = el("div", null, "metrics grid-4 flat-strip");
     for (const [label, value, cls] of [
-      ["Lợi suất", pct(m.total_return, 2), m.total_return >= 0 ? "positive" : "negative"],
-      ["Drawdown", pct(m.max_drawdown, 2), "negative"],
+      ["Lợi suất", pct(m.total_return, 2), signedCls(m.total_return)],
+      ["Drawdown", pct(m.max_drawdown, 2), m.max_drawdown ? "negative" : ""],
       ["Tỷ lệ thắng", pct(m.win_rate, 2)],
       ["Profit factor", dec(m.profit_factor, 2)],
       ["Sharpe", dec(m.sharpe, 2)],
@@ -659,38 +1009,75 @@ function backtestResult(result) {
 async function history() {
   const page = historyPage;
   const kind = $("history-kind").value;
+  const pageInfo = $("history-page-info");
+  if (pageInfo) pageInfo.textContent = `Trang ${page + 1}`;
   try {
     const data = await api(`history?kind=${kind}&offset=${page * 20}`);
     if (page !== historyPage || kind !== $("history-kind").value) return;
     $("history-prev").disabled = page === 0;
     $("history-next").disabled = data.length < 20;
-    $("history-out").replaceChildren(table(["Thời gian", "Symbol", "Quyết định", "Bản ghi", "So sánh"],
+    $("history-out").replaceChildren(table(
+      ["Thời gian", "Symbol", "Quyết định", {label: "Bản ghi", cls: "col-actions"}, {label: "So sánh", cls: "col-actions"}],
       data.map((record) => {
         const selected = comparison.some((entry) => entry.id === record.id);
         return [
           time(record.created_at),
           record.symbol || "—",
           record.decision ? el("span", record.decision, `badge ${dirBadgeCls(record.decision)}`) : "—",
-          button("Mở", () => openRecord(record.id)),
+          button("Mở", () => openRecord(record.id, kind)),
           kind === "analysis" ? button(selected ? "Bỏ" : "So sánh", () => compareRecord(record.id)) : "—",
         ];
-      }), "Chưa có bản ghi nào."));
+      }),
+      "Chưa có bản ghi nào.",
+    ));
+    status("history-status", "");
   } catch (error) {
-    status("history-status", error.message, true);
+    status("history-status", error.message, true, history);
   }
 }
 
-async function openRecord(id) {
-  location.hash = "history";
+function closeCompare() {
+  clearBacktestObservers();
+  comparison = [];
+  $("compare").replaceChildren();
+  $("compare-actions").hidden = true;
+  if (location.hash === "#history") history();
+}
+
+function recordLink(label, id) {
+  if (!id) return label;
+  const link = el("a", label);
+  link.href = "#record/" + encodeURIComponent(id);
+  link.title = "Xem tín hiệu gốc";
+  return link;
+}
+
+function executionLabel(check) {
+  if (check?.status === "CLOSED") return `Đã đóng ${check.close_reason} · Giá thoát ${price(check.exit_price)}`;
+  if (check?.status === "OPEN") return `Đã khớp tại ${price(check.entry)}`;
+  if (check?.reason) return (check.terminal ? "Đã chặn · " : "Chưa khớp · ") + check.reason;
+  return "";
+}
+
+function openRecord(id, kind = "analysis") {
+  const prefix = {backtest: "backtest-record", alert: "alert-record", scan: "scan-record"}[kind] || "record";
+  location.hash = prefix + "/" + encodeURIComponent(id);
+}
+
+async function showRecord(id) {
+  const hash = location.hash;
   try {
     const record = await api("history/" + id);
-    const result = {...record.payload, id};
+    if (location.hash !== hash) return;
+    const result = {...record.payload, execution: record.execution, turns: record.turns, id};
     clearBacktestObservers();
     $("compare").className = "";
     $("compare").replaceChildren(...(
       record.kind === "analysis" ? analysisResult(result) : record.kind === "backtest" ? backtestResult(result) :
         record.kind === "scan" ? [card("Kết quả scan", ...scanResult(result))] : [card("Thông báo", detail("Bản ghi", result))]
     ));
+    $("compare-title").textContent = `Chi tiết bản ghi ${record.symbol || ""} · ${time(record.created_at)}`;
+    $("compare-actions").hidden = false;
     $("compare").scrollIntoView({block: "start"});
   } catch (error) {
     status("history-status", error.message, true);
@@ -701,13 +1088,15 @@ async function compareRecord(id) {
   try {
     clearBacktestObservers();
     if (comparison.some((entry) => entry.id === id)) {
-      comparison = comparison.filter((entry) => entry.id !== id);
+      comparison = comparison.filter((entry) => entry.id === id);
     } else {
       const record = await api("history/" + id);
       comparison = [...comparison.filter((entry) => entry.id !== id), record].slice(-2);
     }
     $("compare").className = "pair";
     $("compare").replaceChildren(...comparison.map(({payload}) => decisionCard(payload)));
+    $("compare-actions").hidden = comparison.length === 0;
+    $("compare-title").textContent = `Đang so sánh ${comparison.length}/2 bản phân tích`;
     history();
   } catch (error) {
     status("history-status", error.message, true);
@@ -747,7 +1136,7 @@ async function skills() {
       return row;
     }));
   } catch (error) {
-    status("skill-status", error.message, true);
+    status("skill-status", error.message, true, skills);
   }
 }
 
@@ -777,8 +1166,9 @@ function fillSettings(data) {
 async function settings() {
   try {
     fillSettings(await api("settings"));
+    status("settings-status", "");
   } catch (error) {
-    status("settings-status", error.message, true);
+    status("settings-status", error.message, true, settings);
   }
 }
 
@@ -789,7 +1179,15 @@ const riskProfilePresets = {
   aggressive: {max_risk_pct: 2.5, max_leverage: 5},
 };
 
+function setTraderBadge(ok, label) {
+  const badge = $("trader-live-badge");
+  if (!badge) return;
+  badge.className = `badge ${ok ? "done" : "error"}`;
+  badge.replaceChildren(el("span", null, `dot ${ok ? "ok" : "err"}`), el("span", label));
+}
+
 function renderTrader(data) {
+  traderInitialLoaded = true;
   const s = data.summary;
   const a = data.account;
   const form = $("trader-form").elements;
@@ -797,6 +1195,7 @@ function renderTrader(data) {
   const maxRisk = a.max_risk_pct ?? 1.5;
   const maxLev = a.max_leverage ?? 3;
   if (!$("trader-capital-details")?.open) {
+    form.auto_trade.checked = a.auto_trade;
     form.initial_capital.value = a.initial_capital;
     form.risk_profile.value = profile;
     form.max_risk_pct.value = maxRisk;
@@ -806,40 +1205,78 @@ function renderTrader(data) {
   if (capSummary) {
     capSummary.textContent = `Vốn ban đầu: ${dec(a.initial_capital, 2)} USDT · Rủi ro: ${riskProfileLabels[profile] || profile} (≤${dec(maxRisk, 2)}%/lệnh · ≤${dec(maxLev, 1)}x) · Chỉnh sửa`;
   }
+  setTraderBadge(true, a.auto_trade ? "Tự mở lệnh paper" : "Tạm dừng mở lệnh mới");
   const syncLabel = $("trader-sync-time");
   if (syncLabel) {
     syncLabel.textContent = `Live WebSocket · ${new Date().toLocaleTimeString("vi-VN")}`;
   }
 
-  $("trader-stats").replaceChildren(...[
-    ["Tổng tài sản (USDT)", dec(s.equity, 2)],
-    ["Vốn khả dụng", dec(s.cash, 2)],
-    ["Ký quỹ đang dùng", dec(s.used_margin, 2)],
-    ["Vị thế đang mở", `${data.open_positions.length} lệnh`],
-    ["Lãi/Lỗ tạm tính", (s.unrealized_pnl >= 0 ? "+" : "") + dec(s.unrealized_pnl, 2), s.unrealized_pnl >= 0 ? "positive" : "negative"],
-    ["Lãi/Lỗ đã chốt", (s.realized_pnl >= 0 ? "+" : "") + dec(s.realized_pnl, 2), s.realized_pnl >= 0 ? "positive" : "negative"],
-    ["Tỷ suất lợi nhuận", (s.total_return_pct >= 0 ? "+" : "") + dec(s.total_return_pct, 2) + "%", s.total_return_pct >= 0 ? "positive" : "negative"],
-    ["Tỷ lệ thắng", s.win_rate_pct == null ? "—" : dec(s.win_rate_pct, 2) + "%"],
-  ].map(([label, value, cls]) => {
-    const node = el("div", null, "metric");
-    node.append(el("span", label), el("strong", value, cls || ""));
+  // Reconcile displayed closed PnL sum against summary realized_pnl to expose rounding differences transparently
+  let realizedHint = "";
+  if (data.closed_positions.length) {
+    const displayedSum = data.closed_positions.reduce((acc, p) => acc + Math.round(Number(p.realized_pnl || 0) * 100) / 100, 0);
+    const summaryRounded = Math.round(Number(s.realized_pnl || 0) * 100) / 100;
+    if (Math.abs(displayedSum - summaryRounded) >= 0.005) {
+      realizedHint = `Tổng chính xác chưa làm tròn: ${signedDec(s.realized_pnl, 2)} (tổng các dòng làm tròn 2 số: ${signedDec(displayedSum, 2)})`;
+    }
+  }
+
+  const statItems = [
+    ["Tổng tài sản (USDT)", dec(s.equity, 2), "", true, ""],
+    ["Vốn khả dụng", dec(s.cash, 2), "", false, ""],
+    ["Ký quỹ đang dùng", dec(s.used_margin, 2), "", false, ""],
+    ["Vị thế đang mở", `${data.open_positions.length} lệnh`, "", false, ""],
+    ["Lãi/Lỗ tạm tính", signedDec(s.unrealized_pnl, 2), signedCls(s.unrealized_pnl), false, ""],
+    ["Lãi/Lỗ đã chốt", signedDec(s.realized_pnl, 2), signedCls(s.realized_pnl), false, realizedHint],
+    ["Tỷ suất lợi nhuận", signedDec(s.total_return_pct, 2, "%"), signedCls(s.total_return_pct), false, ""],
+    ["Tỷ lệ thắng", s.win_rate_pct == null ? "—" : dec(s.win_rate_pct, 2) + "%", "", false, ""],
+  ];
+  $("trader-stats").replaceChildren(...statItems.map(([label, value, cls, isLead, hint]) => {
+    const node = el("div", null, `metric${isLead ? " lead" : ""}`);
+    const labelEl = el("span", label);
+    const valEl = el("strong", value, cls || "");
+    if (hint) {
+      labelEl.title = hint;
+      valEl.title = hint;
+    }
+    node.append(labelEl, valEl);
     return node;
   }));
 
   const liveMap = data.live_prices || {};
   $("trader-open").replaceChildren(table(
-    ["Symbol", "Chiều", "Rủi ro / Đòn bẩy", "Entry", "Giá Realtime", "SL / TP", "Ký quỹ (KL)", "PnL tạm tính"],
+    [
+      "Symbol", "Chiều", "Rủi ro / Đòn bẩy",
+      {label: "Entry", cls: "num"},
+      {label: "Giá Realtime", cls: "num"},
+      {label: "SL / TP", cls: "num"},
+      {label: "Ký quỹ (KL)", cls: "num"},
+      {label: "PnL tạm tính", cls: "num"},
+      {label: "Thao tác", cls: "col-actions"},
+    ],
     data.open_positions.map((p) => {
-      const liveMark = p.mark_price ?? liveMap[p.symbol] ?? livePrices.get(p.symbol)?.mark_price;
+      const liveMark = p.mark_price ?? liveMap[p.symbol] ?? liveQuotes.get(p.symbol)?.mark_price;
       const pnlNode = p.unrealized_pnl == null ? "—"
-        : el("strong", `${p.unrealized_pnl >= 0 ? "+" : ""}${dec(p.unrealized_pnl, 2)} (${p.roe_pct >= 0 ? "+" : ""}${dec(p.roe_pct, 2)}%)`,
-          p.unrealized_pnl >= 0 ? "positive" : "negative");
+        : el("strong", `${signedDec(p.unrealized_pnl, 2)} (${signedDec(p.roe_pct, 2, "%")})`, signedCls(p.unrealized_pnl));
       const riskText = p.risk_pct != null
         ? `${dec(p.risk_pct, 2)}%${p.risk_amount != null ? ` (${dec(p.risk_amount, 2)} USDT)` : ""} · ${dec(p.leverage, 1)}x`
         : `${dec(p.leverage, 1)}x`;
       const markNode = liveMark == null ? "—" : el("strong", price(liveMark));
+      const closeBtn = button("Đóng lệnh", async () => {
+        const pnlText = p.unrealized_pnl == null ? "—" : `${signedDec(p.unrealized_pnl, 2)} USDT`;
+        if (!confirm(`Đóng thủ công vị thế ${p.symbol} (${p.direction})?\nEntry: ${price(p.entry)} · PnL tạm tính: ${pnlText}`)) return;
+        closeBtn.disabled = true;
+        try {
+          const res = await api("trader/close/" + encodeURIComponent(p.id), "POST");
+          renderTrader(res.state || res);
+          status("trader-status", `Đã đóng thủ công lệnh ${p.symbol}.`);
+        } catch (err) {
+          closeBtn.disabled = false;
+          status("trader-status", err.message, true);
+        }
+      }, "danger");
       return [
-        el("strong", p.symbol),
+        recordLink(p.symbol, p.analysis_id),
         el("span", p.direction, `badge ${dirBadgeCls(p.direction)}`),
         el("span", riskText, "badge agent"),
         price(p.entry),
@@ -847,6 +1284,7 @@ function renderTrader(data) {
         `${price(p.stop)} / ${price(p.target)}`,
         `${dec(p.margin, 2)} (${dec(p.quantity, 4)})`,
         pnlNode,
+        closeBtn,
       ];
     }), "Chưa có vị thế nào đang mở — AI đang theo dõi thị trường."));
 
@@ -856,32 +1294,40 @@ function renderTrader(data) {
   const buildSignalRow = (sig) => {
     const expired = !sig.expires_at || nowTs >= sig.expires_at;
     const opened = openAnalyses.has(sig.id);
-    const stateLabel = opened ? "Đang mở lệnh"
+    const stateLabel = executionLabel(sig.execution) || (opened ? "Đang mở lệnh"
       : expired ? "Hết hạn"
       : openSymbols.has(sig.symbol) ? "Đã có vị thế cùng mã"
       : nowTs < sig.confirmation_at ? "Chờ nến 15m đóng"
-      : "Kiểm tra nến và giá khớp";
-    const stateCls = opened ? "done" : expired ? "" : "agent";
-    const liveMark = sig.mark_price ?? liveMap[sig.symbol] ?? livePrices.get(sig.symbol)?.mark_price;
+      : "Kiểm tra nến và giá khớp");
+    const liveMark = sig.mark_price ?? liveMap[sig.symbol] ?? liveQuotes.get(sig.symbol)?.mark_price;
     const liveNode = liveMark == null ? "—" : el("strong", price(liveMark));
     const rrText = sig.live_rr != null && !openSymbols.has(sig.symbol) && !expired
       ? `${dec(sig.risk_reward, 2)} (live ${dec(sig.live_rr, 2)})`
       : dec(sig.risk_reward, 2);
     return [
       time(sig.created_at),
-      el("strong", sig.symbol),
-      el("span", sig.direction, `badge ${dirBadgeCls(sig.direction)}`),
+      recordLink(sig.symbol, sig.id),
+      el("span", sig.direction, `badge ${expired ? "" : dirBadgeCls(sig.direction)}`),
       price(sig.entry),
       liveNode,
       price(sig.stop),
       price(sig.target),
       rrText,
-      el("span", stateLabel, `badge ${stateCls}`),
+      el("span", [stateLabel, sig.entry_condition].filter(Boolean).join(" · "), "execution-detail"),
     ];
   };
   const activeSignals = data.recent_signals.filter((sig) => sig.expires_at && nowTs < sig.expires_at);
   const expiredSignals = data.recent_signals.filter((sig) => !sig.expires_at || nowTs >= sig.expires_at);
-  const signalHeaders = ["Thời gian", "Symbol", "Chiều", "Entry", "Giá Realtime", "SL", "TP", "R/R", "Trạng thái"];
+  const keepExpiredOpen = $("trader-signals")?.querySelector("details")?.open;
+  const signalHeaders = [
+    "Thời gian", "Symbol", "Chiều",
+    {label: "Entry", cls: "num"},
+    {label: "Giá Realtime", cls: "num"},
+    {label: "SL", cls: "num"},
+    {label: "TP", cls: "num"},
+    {label: "R/R", cls: "num"},
+    "Trạng thái",
+  ];
   const signalNodes = [
     table(
       signalHeaders,
@@ -891,6 +1337,7 @@ function renderTrader(data) {
   ];
   if (expiredSignals.length) {
     const expiredWrap = el("details");
+    expiredWrap.open = !!keepExpiredOpen;
     expiredWrap.append(
       el("summary", `Xem ${expiredSignals.length} tín hiệu đã hết hạn`),
       table(
@@ -903,31 +1350,46 @@ function renderTrader(data) {
   $("trader-signals").replaceChildren(...signalNodes);
 
   $("trader-closed").replaceChildren(table(
-    ["Đóng lúc", "Symbol", "Chiều", "Rủi ro / Đòn bẩy", "Entry", "Exit", "Lý do", "Phí", "Lãi/Lỗ ròng"],
+    [
+      "Đóng lúc", "Symbol", "Chiều", "Rủi ro / Đòn bẩy",
+      {label: "Entry", cls: "num"},
+      {label: "Exit", cls: "num"},
+      "Lý do",
+      {label: "Phí", cls: "num"},
+      {label: "Lãi/Lỗ ròng", cls: "num"},
+    ],
     data.closed_positions.map((p) => {
       const reasonBadge = el("span", p.close_reason || "—",
         `badge ${p.close_reason === "TP" ? "done" : p.close_reason === "SL" ? "error" : "blocked"}`);
-      const pnl = el("strong", `${p.realized_pnl >= 0 ? "+" : ""}${dec(p.realized_pnl, 2)}`,
-        p.realized_pnl >= 0 ? "positive" : "negative");
+      const pnl = el("strong", signedDec(p.realized_pnl, 2), signedCls(p.realized_pnl));
       const riskCol = p.risk_pct != null
         ? `${dec(p.risk_pct, 2)}%${p.risk_amount != null ? ` (${dec(p.risk_amount, 2)})` : ""} · ${dec(p.leverage, 1)}x`
         : `${dec(p.leverage, 1)}x`;
       return [
-        time(p.closed_at), p.symbol, p.direction, riskCol, price(p.entry), price(p.exit_price),
+        time(p.closed_at), recordLink(p.symbol, p.analysis_id), p.direction, riskCol, price(p.entry), price(p.exit_price),
         reasonBadge, dec((p.entry_fee || 0) + (p.exit_fee || 0), 2), pnl,
       ];
     }), "Chưa có lệnh nào đã đóng."));
 }
 
 async function loadTrader() {
+  if (!traderInitialLoaded) {
+    $("trader-open").replaceChildren(skeletonBlock(2));
+    $("trader-signals").replaceChildren(skeletonBlock(2));
+  }
   try {
     const data = await api("trader");
     renderTrader(data);
-    if (data.closed_now?.length) {
-      status("trader-status", `Hệ thống vừa tự động khớp ${data.closed_now.length} lệnh chạm SL/TP.`);
-    }
+    status("trader-status", data.closed_now?.length
+      ? `Hệ thống vừa tự động khớp ${data.closed_now.length} lệnh chạm SL/TP.`
+      : "");
   } catch (error) {
-    status("trader-status", error.message, true);
+    setTraderBadge(false, "Mất kết nối");
+    if (!traderInitialLoaded) {
+      $("trader-open").replaceChildren(el("p", "Không tải được dữ liệu vị thế.", "panel-note"));
+      $("trader-signals").replaceChildren(el("p", "Không tải được tín hiệu AI.", "panel-note"));
+    }
+    status("trader-status", error.message, true, loadTrader);
   }
 }
 
@@ -961,11 +1423,14 @@ function connectTraderSocket() {
       if (data.closed_now?.length) {
         status("trader-status", `Hệ thống vừa tự động khớp ${data.closed_now.length} lệnh chạm SL/TP.`);
       }
-    } catch (_) {}
+    } catch (err) {
+      status("trader-status", "Lỗi đồng bộ WebSocket Trader: " + (err?.message || "dữ liệu không hợp lệ"), true, loadTrader);
+    }
   };
   ws.onclose = () => {
     if (traderSocket === ws) traderSocket = null;
     if (location.hash === "#trader") {
+      setTraderBadge(false, "Đang kết nối lại");
       const syncLabel = $("trader-sync-time");
       if (syncLabel) syncLabel.textContent = "Đang kết nối lại WebSocket…";
       traderReconnectTimer = setTimeout(connectTraderSocket, 1500);
@@ -993,7 +1458,7 @@ async function loadLogs() {
   const select = $("log-symbol");
   const selected = select.value;
   try {
-    const query = selected ? `logs?symbol=${encodeURIComponent(selected)}&limit=200` : "logs?limit=200";
+    const query = selected ? `logs?symbol=${encodeURIComponent(selected)}&limit=${logLimit}` : `logs?limit=${logLimit}`;
     const data = await api(query);
     const currentOptions = [...select.options].map((o) => o.value);
     const nextOptions = ["", ...data.symbols];
@@ -1006,19 +1471,25 @@ async function loadLogs() {
       select.value = nextOptions.includes(selected) ? selected : "";
     }
     const stageClass = {SKILL: "skill", AGENT: "agent", GATE: "gate", TRADER: "done", MONITOR: "", SCAN: "running", DATA: ""};
-    const levelClass = {ERROR: "error", WARN: "blocked", INFO: "done"};
+    const levelClass = {ERROR: "error", WARN: "blocked"};
     $("logs-out").replaceChildren(table(
-      ["Thời gian", "Mã", "Giai đoạn", "Mức", "Nội dung"],
+      ["Thời gian", "Mã", "Giai đoạn", "Mức", {label: "Nội dung", cls: "col-msg"}],
       data.logs.map((row) => [
         time(row.created_at),
         el("strong", row.symbol),
         el("span", row.stage, `badge ${stageClass[row.stage] || ""}`),
-        el("span", row.level, `badge ${levelClass[row.level] || ""}`),
+        row.level === "INFO"
+          ? el("span", "INFO", "log-level-muted")
+          : el("span", row.level, `badge ${levelClass[row.level] || ""}`),
         row.message,
-      ]), "Chưa có dòng log nào."));
+      ]),
+      "Chưa có dòng log nào.",
+    ));
+    const moreWrap = $("logs-more-wrap");
+    if (moreWrap) moreWrap.hidden = data.logs.length < logLimit || logLimit >= 200;
     status("logs-status", `Hiển thị ${data.logs.length} dòng log${select.value ? " của " + select.value : ""}.`);
   } catch (error) {
-    status("logs-status", error.message, true);
+    status("logs-status", error.message, true, loadLogs);
   }
 }
 
@@ -1033,7 +1504,6 @@ function syncLogTimer(active) {
 }
 
 function renderTelegramUsers(data) {
-  const inactive = data.total - data.active;
   const analysisActive = data.analysis_active ?? data.active;
   const traderActive = data.trader_active ?? data.active;
   const syncToggle = (id, count) => {
@@ -1048,9 +1518,9 @@ function renderTelegramUsers(data) {
   syncToggle("users-toggle-trader", traderActive);
 
   $("users-stats").replaceChildren(...[
-    ["Tổng số user", data.total],
-    ["Nhận Phân tích AI", `${analysisActive}/${data.total}`, "positive"],
-    ["Nhận Giao dịch Trader", `${traderActive}/${data.total}`, "positive"],
+    ["Tổng số user", data.total, ""],
+    ["Nhận Phân tích AI", `${analysisActive}/${data.total}`, analysisActive > 0 ? "positive" : ""],
+    ["Nhận Giao dịch Trader", `${traderActive}/${data.total}`, traderActive > 0 ? "positive" : ""],
   ].map(([label, value, cls]) => {
     const node = el("div", null, "metric");
     node.append(el("span", label), el("strong", String(value), cls || ""));
@@ -1084,7 +1554,7 @@ function renderTelegramUsers(data) {
   };
 
   $("users-out").replaceChildren(table(
-    ["Tên hiển thị", "Username", "Chat ID", "Tất cả", "Noti Phân tích", "Noti Trader", "Đăng ký lúc", "Thao tác"],
+    ["Tên hiển thị", "Username", "Chat ID", "Tất cả", "Noti Phân tích", "Noti Trader", "Đăng ký lúc", {label: "Thao tác", cls: "col-actions"}],
     data.users.map((u) => {
       const allOn = !!(u.active && u.notify_analysis && u.notify_trader);
       const allWrap = makeUserSwitch(u, allOn, "tất cả thông báo", (val) => ({enabled: val}));
@@ -1123,14 +1593,13 @@ async function telegramUsers(sync = false) {
       status("users-status", `Đã đồng bộ xong · Thêm mới: ${data.added} · Dừng nhận: ${data.stopped}.`);
     }
   } catch (error) {
-    status("users-status", error.message, true);
+    status("users-status", error.message, true, () => telegramUsers(sync));
   }
 }
 
 function connCard(name, info, active = false) {
   const ok = info?.status === "ok";
-  const box = el("div", null, "conn-card");
-  if (active) box.style.borderColor = "var(--accent-line)";
+  const box = el("div", null, `conn-card${active ? " active-provider" : ""}`);
   const head = el("div", null, "conn-card-head");
   const title = el("strong", active ? `${name} (Đang dùng)` : name);
   const badge = el("span", ok ? "Sẵn sàng" : (info?.status || "Lỗi"), `badge ${ok ? "done" : "error"}`);
@@ -1145,6 +1614,9 @@ function connCard(name, info, active = false) {
     info?.error ? `Lỗi: ${info.error}` : null,
   ].filter(Boolean).join(" · ") || (ok ? "Kết nối ổn định." : "Không thể kết nối.");
   box.append(head, el("p", detailText));
+  if (!ok && name.includes("Ollama")) {
+    box.append(el("p", "Gợi ý: chạy lệnh `ollama serve` trong Terminal rồi bấm Kiểm tra lại.", "field-hint"));
+  }
   return box;
 }
 
@@ -1208,7 +1680,7 @@ async function scanModels(useSaved = false) {
       status("model-scan-status", [h.os, h.cpu, h.ram_gib + " GiB RAM (" + h.available_gib +
         " GiB khả dụng)", gpuInfo, h.disk_gib + " GiB đĩa trống", data.error || (models.length + " model đã cài")].join(" · "), !!data.error);
       suggestions.append(el("strong", "Gợi ý tải từ Ollama Registry theo cấu hình máy (context 8k)"));
-      if (data.error) suggestions.append(el("p", "Chưa xác định được model nào đã cài. Khởi động Ollama rồi quét lại."));
+      if (data.error) suggestions.append(el("p", "Chưa xác định được model nào đã cài. Khởi động Ollama (`ollama serve`) rồi quét lại."));
       if (h.available_gib < 4) suggestions.append(el("p", "Máy đang ít RAM khả dụng. Đóng bớt ứng dụng trước khi thử model."));
       for (const item of data.recommendations) {
         const meta = [
@@ -1258,6 +1730,7 @@ async function testLocalModel() {
 async function connection() {
   const host = $("connection");
   host.textContent = "Đang kiểm tra kết nối…";
+  host.classList.remove("error");
   try {
     const data = await api("system/connectivity");
     const bOk = data.binance?.status === "ok";
@@ -1288,6 +1761,7 @@ async function connection() {
 async function loadLatestAnalysis(symbol) {
   const target = (symbol || $("analysis-symbol").value || "").trim().toUpperCase();
   if (!target) return;
+  $("analysis-out").replaceChildren(skeletonBlock(4));
   try {
     const items = await api(`history?kind=analysis&symbol=${encodeURIComponent(target)}&limit=1`);
     if ($("analysis-symbol").value !== target) return;
@@ -1300,10 +1774,11 @@ async function loadLatestAnalysis(symbol) {
     }
     const detailRec = await api("history/" + items[0].id);
     if ($("analysis-symbol").value !== target) return;
-    $("analysis-out").replaceChildren(...analysisResult({...detailRec.payload, id: detailRec.id}));
+    $("analysis-out").replaceChildren(...analysisResult({...detailRec.payload, execution: detailRec.execution, turns: detailRec.turns, id: detailRec.id}));
     status("analysis-status", `Hiển thị bản phân tích gần nhất của ${target} lúc ${time(detailRec.created_at)}.`);
   } catch (error) {
-    status("analysis-status", error.message, true);
+    $("analysis-out").replaceChildren();
+    status("analysis-status", error.message, true, () => loadLatestAnalysis(target));
   }
 }
 
@@ -1322,8 +1797,9 @@ function lmFmtLatency(v) {
 function lmFmtBytes(bytes) {
   if (bytes == null) return "—";
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024) return `${dec(bytes / 1024, 1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${dec(bytes / (1024 * 1024), 2)} MB`;
+  return `${dec(bytes / (1024 * 1024 * 1024), 2)} GB`;
 }
 
 function lmScheduleRender() {
@@ -1342,6 +1818,20 @@ function lmMergeItems(items) {
   }
   lmLastUpdate = Date.now();
   lmScheduleRender();
+}
+
+function lmSyncSortHeaders() {
+  for (const btn of document.querySelectorAll("#lm-table .th-sort")) {
+    const th = btn.closest("th");
+    const ind = btn.querySelector(".sort-ind");
+    if (btn.dataset.sort === lmSortKey) {
+      th.setAttribute("aria-sort", lmSortDesc ? "descending" : "ascending");
+      if (ind) ind.textContent = lmSortDesc ? "▼" : "▲";
+    } else {
+      th.setAttribute("aria-sort", "none");
+      if (ind) ind.textContent = "";
+    }
+  }
 }
 
 function lmRenderMarket() {
@@ -1367,14 +1857,17 @@ function lmRenderMarket() {
     const x = lmSymbols.get(sym) || {};
     const chg = Number(x.price_change_pct);
     const chgValid = x.price_change_pct != null && Number.isFinite(chg);
-    const box = el("div", null, "quote");
+    const box = button("", () => {
+      $("market-symbol").value = sym;
+      location.hash = "market";
+      loadMarket(sym);
+    }, "quote");
     const head = el("div", null, "quote-head");
     head.append(
       el("span", sym, "token"),
-      el("span", chgValid ? `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%` : "—",
-        chgValid ? (chg >= 0 ? "positive" : "negative") : "meta"),
+      el("span", chgValid ? signedDec(chg, 2, "%") : "—", chgValid ? (signedCls(chg) || "meta") : "meta"),
     );
-    const funding = x.funding_rate == null ? "—" : `${(Number(x.funding_rate) * 100).toFixed(4)}%`;
+    const funding = x.funding_rate == null ? "—" : pct(x.funding_rate, 4);
     box.append(
       head,
       el("span", price(x.last_price), "price"),
@@ -1387,11 +1880,8 @@ function lmRenderMarket() {
   const tbody = $("lm-rows");
   if (!list.length) {
     const tr = el("tr");
-    const td = el("td", q ? "Không tìm thấy symbol phù hợp." : "Đang chờ dữ liệu Binance WebSocket…");
+    const td = el("td", q ? "Không tìm thấy symbol phù hợp." : "Đang chờ dữ liệu Binance WebSocket…", "table-empty-cell");
     td.colSpan = 7;
-    td.style.textAlign = "center";
-    td.style.color = "var(--muted)";
-    td.style.padding = "24px";
     tr.append(td);
     tbody.replaceChildren(tr);
     return;
@@ -1402,13 +1892,12 @@ function lmRenderMarket() {
     const tr = el("tr");
     const chg = Number(x.price_change_pct);
     const chgValid = x.price_change_pct != null && Number.isFinite(chg);
-    const funding = x.funding_rate == null ? "—" : `${(Number(x.funding_rate) * 100).toFixed(4)}%`;
+    const funding = x.funding_rate == null ? "—" : pct(x.funding_rate, 4);
     const lagVal = x.ticker_lag_ms == null ? "—" : `${dec(x.ticker_lag_ms, 1)} ms`;
     tr.append(
       el("td", x.symbol),
       el("td", price(x.last_price), "num"),
-      el("td", chgValid ? `${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%` : "—",
-        `num ${chgValid ? (chg >= 0 ? "positive" : "negative") : ""}`),
+      el("td", chgValid ? signedDec(chg, 2, "%") : "—", `num ${chgValid ? signedCls(chg) : ""}`),
       el("td", price(x.mark_price), "num"),
       el("td", funding, "num"),
       el("td", dec(x.quote_volume, 0), "num"),
@@ -1475,13 +1964,10 @@ async function lmLoadCsvFiles() {
     const data = await api("live-monitor/csv/files");
     $("lm-csv-meta").textContent = `CSV rows: ${(data.csv_rows || 0).toLocaleString("vi-VN")} · Thư mục: ${data.dir}`;
     $("lm-csv-files").replaceChildren(table(
-      ["Tên file", "Dung lượng", "Cập nhật cuối", "Thao tác"],
+      ["Tên file", {label: "Dung lượng", cls: "num"}, "Cập nhật cuối", {label: "Thao tác", cls: "col-actions"}],
       (data.files || []).map((f) => {
-        const link = el("a", "Tải xuống", "btn-link");
+        const link = el("a", "Tải xuống", "btn-link compact");
         link.href = `/api/live-monitor/csv/${encodeURIComponent(f.name)}`;
-        link.style.minHeight = "28px";
-        link.style.padding = "3px 10px";
-        link.style.fontSize = "12px";
         return [f.name, lmFmtBytes(f.size_bytes), time(f.modified_at), link];
       }),
       "Chưa có file CSV nào được ghi.",
@@ -1567,7 +2053,7 @@ const chatGroups = new Map();
 
 function renderAgentTurn(turn) {
   const item = el("details");
-  const seconds = (turn.elapsed_ms / 1000).toLocaleString("vi-VN", {maximumFractionDigits: 2});
+  const seconds = dec(turn.elapsed_ms / 1000, 2);
   item.append(el("summary", [turn.role, turn.provider === "agy" ? "Agy CLI" : "Ollama",
     turn.model, seconds + " giây", turn.success ? "Hoàn thành" : "Lỗi"].join(" · ")));
   const body = el("div");
@@ -1596,18 +2082,18 @@ function renderAgentTurn(turn) {
 let benchmarkSelection = 0;
 async function showBenchmarkTurn(row) {
   const selection = ++benchmarkSelection;
-  const detail = $("benchmark-detail");
-  detail.replaceChildren(el("p", "Đang tải lượt trao đổi…"));
+  const detailNode = $("benchmark-detail");
+  detailNode.replaceChildren(el("p", "Đang tải lượt trao đổi…"));
   try {
     const data = await api("agent-turns/" + row.id);
     if (selection !== benchmarkSelection) return;
     const input = el("details");
     input.append(el("summary", "Hướng dẫn và snapshot"), el("pre", data.instructions),
       el("pre", JSON.stringify(data.input, null, 2)));
-    detail.replaceChildren(el("h3", row.case + " · " + row.model), input,
+    detailNode.replaceChildren(el("h3", row.case + " · " + row.model), input,
       el("pre", data.error || JSON.stringify(data.response, null, 2)));
   } catch (error) {
-    if (selection === benchmarkSelection) detail.textContent = error.message;
+    if (selection === benchmarkSelection) detailNode.textContent = error.message;
   }
 }
 
@@ -1616,6 +2102,8 @@ async function loadBenchmark(version) {
   try {
     const [latest] = await api("history?kind=analyst_benchmark&limit=1");
     if (version !== chatVersion) return;
+    $("benchmark-empty").hidden = Boolean(latest);
+    $("benchmark-empty").textContent = "Chưa có kết quả so sánh model.";
     host.hidden = !latest;
     if (!latest || host.dataset.report === latest.id) return;
     const report = await api("history/" + latest.id);
@@ -1632,21 +2120,31 @@ async function loadBenchmark(version) {
       const schema = row.error ? (/schema|JSON/i.test(row.error) ? "Sai cấu trúc" : "Chưa xác nhận") : "Hợp lệ";
       const matches = row.direction === row.expected_direction && row.plan === row.expected_plan;
       const missingPlan = ["LONG", "SHORT"].includes(row.direction) && row.plan == null;
-      return [row.case, row.model, schema, row.direction, missingPlan ? "Thiếu plan_id" : row.plan ?? "—",
-        row.error ? "Lỗi" : (matches ? "Khớp" : "Khác kỳ vọng"),
-        (row.elapsed_ms / 1000).toLocaleString("vi-VN", {minimumFractionDigits: 2, maximumFractionDigits: 2}),
-        button("Xem lượt", () => showBenchmarkTurn(row))];
+      return [
+        row.case,
+        row.model,
+        schema,
+        row.direction ? el("span", row.direction, `badge ${dirBadgeCls(row.direction)}`) : "—",
+        missingPlan ? "Thiếu plan_id" : row.plan ?? "—",
+        el("span", row.error ? "Lỗi" : (matches ? "Khớp" : "Khác kỳ vọng"),
+          `badge ${row.error ? "error" : (matches ? "done" : "blocked")}`),
+        dec(row.elapsed_ms / 1000, 2),
+        button("Xem lượt", () => showBenchmarkTurn(row)),
+      ];
     });
     $("benchmark-date").textContent = time(report.created_at) +
       " · Snapshot mô phỏng BTCUSDT. Kỳ vọng NO TRADE khi dữ liệu cũ hoặc bằng chứng mâu thuẫn. Với setup hợp lệ, kỳ vọng LONG / long-breakout và chờ nến 15m xác nhận.";
-    $("benchmark-table").replaceChildren(table(["Tình huống", "Model", "Schema", "Quyết định",
-      "Kế hoạch", "So với kỳ vọng", "Giây", "Trao đổi"], rows));
+    $("benchmark-table").replaceChildren(table([
+      "Tình huống", "Model", "Schema", "Quyết định",
+      "Kế hoạch", "So với kỳ vọng", {label: "Giây", cls: "num"}, {label: "Trao đổi", cls: "col-actions"},
+    ], rows));
     ++benchmarkSelection;
     $("benchmark-detail").replaceChildren();
     host.dataset.report = latest.id;
   } catch (error) {
     if (version !== chatVersion) return;
     host.hidden = false;
+    $("benchmark-empty").hidden = true;
     $("benchmark-date").textContent = error.message;
     delete host.dataset.report;
   }
@@ -1654,10 +2152,11 @@ async function loadBenchmark(version) {
 
 async function loadAgentChat(older = false) {
   const version = ++chatVersion;
-  if (!older) loadBenchmark(version);
+
   const host = $("agent-sessions");
   const more = $("agent-older");
   more.disabled = true;
+  if (!older && !chatGroups.size) host.replaceChildren(skeletonBlock(3));
   status("agent-status", "Đang tải nhật ký…");
   try {
     const turns = await api("agent-turns" + (older && chatCursor ? "?before=" + chatCursor : ""));
@@ -1669,11 +2168,11 @@ async function loadAgentChat(older = false) {
     for (const turn of turns) {
       let list = chatGroups.get(turn.session);
       if (!list) {
-        const card = el("article");
-        card.append(el("h2", turn.source + " · " + turn.symbol), el("p", time(turn.started_at)));
+        const groupCard = el("article");
+        groupCard.append(el("h2", turn.source + " · " + turn.symbol), el("p", time(turn.started_at)));
         list = el("div");
-        card.append(list);
-        host.append(card);
+        groupCard.append(list);
+        host.append(groupCard);
         chatGroups.set(turn.session, list);
       }
       list.prepend(renderAgentTurn(turn));
@@ -1682,23 +2181,236 @@ async function loadAgentChat(older = false) {
     more.hidden = turns.length < 30;
     status("agent-status", chatGroups.size ? "" : "Chưa có lượt trao đổi được ghi nhận.");
   } catch (error) {
-    if (version === chatVersion) status("agent-status", error.message, true);
+    if (version === chatVersion) {
+      if (!older && !chatGroups.size) host.replaceChildren();
+      status("agent-status", error.message, true, () => loadAgentChat(older));
+    }
   } finally {
     if (version === chatVersion) more.disabled = false;
+  }
+}
+
+/* Mobile & Tablet Navigation Drawer */
+function closeMobileNav() {
+  const aside = $("app-aside");
+  const toggle = $("nav-toggle");
+  const backdrop = $("nav-backdrop");
+  if (!aside) return;
+  aside.classList.remove("nav-open");
+  if (toggle) {
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.setAttribute("aria-label", "Mở menu điều hướng");
+  }
+  if (backdrop) backdrop.hidden = true;
+}
+
+function toggleMobileNav() {
+  const aside = $("app-aside");
+  const toggle = $("nav-toggle");
+  const backdrop = $("nav-backdrop");
+  if (!aside) return;
+  const opening = !aside.classList.contains("nav-open");
+  aside.classList.toggle("nav-open", opening);
+  if (toggle) {
+    toggle.setAttribute("aria-expanded", String(opening));
+    toggle.setAttribute("aria-label", opening ? "Đóng menu điều hướng" : "Mở menu điều hướng");
+  }
+  if (backdrop) backdrop.hidden = !opening;
+}
+
+/* Persistent Job Monitoring (survives page refresh via sessionStorage) */
+const JOB_STORAGE_PREFIX = "lca_active_job_";
+function updateGlobalJobPill() {
+  const pill = $("global-job-pill");
+  if (!pill) return;
+  const first = [...activeJobWatchers.values()][0];
+  if (!first) {
+    pill.hidden = true;
+    return;
+  }
+  const elapsed = Math.max(1, Math.round((Date.now() - first.startedAt) / 1000));
+  pill.href = "#" + (first.path === "analysis" ? "analysis" : "scanner");
+  pill.textContent = `${first.path === "analysis" ? `Đang phân tích ${first.symbol}` : "Đang quét Scanner"} (${elapsed}s)`;
+  pill.hidden = false;
+}
+
+async function pollExistingJob({id, path, symbol, startedAt, statusId, pending, onProgress, onComplete, cancelBtnId, submitBtn}) {
+  if (activeJobWatchers.has(path)) return;
+  const watcher = {id, path, symbol, startedAt: startedAt || Date.now(), cancelled: false};
+  activeJobWatchers.set(path, watcher);
+  const cancelBtn = $(cancelBtnId);
+  if (cancelBtn) {
+    cancelBtn.hidden = false;
+    cancelBtn.onclick = () => {
+      watcher.cancelled = true;
+      sessionStorage.removeItem(JOB_STORAGE_PREFIX + path);
+      activeJobWatchers.delete(path);
+      cancelBtn.hidden = true;
+      if (submitBtn) submitBtn.disabled = false;
+      updateGlobalJobPill();
+      status(statusId, "Đã ngừng theo dõi trên giao diện (tác vụ nền vẫn tự hoàn tất trong Lịch sử).");
+    };
+  }
+  if (submitBtn) submitBtn.disabled = true;
+  updateGlobalJobPill();
+  try {
+    while (!watcher.cancelled) {
+      const elapsed = Math.max(1, Math.round((Date.now() - watcher.startedAt) / 1000));
+      status(statusId, `${pending} · Thường mất 2–4 phút (${elapsed}s)`);
+      updateGlobalJobPill();
+      const job = await api("jobs/" + encodeURIComponent(id));
+      if (watcher.cancelled) return;
+      if (onProgress && job.steps?.length) onProgress(job.steps);
+      if (job.status === "completed") {
+        sessionStorage.removeItem(JOB_STORAGE_PREFIX + path);
+        activeJobWatchers.delete(path);
+        if (cancelBtn) cancelBtn.hidden = true;
+        if (submitBtn) submitBtn.disabled = false;
+        updateGlobalJobPill();
+        onComplete(job.result);
+        return;
+      }
+      if (job.status === "failed") {
+        throw new Error(job.error || "Tác vụ thất bại");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+    }
+  } catch (err) {
+    sessionStorage.removeItem(JOB_STORAGE_PREFIX + path);
+    activeJobWatchers.delete(path);
+    if (cancelBtn) cancelBtn.hidden = true;
+    if (submitBtn) submitBtn.disabled = false;
+    updateGlobalJobPill();
+    if (!watcher.cancelled) status(statusId, err.message, true);
+  }
+}
+
+function resumeStoredJob(path) {
+  if (activeJobWatchers.has(path)) return true;
+  const raw = sessionStorage.getItem(JOB_STORAGE_PREFIX + path);
+  if (!raw) return false;
+  let stored;
+  try {
+    stored = JSON.parse(raw);
+  } catch {
+    sessionStorage.removeItem(JOB_STORAGE_PREFIX + path);
+    return false;
+  }
+  if (!stored?.id) return false;
+  if (path === "analysis") {
+    if (stored.symbol && $("analysis-symbol")) $("analysis-symbol").value = stored.symbol;
+    pollExistingJob({
+      ...stored,
+      statusId: "analysis-status",
+      pending: `Đang lấy dữ liệu và chạy Analyst, Reviewer (${stored.symbol || ""})…`,
+      cancelBtnId: "analysis-cancel",
+      submitBtn: $("analysis-form").querySelector("button[type=submit]"),
+      onProgress: (steps) => $("analysis-out").replaceChildren(pipelineCard(steps, true)),
+      onComplete: (result) => {
+        $("analysis-out").replaceChildren(...analysisResult(result));
+        status("analysis-status", notification(result.notification) || "Đã lưu kết quả.");
+      },
+    });
+    return true;
+  }
+  if (path === "scanner") {
+    pollExistingJob({
+      ...stored,
+      statusId: "scanner-status",
+      pending: "Đang quét các cặp đủ thanh khoản…",
+      cancelBtnId: "scanner-cancel",
+      submitBtn: $("scanner-form").querySelector("button[type=submit]"),
+      onProgress: (steps) => $("scan-out").replaceChildren(pipelineCard(steps, true)),
+      onComplete: (result) => {
+        ranking = result;
+        $("scan-out").replaceChildren(...scanResult(ranking, $("scan-filter").value));
+        status("scanner-status", notification(ranking.notification) || "Đã lưu kết quả quét.");
+      },
+    });
+    return true;
+  }
+  return false;
+}
+
+const sections = {
+  market: [["market", "Tổng quan"]],
+  analysis: [["analysis", "Phân tích"], ["scanner", "Quét 3 mã"], ["history", "Lịch sử tín hiệu"], ["agent-chat", "Nhật ký Agent"]],
+  trader: [["trader", "Ví paper"]],
+  backtest: [["backtest", "Backtest EMA/ATR"], ["backtest-history", "Lịch sử backtest"], ["benchmark", "So sánh model"]],
+  settings: [["settings", "Cấu hình"], ["users", "Telegram"], ["alert-history", "Lịch sử thông báo"], ["skills", "Skill nâng cao"], ["live-monitor", "Nguồn dữ liệu"], ["logs", "Log chẩn đoán"]],
+};
+
+let operationsTimer;
+async function refreshOperations() {
+  try {
+    const data = await api("automation");
+    const scanning = data.last_cycle_started && (!data.last_cycle_finished || data.last_cycle_started > data.last_cycle_finished);
+    $("ops-scan").textContent = data.cycle_error ? "Lỗi vòng quét" : data.state === "running"
+      ? (scanning ? `Đang quét từ ${time(data.last_cycle_started)}` : `Vòng gần nhất xong lúc ${time(data.last_cycle_finished)}`) : data.state === "standby" ? "Chờ tiến trình quản lý ví" : "Chưa chạy";
+    const checked = data.last_wallet_check;
+    $("ops-watch").textContent = checked ? `${time(checked)}${Date.now() - checked > 15000 ? " · Chậm cập nhật" : ""}` : "Chưa ghi nhận";
+    $("ops-open").textContent = data.open_symbols?.join(", ") || (data.open_symbols ? "Không có vị thế mở" : "Chưa có dữ liệu");
+  } catch {
+    for (const key of ["scan", "watch", "open"]) $("ops-" + key).textContent = "Không lấy được trạng thái";
   }
 }
 
 const routes = [...document.querySelectorAll("main > section")];
 function route() {
   const requested = location.hash.slice(1);
-  const id = routes.some((section) => section.id === requested) ? requested : "market";
-  for (const section of routes) section.hidden = section.id !== id;
-  for (const link of document.querySelectorAll("nav a")) {
-    if (link.hash === "#" + id) link.setAttribute("aria-current", "page");
-    else link.removeAttribute("aria-current");
+  const recordMatch = /^(record|scan-record|backtest-record|alert-record)\/([a-zA-Z0-9_-]+)$/.exec(requested);
+  const recordId = recordMatch?.[2];
+  const page = recordId ? ({"backtest-record": "backtest-history", "alert-record": "alert-history"}[recordMatch[1]] || "history") : requested;
+  const group = Object.keys(sections).find(key => sections[key].some(([hash]) => hash === page)) || "market";
+  const active = sections[group].some(([hash]) => hash === page) ? page : "market";
+  const historyKind = {"backtest-history": "backtest", "alert-history": "alert"}[active];
+  const id = historyKind ? "history" : active;
+  const subnav = $("section-links");
+  subnav.hidden = sections[group].length < 2;
+  subnav.replaceChildren(...sections[group].map(([hash, title]) => {
+    const link = el("a", title);
+    link.href = "#" + hash;
+    if (hash === active) link.setAttribute("aria-current", "page");
+    return link;
+  }));
+  clearInterval(operationsTimer);
+  if (id === "market") {
+    refreshOperations();
+    operationsTimer = setInterval(refreshOperations, 5000);
   }
-  if (id === "analysis" && !$("analysis-form").querySelector("button").disabled) loadLatestAnalysis($("analysis-symbol").value);
-  if (id === "history") history();
+  for (const section of routes) section.hidden = section.id !== id;
+  let activeLabel = "Thị trường";
+  for (const link of document.querySelectorAll("#primary-nav a")) {
+    if (link.hash === "#" + group) {
+      link.setAttribute("aria-current", "page");
+      activeLabel = link.textContent.trim();
+    } else {
+      link.removeAttribute("aria-current");
+    }
+  }
+  if ($("mobile-route-label")) $("mobile-route-label").textContent = activeLabel;
+  closeMobileNav();
+  window.scrollTo(0, 0);
+
+  if (id === "analysis") {
+    if (!resumeStoredJob("analysis") && !activeJobWatchers.has("analysis")) {
+      loadLatestAnalysis($("analysis-symbol").value);
+    }
+  }
+  if (id === "scanner") resumeStoredJob("scanner");
+  if (id === "history") {
+    const picker = $("history-kind");
+    picker.closest("label").hidden = Boolean(historyKind);
+    for (const option of picker.options) option.hidden = historyKind ? option.value !== historyKind : !["analysis", "scan"].includes(option.value);
+    picker.value = historyKind || (recordMatch?.[1] === "scan-record" || (!recordId && picker.value === "scan") ? "scan" : "analysis");
+    historyPage = 0;
+    $("compare-actions").hidden = true;
+    $("compare").replaceChildren();
+    comparison = [];
+    history();
+    if (recordId) showRecord(recordId);
+  }
+  if (id === "benchmark") loadBenchmark(++chatVersion);
   if (id === "agent-chat") loadAgentChat();
   if (id === "logs") { loadLogs(); syncLogTimer(true); } else syncLogTimer(false);
   syncTraderTimer(id === "trader");
@@ -1710,14 +2422,72 @@ function route() {
   if (id === "market") chart();
 }
 
+/* Event Bindings */
+$("nav-toggle")?.addEventListener("click", toggleMobileNav);
+$("nav-backdrop")?.addEventListener("click", closeMobileNav);
+$("primary-nav").addEventListener("click", event => {
+  if (event.target.closest("a") && $("app-aside").classList.contains("nav-open")) {
+    closeMobileNav();
+    $("nav-toggle").focus();
+  }
+});
+window.matchMedia("(max-width: 1024px)").addEventListener("change", closeMobileNav);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && $("app-aside").classList.contains("nav-open")) {
+    closeMobileNav();
+    $("nav-toggle").focus();
+  }
+  if (event.key === "/" && location.hash === "#live-monitor"
+      && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "")) {
+    event.preventDefault();
+    $("lm-search")?.focus();
+  }
+});
+
+$("market-analyze-btn")?.addEventListener("click", () => {
+  const sym = $("market-symbol").value;
+  if ($("analysis-symbol")) $("analysis-symbol").value = sym;
+  location.hash = "analysis";
+});
+
+$("chart")?.addEventListener("pointermove", (event) => {
+  if (!chartMeta) return;
+  const rect = event.currentTarget.getBoundingClientRect();
+  const px = event.clientX - rect.left;
+  if (px < chartMeta.pad || px > chartMeta.right) {
+    if (chartHoverIndex !== -1) {
+      chartHoverIndex = -1;
+      chart();
+      updateChartHoverReadout(-1);
+    }
+    return;
+  }
+  const idx = Math.max(0, Math.min(chartMeta.points.length - 1, Math.floor((px - chartMeta.pad) / chartMeta.step)));
+  if (idx !== chartHoverIndex) {
+    chartHoverIndex = idx;
+    chart();
+    updateChartHoverReadout(idx);
+  }
+});
+$("chart")?.addEventListener("pointerleave", () => {
+  if (chartHoverIndex !== -1) {
+    chartHoverIndex = -1;
+    chart();
+    updateChartHoverReadout(-1);
+  }
+});
+$("toggle-ema")?.addEventListener("change", chart);
+$("toggle-sr")?.addEventListener("change", chart);
+
 $("refresh").addEventListener("click", () => { overview(); refreshLiveQuotes(); });
 $("lm-search").addEventListener("input", lmRenderMarket);
 $("lm-csv-refresh").addEventListener("click", lmLoadCsvFiles);
-for (const th of document.querySelectorAll("#lm-table th[data-sort]")) {
-  th.addEventListener("click", () => {
-    const key = th.dataset.sort;
+for (const sortBtn of document.querySelectorAll("#lm-table .th-sort")) {
+  sortBtn.addEventListener("click", () => {
+    const key = sortBtn.dataset.sort;
     if (lmSortKey === key) lmSortDesc = !lmSortDesc;
     else { lmSortKey = key; lmSortDesc = key !== "symbol"; }
+    lmSyncSortHeaders();
     lmRenderMarket();
   });
 }
@@ -1738,8 +2508,9 @@ for (const name of ["ollama_model", "agy_model"]) {
     $("test-local-model").disabled = !event.target.value;
   });
 }
-$("log-symbol").addEventListener("change", loadLogs);
+$("log-symbol").addEventListener("change", () => { logLimit = 50; loadLogs(); });
 $("log-refresh").addEventListener("click", loadLogs);
+$("log-more")?.addEventListener("click", () => { logLimit = Math.min(200, logLimit + 50); loadLogs(); });
 $("log-auto").addEventListener("change", () => syncLogTimer(location.hash === "#logs"));
 $("log-clear").addEventListener("click", async () => {
   if (!confirm("Xóa toàn bộ log quá trình chạy?")) return;
@@ -1818,7 +2589,7 @@ $("trader-reset").addEventListener("click", async () => {
   try {
     renderTrader(await api("trader/config", "PUT", {
       initial_capital: f.initial_capital.valueAsNumber,
-      auto_trade: true,
+      auto_trade: f.auto_trade.checked,
       reset_wallet: true,
       risk_profile: f.risk_profile.value,
       max_risk_pct: f.max_risk_pct.valueAsNumber,
@@ -1834,7 +2605,7 @@ task("trader-form", "trader-status", "Đang lưu cấu hình…", async (form) =
   const f = form.elements;
   renderTrader(await api("trader/config", "PUT", {
     initial_capital: f.initial_capital.valueAsNumber,
-    auto_trade: true,
+    auto_trade: f.auto_trade.checked,
     reset_wallet: false,
     risk_profile: f.risk_profile.value,
     max_risk_pct: f.max_risk_pct.valueAsNumber,
@@ -1846,6 +2617,7 @@ task("trader-form", "trader-status", "Đang lưu cấu hình…", async (form) =
 $("history-kind").addEventListener("change", () => { historyPage = 0; history(); });
 $("history-prev").addEventListener("click", () => { historyPage = Math.max(0, historyPage - 1); history(); });
 $("history-next").addEventListener("click", () => { historyPage++; history(); });
+$("compare-close")?.addEventListener("click", closeCompare);
 $("scan-filter").addEventListener("change", () => {
   if (ranking) $("scan-out").replaceChildren(...scanResult(ranking, $("scan-filter").value));
 });
@@ -1861,41 +2633,73 @@ $("remove-skill").addEventListener("click", async () => {
   }
 });
 
-async function runJob(path, data, statusId, pending, onProgress) {
+async function runJob(path, data, statusId, pending, onProgress, cancelBtnId, submitBtn) {
   const started = await api("jobs/" + path, "POST", data);
   const begun = Date.now();
-  while (true) {
-    await new Promise((resolve) => setTimeout(resolve, 1500));
-    const job = await api("jobs/" + started.id);
-    if (onProgress && job.steps?.length) onProgress(job.steps);
-    if (job.status === "completed") return job.result;
-    if (job.status === "failed") throw new Error(job.error || "Tác vụ thất bại");
-    const elapsed = Math.max(1, Math.round((Date.now() - begun) / 1000));
-    status(statusId, `${pending} (${elapsed}s)`);
-  }
+  const stored = {id: started.id, path, symbol: data.symbol || "", startedAt: begun};
+  sessionStorage.setItem(JOB_STORAGE_PREFIX + path, JSON.stringify(stored));
+  return new Promise((resolve, reject) => {
+    pollExistingJob({
+      ...stored,
+      statusId,
+      pending,
+      cancelBtnId,
+      submitBtn,
+      onProgress,
+      onComplete: resolve,
+    }).catch(reject);
+  });
 }
 
 $("analysis-symbol").addEventListener("change", () => {
-  if (!$("analysis-form").querySelector("button").disabled) loadLatestAnalysis($("analysis-symbol").value);
+  if (!activeJobWatchers.has("analysis")) loadLatestAnalysis($("analysis-symbol").value);
 });
-task("analysis-form", "analysis-status", "Đang lấy dữ liệu và chạy Analyst, Reviewer…", async () => {
+$("analysis-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = $("analysis-form").querySelector("button[type=submit]");
+  const sym = $("analysis-symbol").value;
   $("analysis-out").replaceChildren();
-  const result = await runJob("analysis", {symbol: $("analysis-symbol").value, notify: $("analysis-notify").checked},
-    "analysis-status", "Đang lấy dữ liệu và chạy Analyst, Reviewer…",
-    (steps) => $("analysis-out").replaceChildren(pipelineCard(steps, true)));
-  $("analysis-out").replaceChildren(...analysisResult(result));
-  return notification(result.notification) || "Đã lưu kết quả.";
+  await runJob(
+    "analysis",
+    {symbol: sym, notify: $("analysis-notify").checked},
+    "analysis-status",
+    `Đang lấy dữ liệu và chạy Analyst, Reviewer (${sym})…`,
+    (steps) => $("analysis-out").replaceChildren(pipelineCard(steps, true)),
+    "analysis-cancel",
+    submit,
+  ).then((result) => {
+    if (!result) return;
+    $("analysis-out").replaceChildren(...analysisResult(result));
+    status("analysis-status", notification(result.notification) || "Đã lưu kết quả.");
+  }).catch((err) => status("analysis-status", err.message, true));
 });
-task("scanner-form", "scanner-status", "Đang quét các cặp đủ thanh khoản…", async () => {
+
+$("scanner-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = $("scanner-form").querySelector("button[type=submit]");
   const techOnly = $("scan-tech-only").checked;
   const payload = {notify: $("scan-notify").checked, ...(techOnly ? {ai_limit: 0} : {})};
-  ranking = await runJob("scanner", payload,
-    "scanner-status", techOnly ? "Đang quét kỹ thuật (không chạy AI)…" : "Đang quét các cặp đủ thanh khoản…");
-  $("scan-out").replaceChildren(...scanResult(ranking, $("scan-filter").value));
-  return notification(ranking.notification) || "Đã lưu kết quả quét.";
+  await runJob(
+    "scanner",
+    payload,
+    "scanner-status",
+    techOnly ? "Đang quét kỹ thuật (không chạy AI)…" : "Đang quét các cặp đủ thanh khoản…",
+    (steps) => $("scan-out").replaceChildren(pipelineCard(steps, true)),
+    "scanner-cancel",
+    submit,
+  ).then((result) => {
+    if (!result) return;
+    ranking = result;
+    $("scan-out").replaceChildren(...scanResult(ranking, $("scan-filter").value));
+    status("scanner-status", notification(ranking.notification) || "Đã lưu kết quả quét.");
+  }).catch((err) => status("scanner-status", err.message, true));
 });
+
 task("backtest-form", "backtest-status", "Đang tải dữ liệu và mô phỏng…", async (form) => {
   const data = Object.fromEntries(new FormData(form));
+  if (data.start >= data.end) {
+    throw new Error("Ngày bắt đầu phải nhỏ hơn ngày kết thúc.");
+  }
   data.start += "T00:00:00Z";
   data.end += "T00:00:00Z";
   data.risk_fraction = Number(data.risk_fraction) / 100;
@@ -1923,10 +2727,13 @@ const dateInput = $("backtest-form").elements;
 dateInput.end.value = new Date().toISOString().slice(0, 10);
 dateInput.start.value = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
 newSkill();
+lmSyncSortHeaders();
 renderFrame();
 route();
 overview();
 connection();
 loadMarket($("market-symbol").value);
+resumeStoredJob("analysis");
+resumeStoredJob("scanner");
 window.addEventListener("hashchange", route);
 new ResizeObserver(chart).observe($("chart"));

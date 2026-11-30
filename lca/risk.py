@@ -68,8 +68,9 @@ def _q8(value: Decimal) -> Decimal:
 def evaluate_circuit_breaker(
     account: dict,
     open_positions: list[dict],
-    closed_positions: list[dict],
+    closed_positions: list[dict] | None = None,
     *,
+    closed_stats: dict | None = None,
     now_ms: int | None = None,
 ) -> dict:
     """Evaluate account-level drawdown circuit breaker rules (inspired by tradermonty)."""
@@ -82,7 +83,8 @@ def evaluate_circuit_breaker(
     cash = _dec((account or {}).get("cash"), "0")
     used_margin = sum((_dec(p.get("margin")) for p in open_positions), Decimal("0"))
     unrealized = sum((_dec(p.get("unrealized_pnl")) for p in open_positions), Decimal("0"))
-    equity = cash + used_margin + unrealized
+    price_pnl = sum((_dec(p.get("price_pnl", p.get("unrealized_pnl"))) for p in open_positions), Decimal("0"))
+    equity = cash + used_margin + price_pnl
     if equity <= 0:
         return {
             "allowed": False,
@@ -98,25 +100,31 @@ def evaluate_circuit_breaker(
             "version": RISK_ENGINE_VERSION,
         }
 
-    realized_today = sum(
-        (_dec(p.get("realized_pnl")) for p in closed_positions if (p.get("closed_at") or 0) >= day_start),
-        Decimal("0"),
-    )
+    if closed_stats is not None:
+        realized_today = _dec(closed_stats["realized_today"])
+        streak = closed_stats["losing_streak"]
+        last_loss_at = closed_stats["last_loss_at"]
+    else:
+        closed_positions = closed_positions or []
+        realized_today = sum(
+            (_dec(p.get("realized_pnl")) for p in closed_positions if (p.get("closed_at") or 0) >= day_start),
+            Decimal("0"),
+        )
+        ordered_closed = sorted(
+            (p for p in closed_positions if p.get("closed_at") is not None),
+            key=lambda item: item["closed_at"],
+            reverse=True,
+        )
+        streak = 0
+        for pos in ordered_closed:
+            if _dec(pos.get("realized_pnl")) < 0:
+                streak += 1
+            else:
+                break
+        last_loss_at = ordered_closed[0]["closed_at"] if streak > 0 else None
+
     daily_pnl = realized_today + min(Decimal("0"), unrealized)
     daily_loss_pct = (max(Decimal("0"), -daily_pnl) / equity) * Decimal("100")
-
-    ordered_closed = sorted(
-        (p for p in closed_positions if p.get("closed_at") is not None),
-        key=lambda item: item["closed_at"],
-        reverse=True,
-    )
-    streak = 0
-    for pos in ordered_closed:
-        if _dec(pos.get("realized_pnl")) < 0:
-            streak += 1
-        else:
-            break
-    last_loss_at = ordered_closed[0]["closed_at"] if streak > 0 else None
 
     open_risk_amount = sum(
         (_dec(p.get("risk_amount")) or (abs(_dec(p.get("entry")) - _dec(p.get("stop"))) * _dec(p.get("quantity")))
@@ -127,6 +135,9 @@ def evaluate_circuit_breaker(
 
     reasons = []
     state = "ACTIVE"
+    if any(p.get("unrealized_pnl") is None for p in open_positions):
+        state = "PAUSED"
+        reasons.append("Thiếu mark price live để đánh giá rủi ro")
     if daily_loss_pct >= limits["daily_loss_limit_pct"]:
         state = "PAUSED"
         reasons.append(
@@ -162,6 +173,7 @@ def evaluate_trade_intent(
     open_positions: list[dict] | None = None,
     closed_positions: list[dict] | None = None,
     *,
+    closed_stats: dict | None = None,
     minimum_rr: float = 1.5,
     now_ms: int | None = None,
 ) -> dict:
@@ -177,7 +189,7 @@ def evaluate_trade_intent(
         reasons.append(f"Regime Gate chặn: thị trường ở trạng thái {regime_name}")
 
     # Gate 2: Circuit Breaker Gate
-    cb = evaluate_circuit_breaker(account, open_positions, closed_positions, now_ms=now_ms)
+    cb = evaluate_circuit_breaker(account, open_positions, closed_positions, now_ms=now_ms, closed_stats=closed_stats)
     if not cb["allowed"]:
         reasons.extend(cb["reasons"])
 

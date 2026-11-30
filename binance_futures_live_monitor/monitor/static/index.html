@@ -3,86 +3,409 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>Binance Futures Live Monitor</title>
 <style>
-:root{color-scheme:dark;--bg:#0b1020;--panel:#121a2d;--panel2:#18233a;--line:#26334e;--text:#e7edf8;--muted:#8ea0bd;--green:#22c58b;--red:#ff647c;--yellow:#f5bd4f;--blue:#72a7ff}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 20% -10%,#1b2c4d 0,transparent 38%),var(--bg);color:var(--text);font:14px/1.45 Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-.wrap{max-width:1500px;margin:auto;padding:24px}.top{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:22px}.brand h1{font-size:22px;margin:0 0 4px}.sub{color:var(--muted);font-size:12px}.actions{display:flex;gap:9px;align-items:center;flex-wrap:wrap}
-button,.btn{border:1px solid var(--line);background:var(--panel2);color:var(--text);padding:9px 13px;border-radius:9px;text-decoration:none;cursor:pointer;font-size:12px}
-.status{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:99px;padding:7px 11px;color:var(--muted);font-size:12px}.dot{width:7px;height:7px;border-radius:50%;background:var(--yellow)}.ok .dot{background:var(--green);box-shadow:0 0 10px #22c58b88}.bad .dot{background:var(--red)}
-.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:12px}.panel{background:linear-gradient(145deg,#151f35,#10182a);border:1px solid var(--line);border-radius:14px;padding:15px;min-width:0}.metric-label{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}.metric{font-size:25px;font-weight:700;margin:7px 0 2px;font-variant-numeric:tabular-nums}.hint{font-size:11px;color:var(--muted)}.majors{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:12px}.coin{padding:16px}.coin-head{display:flex;justify-content:space-between;color:var(--muted);font-size:12px}.price{font-size:25px;font-weight:700;margin:8px 0 2px;font-variant-numeric:tabular-nums}.positive{color:var(--green)}.negative{color:var(--red)}
-.section{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:22px 0 10px}.section h2{font-size:15px;margin:0}.tools{display:flex;gap:8px;align-items:center}.tools input{background:var(--panel);border:1px solid var(--line);border-radius:8px;color:var(--text);padding:9px 11px;min-width:220px;outline:none}
-.table-wrap{overflow:auto;border:1px solid var(--line);border-radius:12px;background:var(--panel)}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:right;padding:10px 13px;border-bottom:1px solid #24304a;font-variant-numeric:tabular-nums}th{color:var(--muted);font-size:10px;text-transform:uppercase;letter-spacing:.06em;position:sticky;top:0;background:#151f35;cursor:pointer}td:first-child,th:first-child{text-align:left}td:first-child{font-weight:650}tr:last-child td{border-bottom:0}tbody tr:hover{background:#1a2740}.small{font-size:11px;color:var(--muted)}.foot{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-size:11px;margin-top:10px}.depth-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.depth-item{display:flex;justify-content:space-between;gap:10px;font-size:12px;padding:8px 0;border-bottom:1px solid #26334e}.warn{color:var(--yellow)}.error{color:var(--red)}@media(max-width:900px){.grid{grid-template-columns:repeat(2,1fr)}.majors{grid-template-columns:1fr}.depth-grid{grid-template-columns:1fr}.top{align-items:flex-start;flex-direction:column}}@media(max-width:520px){.wrap{padding:14px}.grid{grid-template-columns:repeat(2,1fr)}.metric{font-size:21px}.tools{width:100%}.tools input{min-width:0;width:100%}.section{align-items:flex-start;flex-direction:column}}
+:root{
+  color-scheme:dark;
+  --bg:#0a0b0d;
+  --surface:#111316;
+  --panel:#171a1f;
+  --hover:#1e2229;
+  --line:#242830;
+  --line-strong:#343a46;
+  --text:#f1f3f6;
+  --muted:#9aa2b1;
+  --accent:#e5be73;
+  --green:#4ec898;
+  --red:#ec7a84;
+  --amber:#e2a44c;
+  --radius:8px;
+  --radius-sm:6px;
+}
+*{box-sizing:border-box}
+body{
+  margin:0;
+  background:var(--bg);
+  color:var(--text);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,system-ui,sans-serif;
+  -webkit-font-smoothing:antialiased;
+}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.wrap{max-width:1360px;margin:0 auto;padding:24px 28px 36px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-bottom:16px;margin-bottom:18px;border-bottom:1px solid var(--line)}
+.brand h1{font-size:22px;line-height:1.22;letter-spacing:-0.02em;margin:0 0 4px;font-weight:700}
+.brand h1 span{color:var(--accent)}
+.sub{color:var(--muted);font-size:13px}
+.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+button,.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  border:1px solid var(--line);background:var(--panel);color:var(--text);
+  min-height:36px;padding:6px 14px;border-radius:var(--radius-sm);
+  text-decoration:none;cursor:pointer;font-size:13.5px;font-weight:600;
+  white-space:nowrap;flex-shrink:0;
+}
+button:hover,.btn:hover{background:var(--hover);border-color:var(--line-strong)}
+.status{
+  display:inline-flex;align-items:center;gap:7px;
+  border:1px solid var(--line);background:var(--surface);
+  border-radius:999px;padding:5px 11px;min-height:30px;
+  color:var(--muted);font-size:12px;font-weight:600;
+}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--amber);flex-shrink:0}
+.ok .dot{background:var(--green)}
+.bad .dot{background:var(--red)}
+.metrics{
+  display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;
+  background:var(--line);border:1px solid var(--line);
+  border-radius:var(--radius-sm);overflow:hidden;margin-bottom:14px;
+}
+.metric-cell{background:var(--panel);padding:11px 14px;min-width:0}
+.metric-label{font-size:12px;color:var(--muted);margin-bottom:3px}
+.metric{font-size:20px;line-height:1.2;font-weight:600;font-variant-numeric:tabular-nums}
+.metric.is-empty{color:var(--muted);font-weight:500}
+.hint{font-size:12px;color:var(--muted);margin-top:3px}
+.majors{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);padding:16px;min-width:0}
+.coin{padding:14px 16px}
+.coin-head{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:12px;font-weight:600}
+.price{font-size:22px;font-weight:700;margin:4px 0;font-variant-numeric:tabular-nums;letter-spacing:-0.02em}
+.positive{color:var(--green)}.negative{color:var(--red)}.warn{color:var(--amber)}.error{color:var(--red)}
+.section{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:20px 0 10px;flex-wrap:wrap}
+.section h2{font-size:16px;font-weight:600;margin:0}
+.tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.tools input{
+  background:var(--bg);border:1px solid var(--line);border-radius:var(--radius-sm);
+  color:var(--text);padding:7px 10px;min-height:36px;min-width:240px;font-size:13.5px;
+}
+.tools input:hover{border-color:var(--line-strong)}
+.tools input:focus{border-color:var(--accent)}
+.depth-grid{
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;
+  background:var(--line);margin:-16px -16px 0;border-bottom:1px solid var(--line);
+}
+.depth-item{
+  background:var(--panel);display:flex;justify-content:space-between;align-items:center;
+  gap:10px;font-size:12.5px;padding:11px 16px;font-variant-numeric:tabular-nums;
+}
+.depth-note{margin-top:12px;font-size:12px;color:var(--muted)}
+.table-wrap{
+  overflow:auto;max-height:520px;border:1px solid var(--line);
+  border-radius:var(--radius);background:var(--surface);
+}
+table{width:100%;border-collapse:collapse;white-space:nowrap;font-size:13.5px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:9px 12px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-size:12px;font-weight:500;position:sticky;top:0;background:var(--panel);z-index:2}
+td:first-child,th:first-child{text-align:left}
+td:first-child{font-weight:600}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover td{background:rgba(255,255,255,0.02)}
+.th-sort{
+  all:unset;box-sizing:border-box;display:inline-flex;align-items:center;gap:4px;
+  cursor:pointer;color:inherit;font:inherit;min-height:26px;
+}
+th:not(:first-child) .th-sort{justify-content:flex-end;width:100%}
+.th-sort:hover{color:var(--text)}
+.th-sort:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+.sort-ind{font-size:10px;color:var(--accent)}
+.empty-cell{text-align:center !important;color:var(--muted);padding:26px !important;font-weight:400 !important}
+.small{font-size:12px;color:var(--muted)}
+.foot{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font-size:12px;margin-top:10px;flex-wrap:wrap}
+@media(max-width:900px){
+  .wrap{padding:18px 20px 32px}
+  .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .majors,.depth-grid{grid-template-columns:1fr}
+  .top{align-items:flex-start;flex-direction:column}
+}
+@media(max-width:640px){
+  .wrap{padding:16px 16px 28px}
+  .tools{width:100%}
+  .tools input{min-width:0;width:100%}
+  .section{align-items:flex-start;flex-direction:column}
+}
+@media(prefers-reduced-motion:reduce){
+  *,*::before,*::after{transition-duration:0.01ms !important;scroll-behavior:auto !important}
+}
 </style>
 </head>
 <body><div class="wrap">
 <header class="top">
- <div class="brand"><h1>Binance Futures <span style="color:var(--blue)">Live Monitor</span></h1><div class="sub">USDⓈ-M · Public market data · Local dashboard</div></div>
- <div class="actions"><span id="conn" class="status"><i class="dot"></i><span>Connecting…</span></span><a class="btn" href="/download/latest">Download CSV</a></div>
+  <div class="brand">
+    <h1>Binance Futures <span>Live Monitor</span></h1>
+    <div class="sub">USDⓈ-M · Dữ liệu thị trường công khai · Dashboard cục bộ</div>
+  </div>
+  <div class="actions">
+    <span id="conn" class="status" role="status"><i class="dot" aria-hidden="true"></i><span>Đang kết nối…</span></span>
+    <a class="btn" href="/download/latest">Tải CSV mới nhất</a>
+  </div>
 </header>
-<div class="grid">
- <div class="panel"><div class="metric-label">Market WebSocket</div><div class="metric" id="marketStatus">—</div><div class="hint" id="marketHint">!ticker@arr + !markPrice@arr@1s</div></div>
- <div class="panel"><div class="metric-label">Uptime</div><div class="metric" id="uptime">00:00:00</div><div class="hint">Since monitor process started</div></div>
- <div class="panel"><div class="metric-label">Symbols tracked</div><div class="metric" id="symbols">0</div><div class="hint">USDT-M tickers received so far</div></div>
- <div class="panel"><div class="metric-label">Reconnects</div><div class="metric" id="reconnects">0</div><div class="hint">Market stream + depth streams</div></div>
+
+<div class="metrics">
+  <div class="metric-cell"><div class="metric-label">Market WebSocket</div><div class="metric is-empty" id="marketStatus">—</div><div class="hint" id="marketHint">!ticker@arr + !markPrice@arr@1s</div></div>
+  <div class="metric-cell"><div class="metric-label">Uptime</div><div class="metric" id="uptime">00:00:00</div><div class="hint">Từ lúc khởi động monitor</div></div>
+  <div class="metric-cell"><div class="metric-label">Symbols theo dõi</div><div class="metric" id="symbols">0</div><div class="hint">Ticker USDT-M đã nhận</div></div>
+  <div class="metric-cell"><div class="metric-label">Reconnects</div><div class="metric" id="reconnects">0</div><div class="hint">Luồng thị trường &amp; depth</div></div>
+  <div class="metric-cell"><div class="metric-label">Event latency P50</div><div class="metric is-empty" id="p50">—</div><div class="hint">Thời gian nhận trừ event time</div></div>
+  <div class="metric-cell"><div class="metric-label">Event latency P95</div><div class="metric is-empty" id="p95">—</div><div class="hint">Cửa sổ trượt</div></div>
+  <div class="metric-cell"><div class="metric-label">Event latency P99</div><div class="metric is-empty" id="p99">—</div><div class="hint">Cửa sổ trượt</div></div>
+  <div class="metric-cell"><div class="metric-label">WebSocket ping RTT</div><div class="metric is-empty" id="rtt">—</div><div class="hint">Khứ hồi ping/pong ứng dụng</div></div>
 </div>
-<div class="grid">
- <div class="panel"><div class="metric-label">Event latency P50</div><div class="metric" id="p50">—</div><div class="hint">Receive time minus Binance event time</div></div>
- <div class="panel"><div class="metric-label">Event latency P95</div><div class="metric" id="p95">—</div><div class="hint">Rolling window</div></div>
- <div class="panel"><div class="metric-label">Event latency P99</div><div class="metric" id="p99">—</div><div class="hint">Rolling window</div></div>
- <div class="panel"><div class="metric-label">WebSocket ping RTT</div><div class="metric" id="rtt">—</div><div class="hint">Application ping/pong round trip</div></div>
-</div>
+
 <div class="majors">
- <div class="panel coin"><div class="coin-head"><b>BTCUSDT</b><span id="btcChange">—</span></div><div class="price" id="btcPrice">—</div><div class="hint" id="btcMark">Mark —</div></div>
- <div class="panel coin"><div class="coin-head"><b>ETHUSDT</b><span id="ethChange">—</span></div><div class="price" id="ethPrice">—</div><div class="hint" id="ethMark">Mark —</div></div>
- <div class="panel coin"><div class="coin-head"><b>BNBUSDT</b><span id="bnbChange">—</span></div><div class="price" id="bnbPrice">—</div><div class="hint" id="bnbMark">Mark —</div></div>
+  <div class="panel coin"><div class="coin-head"><b>BTCUSDT</b><span id="btcChange">—</span></div><div class="price" id="btcPrice">—</div><div class="hint" id="btcMark">Mark —</div></div>
+  <div class="panel coin"><div class="coin-head"><b>ETHUSDT</b><span id="ethChange">—</span></div><div class="price" id="ethPrice">—</div><div class="hint" id="ethMark">Mark —</div></div>
+  <div class="panel coin"><div class="coin-head"><b>BNBUSDT</b><span id="bnbChange">—</span></div><div class="price" id="bnbPrice">—</div><div class="hint" id="bnbMark">Mark —</div></div>
 </div>
-<div class="section"><h2>Depth sequence monitor</h2><span class="small">Depth diff streams: BTC / ETH / BNB · 100 ms</span></div>
-<div class="panel"><div class="depth-grid" id="depthGrid"></div><div class="hint" style="margin-top:10px">Sequence continuity is checked using Binance Futures pu / u update IDs. This is not an exchange-wide packet-loss measurement.</div></div>
-<div class="section"><h2>All USDT-M Futures symbols</h2><div class="tools"><input id="search" placeholder="Search symbol…" autocomplete="off"><span class="small" id="shown">0 rows</span></div></div>
-<div class="table-wrap"><table><thead><tr><th data-sort="symbol">Symbol</th><th data-sort="last_price">Last price</th><th data-sort="price_change_pct">24h %</th><th data-sort="mark_price">Mark price</th><th data-sort="funding_rate">Funding</th><th data-sort="quote_volume">Quote volume</th><th data-sort="ticker_lag_ms">Ticker lag</th></tr></thead><tbody id="rows"><tr><td colspan="7" style="text-align:center;color:var(--muted);padding:30px">Waiting for Binance market data…</td></tr></tbody></table></div>
-<div class="foot"><span id="updated">Waiting for first event</span><span id="csvRows">CSV rows: 0</span></div>
-<div class="hint" style="margin-top:18px">Note: !ticker@arr emits changed symbols only. A symbol absent from a message is not treated as packet loss. Event latency uses local wall clock; synchronize macOS time for meaningful values. CSV files are written under ./logs/.</div>
+
+<div class="section"><h2>Depth sequence monitor</h2><span class="small">Luồng depth diff: BTC / ETH / BNB · 100 ms</span></div>
+<div class="panel">
+  <div class="depth-grid" id="depthGrid"></div>
+  <div class="depth-note">Tính liên tục chuỗi được kiểm tra qua ID cập nhật <code>pu / u</code> của Binance Futures. Đây không phải phép đo mất gói toàn sàn.</div>
 </div>
+
+<div class="section">
+  <h2>Toàn bộ hợp đồng USDT-M Futures</h2>
+  <div class="tools">
+    <label class="sr" for="search">Tìm symbol</label>
+    <input id="search" type="search" placeholder="Tìm symbol (vd: BTC, SOL)…" autocomplete="off">
+    <span class="small" id="shown">0 mã</span>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="symbol">Symbol <span class="sort-ind" aria-hidden="true"></span></button></th>
+        <th scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="last_price">Last price <span class="sort-ind" aria-hidden="true"></span></button></th>
+        <th scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="price_change_pct">24h % <span class="sort-ind" aria-hidden="true"></span></button></th>
+        <th scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="mark_price">Mark price <span class="sort-ind" aria-hidden="true"></span></button></th>
+        <th scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="funding_rate">Funding <span class="sort-ind" aria-hidden="true"></span></button></th>
+        <th scope="col" aria-sort="descending"><button type="button" class="th-sort" data-sort="quote_volume">Quote volume <span class="sort-ind" aria-hidden="true">▼</span></button></th>
+        <th scope="col" aria-sort="none"><button type="button" class="th-sort" data-sort="ticker_lag_ms">Ticker lag <span class="sort-ind" aria-hidden="true"></span></button></th>
+      </tr>
+    </thead>
+    <tbody id="rows"><tr><td colspan="7" class="empty-cell">Đang chờ dữ liệu thị trường Binance…</td></tr></tbody>
+  </table>
+</div>
+
+<div class="foot"><span id="updated">Đang chờ sự kiện đầu tiên</span><span id="csvRows">CSV rows: 0</span></div>
+<div class="hint" style="margin-top:14px">Lưu ý: <code>!ticker@arr</code> chỉ phát các symbol có thay đổi. Việc thiếu một symbol trong thông điệp không đồng nghĩa mất gói. Độ trễ sự kiện dùng đồng hồ cục bộ; hãy bật đồng bộ giờ hệ thống macOS để số liệu chính xác. Tệp CSV lưu trong <code>./logs/</code>.</div>
+</div>
+
 <script>
-const symbols = new Map(); let sortKey="quote_volume", sortDesc=true, socket, lastUpdate=0, stats={};
-const fmt=(v,d=4)=>{if(v===undefined||v===null||v==="")return "—";let n=Number(v);return Number.isFinite(n)?n.toLocaleString("en-US",{maximumFractionDigits:d}):String(v)};
-const pct=(v)=>{if(v===undefined)return "—";let n=Number(v);return (n>=0?"+":"")+n.toFixed(2)+"%";};
-const lag=(v)=>v===undefined?"—":fmt(v,1)+" ms";
-function mergeItems(items,field){for(const x of items||[]){const old=symbols.get(x.symbol)||{symbol:x.symbol};symbols.set(x.symbol,{...old,...x});}lastUpdate=Date.now();render();}
-function render(){
- const q=document.getElementById("search").value.trim().toUpperCase();
- const arr=[...symbols.values()].filter(x=>x.symbol.includes(q));
- arr.sort((a,b)=>{let av=a[sortKey],bv=b[sortKey];if(sortKey==="symbol")return sortDesc?String(bv||"").localeCompare(String(av||"")):String(av||"").localeCompare(String(bv||""));av=Number(av)||0;bv=Number(bv)||0;return sortDesc?bv-av:av-bv;});
- const body=document.getElementById("rows");
- body.innerHTML=arr.slice(0,1000).map(x=>`<tr><td>${x.symbol}</td><td>${fmt(x.last_price,8)}</td><td class="${Number(x.price_change_pct)>=0?'positive':'negative'}">${pct(x.price_change_pct)}</td><td>${fmt(x.mark_price,8)}</td><td>${x.funding_rate===undefined?'—':(Number(x.funding_rate)*100).toFixed(4)+'%'}</td><td>${fmt(x.quote_volume,0)}</td><td>${lag(x.ticker_lag_ms)}</td></tr>`).join("")||'<tr><td colspan="7" style="text-align:center;padding:24px">No matching symbols</td></tr>';
- document.getElementById("shown").textContent=`${arr.length.toLocaleString()} rows`;
- for(const s of ["BTC","ETH","BNB"]){const x=symbols.get(s+"USDT")||{};document.getElementById(s.toLowerCase()+"Price").textContent=fmt(x.last_price,8);const c=document.getElementById(s.toLowerCase()+"Change");c.textContent=pct(x.price_change_pct);c.className=Number(x.price_change_pct)>=0?"positive":"negative";document.getElementById(s.toLowerCase()+"Mark").textContent="Mark "+fmt(x.mark_price,8)+" · Funding "+(x.funding_rate===undefined?"—":(Number(x.funding_rate)*100).toFixed(4)+"%");}
- document.getElementById("updated").textContent="Last UI update: "+new Date().toLocaleTimeString();
+const symbols = new Map();
+let sortKey = "quote_volume", sortDesc = true, socket, lastUpdate = 0, stats = {}, renderQueued = false;
+const numCache = new Map();
+const fixedFmt = (d) => {
+  if (!numCache.has(d)) numCache.set(d, new Intl.NumberFormat("en-US", {minimumFractionDigits: d, maximumFractionDigits: d}));
+  return numCache.get(d);
+};
+const fmt = (v, d = 2) => {
+  if (v === undefined || v === null || v === "") return "—";
+  const n = Number(v);
+  return Number.isFinite(n) ? fixedFmt(d).format(n) : String(v);
+};
+const fmtPrice = (v) => {
+  if (v === undefined || v === null || v === "") return "—";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return String(v);
+  const a = Math.abs(n);
+  return fixedFmt(a >= 100 ? 2 : a >= 1 ? 4 : 6).format(n);
+};
+const pct = (v) => {
+  if (v === undefined || v === null) return "—";
+  const n = Number(v);
+  if (!Number.isFinite(n)) return "—";
+  const clean = Math.abs(n) < 0.0001 ? 0 : n;
+  return (clean > 0 ? "+" : "") + clean.toFixed(2) + "%";
+};
+const pctCls = (v) => {
+  const n = Number(v);
+  if (!Number.isFinite(n) || Math.abs(n) < 0.0001) return "";
+  return n > 0 ? "positive" : "negative";
+};
+const lag = (v) => v === undefined || v === null ? "—" : fmt(v, 1) + " ms";
+
+function setMetricText(id, val, extraCls = "") {
+  const node = document.getElementById(id);
+  if (!node) return;
+  node.textContent = val;
+  node.className = "metric" + (val === "—" ? " is-empty" : "") + (extraCls ? " " + extraCls : "");
 }
-function updateStats(s){
- stats=s||stats; const connected=!!stats.market_connected;
- document.getElementById("conn").className="status "+(connected?"ok":"bad");
- document.querySelector("#conn span").textContent=connected?"Market connected":"Market disconnected";
- document.getElementById("marketStatus").textContent=connected?"CONNECTED":"OFFLINE";
- document.getElementById("marketStatus").className="metric "+(connected?"positive":"negative");
- document.getElementById("uptime").textContent=duration(stats.uptime_seconds||0);
- document.getElementById("symbols").textContent=(stats.symbols_count||symbols.size).toLocaleString();
- const rec=(stats.market_reconnects||0)+Object.values(stats.depth_reconnects||{}).reduce((a,b)=>a+(b||0),0);
- document.getElementById("reconnects").textContent=rec;
- document.getElementById("p50").textContent=latency(stats.latency?.p50);
- document.getElementById("p95").textContent=latency(stats.latency?.p95);
- document.getElementById("p99").textContent=latency(stats.latency?.p99);
- document.getElementById("rtt").textContent=latency(stats.ping_rtt_ms);
- document.getElementById("csvRows").textContent="CSV rows: "+(stats.csv_rows||0).toLocaleString();
- renderDepth(stats);
+
+function syncSortHeaders() {
+  document.querySelectorAll(".th-sort").forEach((btn) => {
+    const th = btn.closest("th");
+    const ind = btn.querySelector(".sort-ind");
+    if (btn.dataset.sort === sortKey) {
+      th.setAttribute("aria-sort", sortDesc ? "descending" : "ascending");
+      if (ind) ind.textContent = sortDesc ? "▼" : "▲";
+    } else {
+      th.setAttribute("aria-sort", "none");
+      if (ind) ind.textContent = "";
+    }
+  });
 }
-function latency(v){return v===null||v===undefined?"—":fmt(v,2)+" ms";}
-function duration(s){s=Math.max(0,Math.floor(s));let h=Math.floor(s/3600),m=Math.floor(s%3600/60),z=s%60;return [h,m,z].map(x=>String(x).padStart(2,"0")).join(":");}
-function renderDepth(s){const names=s.depth_symbols||["BTCUSDT","ETHUSDT","BNBUSDT"];document.getElementById("depthGrid").innerHTML=names.map(sym=>{let ok=s.depth_connected?.[sym],gap=s.depth_gaps?.[sym]||0,rec=s.depth_reconnects?.[sym]||0,msg=s.depth_messages?.[sym]||0;return `<div class="depth-item"><b>${sym}</b><span class="${gap?'warn':''}">${ok?'LIVE':'OFFLINE'} · gaps ${gap} · reconnect ${rec} · msgs ${msg}</span></div>`}).join("");}
-function connect(){const proto=location.protocol==="https:"?"wss":"ws";socket=new WebSocket(`${proto}://${location.host}/ws`);socket.onopen=()=>{};socket.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch{return}if(m.type==="snapshot"){mergeItems(m.symbols);updateStats(m.stats)}else if(m.type==="ticker_batch"){mergeItems(m.items)}else if(m.type==="mark_batch"){mergeItems(m.items)}else if(m.type==="status"){updateStats(m.stats)}else if(m.type==="depth_gap"){updateStats(stats);renderDepth({...stats,depth_gaps:{...stats.depth_gaps,[m.symbol]:m.count}})}else if(m.type==="depth_status"){stats.depth_messages={...(stats.depth_messages||{}),[m.symbol]:m.messages};stats.depth_gaps={...(stats.depth_gaps||{}),[m.symbol]:m.sequence_gaps};renderDepth(stats)}};socket.onclose=()=>{document.getElementById("conn").className="status bad";document.querySelector("#conn span").textContent="Dashboard reconnecting";setTimeout(connect,2000)};socket.onerror=()=>socket.close();}
-document.getElementById("search").addEventListener("input",render);
-document.querySelectorAll("th[data-sort]").forEach(th=>th.addEventListener("click",()=>{let k=th.dataset.sort;if(sortKey===k)sortDesc=!sortDesc;else{sortKey=k;sortDesc=k!=="symbol"}render()}));
-async function refreshStats(){try{let r=await fetch("/api/health");let d=await r.json();updateStats(d.stats)}catch{}}
-connect();setInterval(refreshStats,3000);setInterval(()=>{if(Date.now()-lastUpdate>5000)document.getElementById("updated").textContent="No market event in last 5s";},2000);
+
+function scheduleRender() {
+  if (renderQueued) return;
+  renderQueued = true;
+  setTimeout(() => {
+    renderQueued = false;
+    render();
+  }, 250);
+}
+
+function mergeItems(items) {
+  for (const x of items || []) {
+    const old = symbols.get(x.symbol) || {symbol: x.symbol};
+    symbols.set(x.symbol, {...old, ...x});
+  }
+  lastUpdate = Date.now();
+  scheduleRender();
+}
+
+function makeCell(text, cls = "") {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (cls) td.className = cls;
+  return td;
+}
+
+function render() {
+  const q = document.getElementById("search").value.trim().toUpperCase();
+  const arr = [...symbols.values()].filter((x) => x.symbol.includes(q));
+  arr.sort((a, b) => {
+    if (sortKey === "symbol") {
+      return sortDesc ? String(b.symbol || "").localeCompare(String(a.symbol || "")) : String(a.symbol || "").localeCompare(String(b.symbol || ""));
+    }
+    const av = Number(a[sortKey]) || 0, bv = Number(b[sortKey]) || 0;
+    return sortDesc ? bv - av : av - bv;
+  });
+
+  const body = document.getElementById("rows");
+  if (!arr.length) {
+    const tr = document.createElement("tr");
+    const td = makeCell(q ? "Không có symbol phù hợp" : "Đang chờ dữ liệu thị trường Binance…", "empty-cell");
+    td.colSpan = 7;
+    tr.append(td);
+    body.replaceChildren(tr);
+  } else {
+    const frag = document.createDocumentFragment();
+    for (const x of arr.slice(0, 1000)) {
+      const tr = document.createElement("tr");
+      const funding = x.funding_rate === undefined || x.funding_rate === null ? "—" : (Number(x.funding_rate) * 100).toFixed(4) + "%";
+      tr.append(
+        makeCell(x.symbol),
+        makeCell(fmtPrice(x.last_price)),
+        makeCell(pct(x.price_change_pct), pctCls(x.price_change_pct)),
+        makeCell(fmtPrice(x.mark_price)),
+        makeCell(funding),
+        makeCell(fmt(x.quote_volume, 0)),
+        makeCell(lag(x.ticker_lag_ms)),
+      );
+      frag.append(tr);
+    }
+    body.replaceChildren(frag);
+  }
+
+  document.getElementById("shown").textContent = `${arr.length.toLocaleString("en-US")} mã`;
+  for (const s of ["BTC", "ETH", "BNB"]) {
+    const x = symbols.get(s + "USDT") || {};
+    document.getElementById(s.toLowerCase() + "Price").textContent = fmtPrice(x.last_price);
+    const c = document.getElementById(s.toLowerCase() + "Change");
+    c.textContent = pct(x.price_change_pct);
+    c.className = pctCls(x.price_change_pct);
+    const f = x.funding_rate === undefined || x.funding_rate === null ? "—" : (Number(x.funding_rate) * 100).toFixed(4) + "%";
+    document.getElementById(s.toLowerCase() + "Mark").textContent = `Mark ${fmtPrice(x.mark_price)} · Funding ${f}`;
+  }
+  document.getElementById("updated").textContent = "Cập nhật UI: " + new Date().toLocaleTimeString();
+}
+
+function updateStats(s) {
+  stats = s || stats;
+  const connected = !!stats.market_connected;
+  document.getElementById("conn").className = "status " + (connected ? "ok" : "bad");
+  document.querySelector("#conn span").textContent = connected ? "Market connected" : "Market disconnected";
+  setMetricText("marketStatus", connected ? "CONNECTED" : "OFFLINE", connected ? "positive" : "negative");
+  document.getElementById("uptime").textContent = duration(stats.uptime_seconds || 0);
+  document.getElementById("symbols").textContent = (stats.symbols_count || symbols.size).toLocaleString("en-US");
+  const rec = (stats.market_reconnects || 0) + Object.values(stats.depth_reconnects || {}).reduce((a, b) => a + (b || 0), 0);
+  document.getElementById("reconnects").textContent = rec;
+  setMetricText("p50", latency(stats.latency?.p50));
+  setMetricText("p95", latency(stats.latency?.p95));
+  setMetricText("p99", latency(stats.latency?.p99));
+  setMetricText("rtt", latency(stats.ping_rtt_ms));
+  document.getElementById("csvRows").textContent = "CSV rows: " + (stats.csv_rows || 0).toLocaleString("en-US");
+  renderDepth(stats);
+}
+
+function latency(v) { return v === null || v === undefined ? "—" : fmt(v, 2) + " ms"; }
+function duration(s) {
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), z = s % 60;
+  return [h, m, z].map((x) => String(x).padStart(2, "0")).join(":");
+}
+function renderDepth(s) {
+  const names = s.depth_symbols || ["BTCUSDT", "ETHUSDT", "BNBUSDT"];
+  const grid = document.getElementById("depthGrid");
+  const frag = document.createDocumentFragment();
+  for (const sym of names) {
+    const ok = s.depth_connected?.[sym], gap = s.depth_gaps?.[sym] || 0, rec = s.depth_reconnects?.[sym] || 0, msg = s.depth_messages?.[sym] || 0;
+    const item = document.createElement("div");
+    item.className = "depth-item";
+    const b = document.createElement("b");
+    b.textContent = sym;
+    const span = document.createElement("span");
+    if (gap) span.className = "warn";
+    span.textContent = `${ok ? "LIVE" : "OFFLINE"} · gaps ${gap} · reconnect ${rec} · msgs ${msg}`;
+    item.append(b, span);
+    frag.append(item);
+  }
+  grid.replaceChildren(frag);
+}
+
+function connect() {
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  socket = new WebSocket(`${proto}://${location.host}/ws`);
+  socket.onmessage = (e) => {
+    let m;
+    try { m = JSON.parse(e.data); } catch { return; }
+    if (m.type === "snapshot") { mergeItems(m.symbols); updateStats(m.stats); }
+    else if (m.type === "ticker_batch" || m.type === "mark_batch") { mergeItems(m.items); }
+    else if (m.type === "status") { updateStats(m.stats); }
+    else if (m.type === "depth_gap") {
+      stats.depth_gaps = {...(stats.depth_gaps || {}), [m.symbol]: m.count};
+      renderDepth(stats);
+    } else if (m.type === "depth_status") {
+      stats.depth_messages = {...(stats.depth_messages || {}), [m.symbol]: m.messages};
+      stats.depth_gaps = {...(stats.depth_gaps || {}), [m.symbol]: m.sequence_gaps};
+      renderDepth(stats);
+    }
+  };
+  socket.onclose = () => {
+    document.getElementById("conn").className = "status bad";
+    document.querySelector("#conn span").textContent = "Đang kết nối lại…";
+    setTimeout(connect, 2000);
+  };
+  socket.onerror = () => socket.close();
+}
+
+document.getElementById("search").addEventListener("input", render);
+document.querySelectorAll(".th-sort").forEach((btn) => btn.addEventListener("click", () => {
+  const k = btn.dataset.sort;
+  if (sortKey === k) sortDesc = !sortDesc;
+  else { sortKey = k; sortDesc = k !== "symbol"; }
+  syncSortHeaders();
+  render();
+}));
+async function refreshStats() { try { const r = await fetch("/api/health"); const d = await r.json(); updateStats(d.stats); } catch {} }
+syncSortHeaders();
+connect();
+setInterval(refreshStats, 3000);
+setInterval(() => {
+  if (Date.now() - lastUpdate > 5000) document.getElementById("updated").textContent = "Không có sự kiện thị trường trong 5 giây qua";
+}, 2000);
 </script></body></html>

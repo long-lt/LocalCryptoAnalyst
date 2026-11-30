@@ -308,6 +308,11 @@ class Ollama:
                     cwd=tmp_dir,
                 )
                 stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_event), timeout=timeout_sec + 15)
+            except asyncio.CancelledError:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    await proc.communicate()
+                raise
             except TimeoutError as exc:
                 if proc is not None and proc.returncode is None:
                     proc.kill()
