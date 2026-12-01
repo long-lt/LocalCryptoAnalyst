@@ -35,14 +35,14 @@ def compact_periodic_payload(payload):
         events = structure["events"]
         event = events[-1] if events else {}
         rows[timeframe] = [*(frame["indicators"].get(key) for key in indicators),
-                           structure["bias"], event.get("kind")]
+                           structure["bias"], event.get("kind"), event.get("sweep_number")]
     futures = {name: {key: payload["futures"][name][key]} for name, key in (
         ("funding", "rate"), ("oi_context", "oi_change"), ("taker", "buy_share"),
         ("order_book", "imbalance"),
     ) if (payload["futures"].get(name) or {}).get(key) is not None}
     return {
         **payload,
-        "frame_columns": [*indicators, "structure_bias", "last_structure_event"],
+        "frame_columns": [*indicators, "structure_bias", "last_structure_event", "sweep_number"],
         "frames": rows,
         "futures": futures,
         "evidence_ids": [ref for ref in payload["evidence_ids"]

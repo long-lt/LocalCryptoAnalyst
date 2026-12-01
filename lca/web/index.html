@@ -7,6 +7,12 @@
   <title>Local Crypto Analyst</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/assets/style.css">
+  <script src="/assets/core.js" defer></script>
+  <script src="/assets/market.js" defer></script>
+  <script src="/assets/analysis.js" defer></script>
+  <script src="/assets/trader.js" defer></script>
+  <script src="/assets/settings.js" defer></script>
+  <script src="/assets/live_monitor.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
@@ -212,7 +218,15 @@
       <article class="toolbar-card">
         <form id="analysis-form" class="controls">
           <label>Symbol
-            <select id="analysis-symbol"><option>BTCUSDT</option><option>ETHUSDT</option><option>BNBUSDT</option></select>
+            <input id="analysis-symbol" list="analysis-symbol-list" value="BTCUSDT" maxlength="24" required>
+            <datalist id="analysis-symbol-list">
+              <option value="BTCUSDT"></option>
+              <option value="ETHUSDT"></option>
+              <option value="BNBUSDT"></option>
+              <option value="SOLUSDT"></option>
+              <option value="XRPUSDT"></option>
+              <option value="DOGEUSDT"></option>
+            </datalist>
           </label>
           <label class="check"><input type="checkbox" id="analysis-notify"> Gửi Telegram</label>
           <button type="submit">Chạy phân tích</button>
@@ -297,6 +311,10 @@
       </div>
       <article>
         <form id="scanner-form" class="controls">
+          <label>Phạm vi
+            <select id="scan-scope"><option value="watchlist">BTC, ETH, BNB</option><option value="perpetual">Perpetual USDT · xếp hạng kỹ thuật</option></select>
+          </label>
+          <label id="scan-limit-label" hidden>Số hợp đồng tối đa<input id="scan-contract-limit" type="number" min="1" max="100" value="20"></label>
           <label for="scan-filter">Trạng thái
             <select id="scan-filter">
               <option value="">Tất cả</option>
@@ -315,6 +333,17 @@
         <div id="scan-out">
           <div class="empty-state">Bấm <strong>Quét thị trường</strong> để lọc các cặp đủ thanh khoản và chấm điểm kỹ thuật. Chọn <em>Chỉ quét kỹ thuật</em> nếu muốn xem nhanh mà không gọi Ollama.</div>
         </div>
+      </article>
+      <article>
+        <h2>Hiệu chuẩn điểm quét</h2>
+        <p>Dùng điểm 0–100 của cùng một phương pháp và nhãn kết quả 0 hoặc 1. Tách riêng mẫu kiểm định theo thời gian.</p>
+        <form id="calibration-form" class="controls">
+          <label>Tệp JSON<input id="calibration-file" type="file" accept=".json,application/json" required></label>
+          <button type="submit">Hiệu chuẩn</button>
+        </form>
+        <details><summary>Định dạng tệp</summary><pre>{"samples":[{"score":80,"outcome":1}],"validation_samples":[{"score":82,"outcome":0}]}</pre>
+          <p>Mặc định cần 30 mẫu huấn luyện trong mỗi khoảng 10 điểm để đánh giá. Có thể đặt min_samples và bin_width trong tệp.</p></details>
+        <p id="calibration-status" class="status" role="status"></p><div id="calibration-out"></div>
       </article>
     </section>
 
@@ -343,7 +372,9 @@
           <label>Phí (bps)<input name="fee_bps" type="number" min="0" max="100" step=".1" value="5" required></label>
           <label>Trượt giá (bps)<input name="slippage_bps" type="number" min="0" max="100" step=".1" value="3" required></label>
           <label>Stop (× ATR)<input name="atr_multiple" type="number" min=".5" max="5" step=".1" value="2" required></label>
-          <label>Target (× R)<input name="target_r" type="number" min="1" max="8" step=".1" value="2" required></label>
+          <label>Cách chốt lời<select name="exit_mode"><option value="single">Một mục tiêu</option><option value="staged">1R / 2R / 3R · 33% / 33% / 34%</option></select></label>
+          <label>Target đơn / đối chứng (× R)<input name="target_r" type="number" min="1" max="8" step=".1" value="2" required></label>
+          <label>Đòn bẩy (x)<input name="leverage" type="number" min="1" max="20" step=".5" value="1" required></label>
           <div class="form-actions span-all">
             <label class="check"><input type="checkbox" name="funding"> Tính funding</label>
             <button type="submit">Chạy backtest</button>
@@ -406,6 +437,7 @@
         </div>
         <button id="agent-refresh" class="secondary">Làm mới</button>
       </div>
+      <label>Phiên bản prompt (SHA-256)<input id="agent-prompt-filter" type="search" placeholder="Dán mã SHA-256 để lọc" maxlength="64"></label>
       <p id="agent-status" role="status" class="status"></p>
 
       <div id="agent-sessions"></div>

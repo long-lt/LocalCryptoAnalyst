@@ -26,8 +26,9 @@ def analysis_symbol(value: str) -> str:
     symbol = value.strip().upper()
     if symbol + "USDT" in ANALYSIS_SYMBOLS:
         symbol += "USDT"
-    if symbol not in ANALYSIS_SYMBOLS:
-        raise DataError("Chỉ hỗ trợ phân tích " + ", ".join(ANALYSIS_SYMBOLS))
+    symbol = normalize_symbol(symbol)
+    if not symbol.endswith("USDT") or len(symbol) <= 4:
+        raise DataError("Chỉ hỗ trợ hợp đồng Perpetual USDT hợp lệ")
     return symbol
 
 

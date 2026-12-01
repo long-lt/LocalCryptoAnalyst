@@ -24,6 +24,8 @@ from .decision import plans
 from .agents import MODEL_TEST_SNAPSHOT, ANALYST, AgentError, Thesis, Ollama, active_model_label, check_agy_cli, list_agy_models
 from .backtest import Backtester, BacktestSpec
 from .binance import ANALYSIS_SYMBOLS, Binance, DataError, INTERVALS, VENUE, analysis_symbol, normalize_symbol
+from .contract_scanner import scan_contracts
+from .calibration import CalibrationRequest, fit_calibration
 from .config import Settings
 from .indicators import indicators, normalize
 from .live import LiveQuotes
@@ -71,6 +73,8 @@ class AnalysisRequest(BaseModel):
 
 
 class ScanRequest(BaseModel):
+    scope: Literal["watchlist", "perpetual"] = "watchlist"
+    contract_limit: int = Field(default=20, ge=1, le=100)
     notify: bool = False
     ai_limit: int | None = Field(default=None, ge=0, le=5)
 
@@ -480,13 +484,27 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         current = settings()
         return await run_single("analysis", _run_analysis, body, current)
 
-    @app.post("/api/scanner")
-    async def scan(body: ScanRequest):
+    @app.post("/api/calibration/fit")
+    async def calibrate(body: CalibrationRequest):
+        try:
+            return fit_calibration(body)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    def scan_operation(body):
         current = settings()
+        if body.scope == "perpetual":
+            if body.notify or body.ai_limit:
+                raise HTTPException(422, "Quét toàn thị trường chỉ hỗ trợ xếp hạng kỹ thuật")
+            return ("scan",), scan_contracts, state.market, state.store, current.scan_min_quote_volume, body.contract_limit
         if body.ai_limit is not None:
             current = current.model_copy(update={"scan_ai_limit": min(body.ai_limit, len(ANALYSIS_SYMBOLS))})
         locks = ("scan", "analysis") if current.scan_ai_limit > 0 else ("scan",)
-        return await run_single(locks, state.scanner.scan, current, body.notify)
+        return locks, state.scanner.scan, current, body.notify
+
+    @app.post("/api/scanner")
+    async def scan(body: ScanRequest):
+        return await run_single(*scan_operation(body))
 
     @app.post("/api/jobs/analysis", status_code=202)
     async def start_analysis_job(body: AnalysisRequest):
@@ -495,11 +513,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.post("/api/jobs/scanner", status_code=202)
     async def start_scanner_job(body: ScanRequest):
-        current = settings()
-        if body.ai_limit is not None:
-            current = current.model_copy(update={"scan_ai_limit": min(body.ai_limit, len(ANALYSIS_SYMBOLS))})
-        locks = ("scan", "analysis") if current.scan_ai_limit > 0 else ("scan",)
-        return await start_job("scan", locks, state.scanner.scan, current, body.notify)
+        return await start_job("scan", *scan_operation(body))
 
     @app.get("/api/jobs/{job_id}")
     async def job_status(job_id: str):
@@ -529,8 +543,9 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         return record
 
     @app.get("/api/agent-turns")
-    async def agent_turns(before: int = Query(2**63 - 1, ge=1, le=2**63 - 1)):
-        return state.store.agent_turns(before, 30)
+    async def agent_turns(before: int = Query(2**63 - 1, ge=1, le=2**63 - 1),
+                          prompt_sha256: str | None = Query(None, pattern=r"^[a-f0-9]{64}$")):
+        return state.store.agent_turns(before, 30, prompt_sha256)
 
     @app.get("/api/agent-turns/{turn_id}")
     async def agent_turn(turn_id: int):

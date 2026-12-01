@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import time
@@ -119,6 +120,15 @@ class Store:
                     SET decision = json_extract(payload, '$.decision.direction')
                     WHERE kind = 'analysis' AND typeof(payload) = 'text'
                 """)
+            turn_columns = {row["name"] for row in db.execute("PRAGMA table_info(agent_turns)")}
+            if "prompt_sha256" not in turn_columns:
+                db.execute("ALTER TABLE agent_turns ADD COLUMN prompt_sha256 TEXT")
+                for row in db.execute("SELECT id, transcript FROM agent_turns ORDER BY id"):
+                    prompt = _unpack(row["transcript"]).get("instructions")
+                    if isinstance(prompt, str):
+                        db.execute("UPDATE agent_turns SET prompt_sha256=? WHERE id=?",
+                                   (hashlib.sha256(prompt.encode()).hexdigest(), row["id"]))
+            db.execute("CREATE INDEX IF NOT EXISTS agent_prompt_history ON agent_turns(prompt_sha256, id)")
             position_columns = {row["name"] for row in db.execute("PRAGMA table_info(trader_positions)")}
             for name, sql_type in (("confirmation_at", "INTEGER"), ("confirmation_close", "REAL"),
                                    ("risk_reward", "REAL"), ("mark_event_at", "INTEGER"),
@@ -153,28 +163,30 @@ class Store:
         with self.connection() as db:
             db.execute("""
                 INSERT INTO agent_turns(session, symbol, source, model, provider, role, started_at,
-                                        elapsed_ms, success, transcript) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        elapsed_ms, success, transcript, prompt_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (session, symbol, source, model, provider, role, started_at, elapsed_ms,
-                  transcript["error"] is None, _pack(transcript)))
+                  transcript["error"] is None, _pack(transcript), hashlib.sha256(transcript["instructions"].encode()).hexdigest()))
 
-    def agent_turns(self, before, limit):
+    def agent_turns(self, before, limit, prompt_sha256=None):
         with self.connection() as db:
-            return [dict(row) for row in db.execute("""
-                SELECT id, session, symbol, source, model, provider, role, started_at, elapsed_ms, success
-                FROM agent_turns WHERE id < ? ORDER BY id DESC LIMIT ?
-            """, (before, limit))]
+            condition = " AND prompt_sha256=?" if prompt_sha256 else ""
+            params = (before, prompt_sha256, limit) if prompt_sha256 else (before, limit)
+            return [dict(row) for row in db.execute(f"""
+                SELECT id, session, symbol, source, model, provider, role, started_at, elapsed_ms, success, prompt_sha256
+                FROM agent_turns WHERE id < ?{condition} ORDER BY id DESC LIMIT ?
+            """, params)]
 
     def session_turns(self, session):
         with self.connection() as db:
             return [dict(row) for row in db.execute("""
-                SELECT id, role, provider, model, elapsed_ms, success FROM agent_turns
+                SELECT id, role, provider, model, elapsed_ms, success, prompt_sha256 FROM agent_turns
                 WHERE session=? ORDER BY id
             """, (session,))]
 
     def agent_transcript(self, turn_id):
         with self.connection() as db:
-            row = db.execute("SELECT transcript FROM agent_turns WHERE id=?", (turn_id,)).fetchone()
-        return _unpack(row[0]) if row else None
+            row = db.execute("SELECT transcript, prompt_sha256 FROM agent_turns WHERE id=?", (turn_id,)).fetchone()
+        return {**_unpack(row[0]), "prompt_sha256": row["prompt_sha256"]} if row else None
 
     def save(self, kind, symbol, payload):
         record_id = uuid4().hex

@@ -131,7 +131,8 @@ def test_http_routes_and_audit(tmp_path):
                         telegram_chat_id="98765", telegram_notify_no_trade=True)
     with TestClient(create_app(settings, transport=httpx.MockTransport(upstream), binance_interval=0)) as client:
         assert client.get("/").status_code == 200
-        assert client.get("/assets/app.js").status_code == 200
+        for asset in ("core.js", "market.js", "analysis.js", "trader.js", "settings.js", "live_monitor.js", "app.js"):
+            assert client.get(f"/assets/{asset}").status_code == 200
         assert client.get("/api/health").json()["sqlite"] == "ok"
         assert client.get("/api/system/connectivity").json()["ollama"]["status"] == "model_missing"
         assert "123:test" not in client.get("/api/settings").text
@@ -146,9 +147,14 @@ def test_http_routes_and_audit(tmp_path):
         assert [item["symbol"] for item in live.json()["quotes"]] == ["BTCUSDT", "ETHUSDT", "BNBUSDT"]
         data = client.get("/api/market/BTCUSDT").json()
         assert len(data["timeframes"]) == 4 and not data["futures"]["issues"]
-        assert client.get("/api/market/SOLUSDT").status_code == 422
+        sol_data = client.get("/api/market/SOLUSDT").json()
+        assert sol_data["symbol"] == "SOLUSDT" and len(sol_data["timeframes"]) == 4
+        assert client.get("/api/market/BTCUSDC").status_code == 422
+        assert client.get("/api/market/FAKEUSDT").status_code == 422
         for route in ("/api/analysis", "/api/jobs/analysis"):
-            assert client.post(route, json={"symbol": "SOLUSDT"}).status_code == 422
+            assert client.post(route, json={"symbol": "BTCUSDC"}).status_code == 422
+        sol_run = client.post("/api/analysis", json={"symbol": "SOLUSDT"}).json()
+        assert sol_run["symbol"] == "SOLUSDT" and sol_run["decision"]["direction"] == "NO TRADE"
         run = client.post("/api/analysis", json={"symbol": "BTCUSDT"}).json()
         assert run["decision"]["direction"] == "NO TRADE"
         assert client.get("/api/history/" + run["id"]).json()["payload"]["model"] == settings.ollama_model
@@ -207,3 +213,24 @@ def test_http_routes_and_audit(tmp_path):
         assert polled_scan["status"] == "completed"
         assert len(polled_scan["result"]["ranking"]) == 1
         assert client.get("/api/jobs/nonexistent").status_code == 404
+
+
+def test_prompt_hash_migrates_and_filters_history(tmp_path):
+    import hashlib
+    import sqlite3
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE agent_turns (id INTEGER PRIMARY KEY, session TEXT, symbol TEXT,
+                   source TEXT, model TEXT, provider TEXT, role TEXT, started_at INTEGER,
+                   elapsed_ms INTEGER, success INTEGER, transcript BLOB)""")
+        db.execute("INSERT INTO agent_turns (id, transcript) VALUES (1, ?)",
+                   (json.dumps({"instructions": "Hướng dẫn cũ"}),))
+    expected = hashlib.sha256("Hướng dẫn cũ".encode()).hexdigest()
+    store = Store(path)
+    store.save_agent_turn("a", "BTCUSDT", "test", "mock", "ollama", "Analyst", 0, 1,
+                          {"instructions": "Hướng dẫn mới", "error": None})
+    with TestClient(create_app(Settings(db=path), transport=httpx.MockTransport(lambda _: httpx.Response(503)))) as client:
+        assert client.get("/api/agent-turns/1").json()["prompt_sha256"] == expected
+        filtered = client.get("/api/agent-turns", params={"prompt_sha256": expected}).json()
+        assert [r["id"] for r in filtered] == [1]
+        assert client.get("/api/agent-turns/2").json()["prompt_sha256"] != expected

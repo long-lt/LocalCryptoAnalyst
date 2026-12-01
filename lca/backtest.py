@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from .binance import DataError, INTERVALS, VENUE, normalize_symbol
 from .indicators import exponential, normalize
 
-METHOD_VERSION = "backtest-1.0.0"
+METHOD_VERSION = "backtest-1.1.0"
 
 
 class BacktestSpec(BaseModel):
@@ -24,6 +24,9 @@ class BacktestSpec(BaseModel):
     slippage_bps: float = Field(default=3, ge=0, le=100)
     atr_multiple: float = Field(default=2, ge=0.5, le=5)
     target_r: float = Field(default=2, ge=1, le=8)
+    exit_mode: Literal["single", "staged"] = "single"
+    leverage: float = Field(default=1.0, ge=1.0, le=20.0)
+    maintenance_margin_rate: float = Field(default=0.005, ge=0.0, le=0.05)
     funding: bool = False
 
 
@@ -71,26 +74,42 @@ def simulate(candles, spec, funding, start, end, friction=1):
     setup = signals(candles)
     funding_index = 0
 
-    def exit_trade(price, reason, at):
+    def exit_trade(price, reason, at, quantity=None):
         nonlocal cash, position
         sign = position["sign"]
         filled = price * (1 - sign * slippage)
-        quantity = position["quantity"]
-        exit_fee = filled * quantity * fee_rate
+        remaining = position["remaining"]
+        quantity = remaining if quantity is None else min(quantity, remaining)
+        fee = filled * quantity * fee_rate
         gross = sign * (filled - position["entry"]) * quantity
-        cash += gross - exit_fee
-        fees = position["entry_fee"] + exit_fee
-        net = gross - fees + position["funding"]
+        cash += gross - fee
+        position["remaining"] = remaining - quantity
+        position["fills"].append({"price": filled, "at": at, "reason": reason,
+                                  "quantity": quantity, "fee": fee, "gross": gross})
+        if position["remaining"] > 0:
+            return
+        fees = position["entry_fee"] + sum(fill["fee"] for fill in position["fills"])
+        net = sum(fill["gross"] for fill in position["fills"]) - fees + position["funding"]
         trades.append({**position, "exit_at": at, "exit": filled, "reason": reason,
                        "net": net, "fees": fees, "r": net / position["risk_amount"]})
         position = None
+
+    def hit_targets(observed, reason, at):
+        while position:
+            index = len(position["fills"])
+            level = position["targets"][index]
+            if position["sign"] * (observed - level) < 0:
+                break
+            last = index == len(position["targets"]) - 1
+            quantity = None if last else position["quantity"] * 0.33
+            exit_trade(level, reason, at, quantity)
 
     for i in range(start, end):
         candle = candles[i]
         while funding_index < len(funding) and funding[funding_index]["time"] <= candle.start:
             event = funding[funding_index]
             if position and event["time"] > position["entry_at"]:
-                payment = -position["sign"] * position["quantity"] * event["mark"] * event["rate"]
+                payment = -position["sign"] * position["remaining"] * event["mark"] * event["rate"]
                 cash += payment
                 position["funding"] += payment
             funding_index += 1
@@ -103,34 +122,53 @@ def simulate(candles, spec, funding, start, end, friction=1):
             entry = candle.open * (1 + sign * slippage)
             distance = atr * spec.atr_multiple
             stop = entry - sign * distance
-            target = entry + sign * distance * spec.target_r
+            ratios = (1, 2, 3) if spec.exit_mode == "staged" else (spec.target_r,)
+            targets = [entry + sign * distance * ratio for ratio in ratios]
+            target = targets[-1]
             if stop > 0 and target > 0:
-                qty = min(cash * spec.risk_fraction / distance, cash / (entry * (1 + fee_rate)))
+                max_qty = (cash * spec.leverage) / (entry * (1 + fee_rate * spec.leverage))
+                qty = min(cash * spec.risk_fraction / distance, max_qty)
                 entry_fee = entry * qty * fee_rate
+                liq = (
+                    entry * (1 - sign * (1 / spec.leverage - spec.maintenance_margin_rate))
+                    if spec.leverage > 1.0 else None
+                )
+                if liq is not None and liq <= 0:
+                    liq = None
                 position = {"entry_at": candle.start, "signal_at": candles[i - 1].end + 1,
                             "side": "LONG" if sign > 0 else "SHORT", "sign": sign, "entry": entry,
-                            "stop": stop, "target": target, "quantity": qty, "entry_fee": entry_fee,
-                            "risk_amount": distance * qty, "funding": 0.0}
+                            "stop": stop, "target": target, "liquidation_price": liq,
+                            "leverage": spec.leverage, "quantity": qty, "entry_fee": entry_fee,
+                            "risk_amount": distance * qty, "funding": 0.0, "remaining": qty,
+                            "targets": targets, "fills": []}
                 cash -= entry_fee
 
         if position:
             sign = position["sign"]
-            stop, target = position["stop"], position["target"]
+            stop = position["stop"]
+            liq = position["liquidation_price"]
+            liq_gap = liq is not None and (candle.open <= liq if sign > 0 else candle.open >= liq)
+            liq_hit = liq is not None and (candle.low <= liq if sign > 0 else candle.high >= liq)
             stop_hit = candle.low <= stop if sign > 0 else candle.high >= stop
-            target_hit = candle.high >= target if sign > 0 else candle.low <= target
             stop_gap = candle.open <= stop if sign > 0 else candle.open >= stop
-            target_gap = candle.open >= target if sign > 0 else candle.open <= target
-            if stop_gap:
+            if liq_gap:
+                exit_trade(candle.open, "liquidation_gap", candle.start)
+            elif stop_gap:
                 exit_trade(candle.open, "stop_gap", candle.start)
-            elif target_gap:
-                exit_trade(target, "target_gap", candle.start)
-            elif stop_hit:
-                exit_trade(stop, "stop", candle.end + 1)
-            elif target_hit:
-                exit_trade(target, "target", candle.end + 1)
-            elif i == end - 1:
-                exit_trade(candle.close, "period_end", candle.end + 1)
-        unrealized = (position["sign"] * position["quantity"] * (candle.close - position["entry"])
+            else:
+                hit_targets(candle.open, "target_gap", candle.start)
+                if position and (liq_hit or stop_hit):
+                    # When price moves adversely, the closer adverse level triggers first; ties favor liquidation.
+                    liq_first = liq_hit and (not stop_hit or sign * (liq - stop) >= 0)
+                    if liq_first:
+                        exit_trade(liq, "liquidation", candle.end + 1)
+                    else:
+                        exit_trade(stop, "stop", candle.end + 1)
+                elif position:
+                    hit_targets(candle.high if sign > 0 else candle.low, "target", candle.end + 1)
+                if position and i == end - 1:
+                    exit_trade(candle.close, "period_end", candle.end + 1)
+        unrealized = (position["sign"] * position["remaining"] * (candle.close - position["entry"])
                       if position else 0)
         curve.append({"at": candle.end + 1, "equity": cash + unrealized})
     return {"trades": trades, "equity_curve": curve,
@@ -156,6 +194,7 @@ def metrics(trades, curve, step, equity):
         "sharpe": fmean(returns) / sigma * (365 * 86_400_000 / step) ** 0.5 if sigma else None,
         "average_r": fmean(t["r"] for t in trades) if trades else None,
         "fees": sum(t["fees"] for t in trades), "funding": sum(t["funding"] for t in trades),
+        "liquidations": sum(t["reason"] in ("liquidation", "liquidation_gap") for t in trades),
         "sides": {side: {"count": sum(t["side"] == side for t in trades),
                          "net": sum(t["net"] for t in trades if t["side"] == side)}
                   for side in ("LONG", "SHORT")},
@@ -198,7 +237,9 @@ class Backtester:
                   "assumptions": ["EMA20/50 crossover, entry at next open", "70/30 chronological split",
                                   "Opposite crossover closes open position and may reverse on the same open",
                                   "Stop first for unresolved intrabar order", "Target gap fills at target",
-                                  "No leverage, tick size, liquidation or partial fills",
+                                  (f"Isolated leverage {spec.leverage:g}x (MMR {spec.maintenance_margin_rate * 100:.2f}%); "
+                                   "liquidation triggers before stop/target when closer"
+                                   if spec.leverage > 1.0 else "No leverage (1x), tick size, liquidation or partial fills"),
                                   "Funding uses historical mark price; settlements within 1s of a candle boundary are assigned to that boundary",
                                   "Open positions close at the end of each test window"],
                   **evaluation}
@@ -215,6 +256,13 @@ class Backtester:
             "wider_stop": simulate(candles, spec.model_copy(update={"atr_multiple": spec.atr_multiple * 1.25}),
                                    funding, split, len(candles))["metrics"],
         }
+        if spec.exit_mode == "staged":
+            baseline = spec.model_copy(update={"exit_mode": "single"})
+            result["single_target_comparison"] = {
+                "target_r": spec.target_r,
+                "in_sample": simulate(candles, baseline, funding, start, split)["metrics"],
+                "out_of_sample": simulate(candles, baseline, funding, split, len(candles))["metrics"],
+            }
         return result
 
     async def funding(self, symbol, start, end, step):

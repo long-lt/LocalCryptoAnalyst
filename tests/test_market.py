@@ -45,3 +45,12 @@ def test_pivot_confirmed_causally_then_sweep_and_break():
     assert [(event["kind"], event["time"]) for event in structure(candles)["events"]] == [
         ("SWEEP", 6 * STEP), ("BOS", 7 * STEP),
     ]
+
+
+def test_repeat_sweep_remains_distinct_from_later_break():
+    highs = [105, 107, 115, 110, 108, 116, 117, 118]
+    closes = [102, 103, 104, 105, 106, 114, 113, 116]
+    candles = [Candle(i * STEP, (i + 1) * STEP - 1, c, h, c - 3, c, 20, 12)
+               for i, (h, c) in enumerate(zip(highs, closes))]
+    events = structure(candles)["events"]
+    assert [(e["kind"], e.get("sweep_number")) for e in events] == [("SWEEP", 1), ("SWEEP", 2), ("BOS", None)]

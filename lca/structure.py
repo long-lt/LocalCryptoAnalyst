@@ -1,10 +1,11 @@
-METHOD_VERSION = "structure-1.0.0"
+METHOD_VERSION = "structure-1.1.0"
 
 
 def structure(candles, width=2):
     """A pivot becomes usable after width right-hand candles have closed."""
     pivots = {"high": [], "low": []}
     consumed = set()
+    sweep_counts = {}
     events = []
     direction = None
     for i, candle in enumerate(candles):
@@ -23,8 +24,11 @@ def structure(candles, width=2):
                         kind = "CHOCH" if direction and direction != move else "BOS"
                         direction = move
                         consumed.add(key)
+                    else:
+                        sweep_counts[key] = sweep_counts.get(key, 0) + 1
                     events.append({"kind": kind, "side": side, "direction": move, "price": price,
-                                   "time": candle.end + 1, "pivot_time": pivot["time"]})
+                                   "time": candle.end + 1, "pivot_time": pivot["time"],
+                                   **({"sweep_number": sweep_counts[key]} if not crossed else {})})
             if i >= 2 * width:
                 window = [getattr(c, side) for c in candles[i - 2 * width:i + 1]]
                 price = window[width]

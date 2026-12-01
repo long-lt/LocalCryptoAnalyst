@@ -23,3 +23,4 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+local_crypto_analyst_final_v1_2_audited/
