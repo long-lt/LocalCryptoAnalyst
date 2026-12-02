@@ -1,27 +1,27 @@
-# Swing, phá vỡ và quét thanh khoản
-Version: 1.0.0
+# Swing Structure, BOS, CHoCH, and Liquidity Sweeps
+Version: 2.0.0
 Tags: structure
 
-## Mục tiêu
-Diễn giải swing đã xác nhận, BOS, CHoCH, vùng đi ngang và quét.
+## Objective
+Interpret confirmed swing highs/lows, Break of Structure (BOS), Change of Character (CHoCH), and sweeps.
 
-## Phạm vi
-Dữ liệu OHLC đóng ở cả bốn khung.
+## Scope
+Closed OHLC candles across 1D, 4H, 1H, and 15m.
 
-## Phương pháp
-Pivot cần hai nến đóng mỗi bên. Giá đóng vượt pivot đã biết là phá vỡ; râu vượt nhưng đóng lại là quét.
+## Methodology
+A confirmed pivot requires two closed bars on each side. A candle close beyond a prior pivot marks a break; a wick beyond that closes back inside marks a sweep.
 
-## Điều kiện
-Pivot tạm thời chỉ cung cấp bối cảnh. Dùng timestamp xác nhận khi kiểm tra lịch sử.
+## Conditions
+Unconfirmed pivots provide context only. Use confirmation timestamps for historical audits.
 
-## Quy trình
-So sánh swing cao/thấp với swing cùng loại trước đó. Kiểm tra hướng phá trước khi gắn nhãn CHoCH.
+## Procedure
+Compare recent swing highs/lows against prior swings of the same type. Confirm break direction before labeling CHoCH.
 
-## Ví dụ
-Râu vượt swing high rồi đóng bên dưới chỉ cho thấy giá bị từ chối trong kỳ đó.
+## Example
+A wick above a swing high followed by a close below indicates rejection during that bar.
 
-## Hạn chế
-Quan sát OHLC không xác định vị thế, ý định hoặc lệnh thanh lý.
+## Limitations
+OHLC bars alone cannot confirm resting liquidity or forced liquidations.
 
-## Tài liệu tham khảo
+## References
 lca/structure.py

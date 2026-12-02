@@ -6,6 +6,7 @@ from tempfile import NamedTemporaryFile
 BUILTIN = Path(__file__).parent / "builtin_skills"
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 REQUIRED = ("Mục tiêu", "Phạm vi", "Phương pháp", "Điều kiện", "Quy trình", "Ví dụ", "Hạn chế", "Tài liệu tham khảo")
+REQUIRED_EN = ("Objective", "Scope", "Methodology", "Conditions", "Procedure", "Example", "Limitations", "References")
 
 
 def parse(name, text):
@@ -14,7 +15,11 @@ def parse(name, text):
     version = re.search(r"^Version: (\d+\.\d+\.\d+)\s*$", text, re.M)
     title = re.search(r"^# (.+)$", text, re.M)
     tags = re.search(r"^Tags: ([a-z0-9, -]+)$", text, re.M)
-    if not (version and title and tags and all(f"## {section}\n" in text for section in REQUIRED)):
+    has_sections = (
+        all(f"## {section}\n" in text for section in REQUIRED_EN)
+        or all(f"## {section}\n" in text for section in REQUIRED)
+    )
+    if not (version and title and tags and has_sections):
         raise ValueError("Skill cần tiêu đề, Version, Tags và đủ các mục theo mẫu")
     return {"name": name, "title": title[1], "version": version[1],
             "tags": [part.strip() for part in tags[1].split(",")],

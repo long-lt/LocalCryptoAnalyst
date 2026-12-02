@@ -1,27 +1,27 @@
-# Điều kiện kích hoạt và vô hiệu hóa
-Version: 1.0.0
+# Activation, Invalidation, and Risk Control
+Version: 2.0.0
 Tags: risk
 
-## Mục tiêu
-Đánh giá kế hoạch breakout và rủi ro tương ứng.
+## Objective
+Validate entry activation, structural invalidation, and risk/reward of candidate plans.
 
-## Phạm vi
-Kịch bản trend following, momentum, reversal hoặc range.
+## Scope
+Breakout, retest, and trend-pullback plans pre-verified by Python.
 
-## Phương pháp
-Đối chiếu stop với vùng vô hiệu hóa và target với cản gần nhất. Chỉ chọn kế hoạch do Python cung cấp.
+## Methodology
+Verify stop placement against structural or 1H ATR invalidation and target against higher-timeframe resistance/support. Select only Python-provided plans.
 
-## Điều kiện
-Thiếu mức giá có nguồn hoặc xung đột nghiêm trọng thì chọn NO TRADE.
+## Conditions
+Return NO TRADE if verified levels are missing or multi-timeframe evidence severely conflicts.
 
-## Quy trình
-So sánh kịch bản chính và đối lập, kiểm tra kích hoạt, vô hiệu hóa và R/R trước chi phí.
+## Procedure
+Compare primary thesis against counter-thesis; audit trigger condition, stop, target, and pre-cost R/R.
 
-## Ví dụ
-Kế hoạch breakout LONG chỉ có hiệu lực khi nến 15m đóng trên vùng cản đã xác minh.
+## Example
+A LONG breakout plan activates only when the next 15m candle closes above the verified entry level.
 
-## Hạn chế
-Khớp lệnh, phí và trượt giá ảnh hưởng R/R thực tế. Độ tin cậy là đánh giá định tính.
+## Limitations
+Fees, slippage, and funding reduce realized R/R. Confidence is qualitative.
 
-## Tài liệu tham khảo
+## References
 lca/decision.py

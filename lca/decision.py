@@ -29,13 +29,13 @@ def plans(snapshot, minimum_rr):
     ):
         entry, struct_stop = levels[entry_key], levels[stop_key]
         stop = struct_stop
-        stop_logic = f"Mức cấu trúc {stop_key}"
+        stop_logic = f"Structural level {stop_key}"
         stop_evidence = stop_key
         if isinstance(atr14, (int, float)) and isfinite(atr14) and atr14 > 0:
             atr_stop = round(entry - sign * (2.0 * atr14), 8)
             if atr_stop > 0 and sign * (atr_stop - struct_stop) > 0 and sign * (price - atr_stop) > 0:
                 stop = atr_stop
-                stop_logic = f"SL linh hoạt 2×ATR14 (chặt hơn {stop_key} {struct_stop:g})"
+                stop_logic = f"Dynamic SL 2×ATR14 (tighter than {stop_key} {struct_stop:g})"
                 stop_evidence = "15m.indicators"
         risk = sign * (entry - stop)
         if risk <= 0 or sign * (price - stop) <= 0:
@@ -58,17 +58,17 @@ def plans(snapshot, minimum_rr):
         rr = reward / risk
         kind = "retest" if broken else "breakout"
         condition = (
-            f"Nến 15m xác nhận chạm {entry:g} và đóng {'trên' if sign > 0 else 'dưới'} mức này; khớp theo mark price live khi R/R ≥ {minimum_rr:g}."
+            f"Next 15m candle tests {entry:g} and closes {'above' if sign > 0 else 'below'} it; fill at live mark price if R/R >= {minimum_rr:g}."
             if broken else
-            f"Nến 15m xác nhận đóng {'trên' if sign > 0 else 'dưới'} {entry:g}; khớp theo mark price live khi R/R ≥ {minimum_rr:g}."
+            f"Next 15m candle closes {'above' if sign > 0 else 'below'} {entry:g}; fill at live mark price if R/R >= {minimum_rr:g}."
         )
         proposals[f"{direction.lower()}-{kind}"] = {
             "direction": direction, "entry": entry, "stop": stop, "target": target, "risk_reward": rr,
             "trigger_kind": kind,
             "entry_condition": condition,
-            "invalidation": f"Giá live {'≤' if sign > 0 else '≥'} {stop:g} hoặc tín hiệu hết hạn.",
+            "invalidation": f"Live price {'<=' if sign > 0 else '>='} {stop:g} or signal expires.",
             "stop_logic": stop_logic,
-            "target_logic": f"Mức cấu trúc gần nhất đạt R/R ({target_key})",
+            "target_logic": f"Nearest structural target meeting R/R ({target_key})",
             "risk": {"price_distance": risk, "fraction_of_entry": risk / entry},
             "evidence": [entry_key, stop_evidence, target_key],
             "confirmation_at": ready_at,
@@ -99,16 +99,16 @@ def plans(snapshot, minimum_rr):
             entry = round(float(price), 8)
             if isinstance(atr1h, (int, float)) and isfinite(atr1h) and atr1h > 0:
                 stop = round(entry - sign * (1.5 * atr1h), 8)
-                stop_logic = "SL chống nhiễu 1.5×ATR14(1H)"
+                stop_logic = "Noise-resistant SL 1.5×ATR14(1H)"
                 stop_evidence = "1h.indicators"
             else:
                 stop = struct_stop
-                stop_logic = f"Mức cấu trúc {stop_key}"
+                stop_logic = f"Structural level {stop_key}"
                 stop_evidence = stop_key
                 atr_stop = round(entry - sign * (1.8 * atr14), 8)
                 if atr_stop > 0 and sign * (atr_stop - struct_stop) > 0 and sign * (entry - atr_stop) > 0:
                     stop = atr_stop
-                    stop_logic = f"SL linh hoạt 1.8×ATR14 (chặt hơn {stop_key} {struct_stop:g})"
+                    stop_logic = f"Dynamic SL 1.8×ATR14 (tighter than {stop_key} {struct_stop:g})"
                     stop_evidence = "15m.indicators"
             risk = sign * (entry - stop)
             if stop <= 0 or risk <= 0:
@@ -126,25 +126,25 @@ def plans(snapshot, minimum_rr):
             )
             if chosen is not None:
                 reward, target_key, target = chosen
-                target_logic = f"Mức cấu trúc gần nhất đạt R/R ({target_key})"
+                target_logic = f"Nearest structural target meeting R/R ({target_key})"
             elif stop_evidence == "1h.indicators":
                 reward = risk * req_rr
                 target = round(entry + sign * reward, 8)
                 target_key = "1h.indicators"
-                target_logic = f"Mục tiêu {req_rr:g}R theo biên độ ATR14(1H)"
+                target_logic = f"{req_rr:g}R target from ATR14(1H) risk distance"
             else:
                 continue
             rr = reward / risk
             tol = round(0.35 * risk, 8)
             hold_level = round(entry - sign * tol, 8)
             condition = (
-                f"Nến 15m xác nhận đóng {'≥' if sign > 0 else '≤'} {hold_level:g} và không chạm SL {stop:g}; khớp theo mark price live khi R/R ≥ {minimum_rr:g}."
+                f"Next 15m candle closes {'>=' if sign > 0 else '<='} {hold_level:g} without hitting SL {stop:g}; fill at live mark price if R/R >= {minimum_rr:g}."
             )
             proposals[f"{direction.lower()}-pullback"] = {
                 "direction": direction, "entry": entry, "stop": stop, "target": target, "risk_reward": rr,
                 "trigger_kind": "pullback",
                 "entry_condition": condition,
-                "invalidation": f"Giá live {'≤' if sign > 0 else '≥'} {stop:g} hoặc tín hiệu hết hạn.",
+                "invalidation": f"Live price {'<=' if sign > 0 else '>='} {stop:g} or signal expires.",
                 "stop_logic": stop_logic,
                 "target_logic": target_logic,
                 "risk": {"price_distance": risk, "fraction_of_entry": risk / entry},

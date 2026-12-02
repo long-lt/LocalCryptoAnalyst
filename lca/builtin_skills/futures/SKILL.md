@@ -1,27 +1,27 @@
-# Funding, open interest và dòng taker
-Version: 1.0.0
+# Funding, Open Interest, and Taker Flow
+Version: 2.0.0
 Tags: futures
 
-## Mục tiêu
-Đặt dữ liệu hợp đồng trong bối cảnh biến động giá.
+## Objective
+Contextualize perpetual futures metrics alongside price action.
 
-## Phạm vi
-Funding, OI, dòng taker và ảnh chụp sổ lệnh Binance.
+## Scope
+Binance USD-M Futures funding rate, open interest, taker buy share, and order book snapshot.
 
-## Phương pháp
-So sánh funding với lịch sử. Đối chiếu thay đổi OI với giá và volume đúng mốc. Dùng tỷ lệ taker buy và độ sâu.
+## Methodology
+Compare current funding against recent history. Cross-check OI changes with price and volume at the same timestamp. Use taker buy share and order book imbalance as supplementary pressure context.
 
-## Điều kiện
-Bỏ qua nguồn đã cũ hoặc lỗi. Nêu rõ khoảng quan sát và trường còn thiếu.
+## Conditions
+Ignore stale or missing feeds. Explicitly note missing fields and observation windows.
 
-## Quy trình
-Kiểm tra hướng funding, OI, giá và volume. Xem độ lệch sổ lệnh như ảnh chụp tại một thời điểm.
+## Procedure
+Check alignment among funding, OI, price, and volume. Treat order book imbalance strictly as a single-point snapshot.
 
-## Ví dụ
-Giá và OI cùng tăng có thể phù hợp với việc mở thêm vị thế; nguồn tổng hợp không xác định phía chủ động.
+## Example
+Rising price with rising OI can align with fresh positioning, though aggregated feeds do not identify passive vs. aggressive sides.
 
-## Hạn chế
-Funding và OI không cho biết chắc vị thế tương lai. Ảnh chụp sổ lệnh thay đổi nhanh.
+## Limitations
+Funding and OI do not guarantee future positioning. Order book snapshots change rapidly.
 
-## Tài liệu tham khảo
+## References
 https://developers.binance.com/en/docs/catalog

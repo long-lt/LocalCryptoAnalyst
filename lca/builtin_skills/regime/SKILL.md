@@ -1,27 +1,27 @@
-# Market Regime và chọn chiến lược
-Version: 1.0.0
+# Market Regime and Strategy Selection
+Version: 2.0.0
 Tags: regime
 
-## Mục tiêu
-Đọc trạng thái thị trường đã được hệ thống tính sẵn và chọn kế hoạch phù hợp với trạng thái đó.
+## Objective
+Interpret the deterministic market regime and select only plans aligned with that regime.
 
-## Phạm vi
-Sáu trạng thái: TRENDING_UP, TRENDING_DOWN, RANGE, HIGH_VOLATILITY, DISLOCATED, UNKNOWN trên dữ liệu 1D, 4H, 1H và 15m đã đóng.
+## Scope
+Six canonical regimes (TRENDING_UP, TRENDING_DOWN, RANGE, HIGH_VOLATILITY, DISLOCATED, UNKNOWN) across closed 1D, 4H, 1H, and 15m candles.
 
-## Phương pháp
-Regime do Python tính: ADX14 với +DI/-DI trên 1H, ATR14 theo tỷ lệ giá và phân vị ATR 100 kỳ, phân vị độ rộng Bollinger 20 kỳ, Hurst trên log-return và điểm đồng thuận EMA đa khung. Adaptive Strategy Selector đã loại kế hoạch ngược xu hướng hoặc không hợp regime trước khi tới AI.
+## Methodology
+Python computes ADX14 (+DI/-DI) on 1H, ATR14% and 100-bar ATR percentile, 20-bar Bollinger width percentile, Hurst exponent on log returns, and multi-timeframe EMA alignment. Adaptive Strategy Selector already filters out counter-trend and range-pullback plans before LLM review.
 
-## Điều kiện
-DISLOCATED và UNKNOWN luôn là NO TRADE. HIGH_VOLATILITY yêu cầu R/R cao hơn và ngân sách rủi ro giảm một nửa. Chỉ chọn plan_id còn trong plans; không tự dựng lại kế hoạch đã bị Selector loại.
+## Conditions
+DISLOCATED and UNKNOWN always require NO TRADE. RANGE blocks trend-pullback plans. HIGH_VOLATILITY requires higher R/R and 4H trend alignment with 50% reduced risk budget. Select only plan_ids present in plans.
 
-## Quy trình
-Đọc regime và reasons trước. Đối chiếu với xu hướng và cấu trúc từng khung. Nếu khung nhỏ mâu thuẫn regime đa khung, ghi xung đột trong counter_thesis thay vì đảo chiều giao dịch.
+## Procedure
+Read regime and reasons first. Cross-check timeframe trends and structure. If a lower timeframe conflicts with the macro regime, document it in counter_thesis instead of reversing direction.
 
-## Ví dụ
-Regime TRENDING_DOWN với ADX1H trên 25 và -DI lớn hơn +DI: ưu tiên short-pullback hoặc short-breakout; cấu trúc 1H UPTREND ngắn hạn chỉ là rủi ro cần nêu.
+## Example
+In TRENDING_DOWN with ADX1H > 25 and -DI > +DI, prefer short-pullback or short-breakout; a brief 15m bounce is a risk note, not a LONG trigger.
 
-## Hạn chế
-Regime dựa trên chỉ báo trễ và có thể đổi nhanh khi có tin tức. Hurst trên mẫu ngắn có sai số lớn. Độ tin cậy regime là điểm nội bộ, không phải xác suất.
+## Limitations
+Regime indicators lag sudden news shocks. Hurst has higher variance on short windows. Regime confidence is an internal score, not a calibrated probability.
 
-## Tài liệu tham khảo
-lca/regime.py; https://github.com/agiprolabs/claude-trading-skills (regime-detection); https://github.com/tradermonty/claude-trading-skills (crypto-regime-analyzer)
+## References
+lca/regime.py

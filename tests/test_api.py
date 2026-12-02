@@ -185,12 +185,12 @@ def test_http_routes_and_audit(tmp_path):
         assert backtest.json()["out_of_sample"]["equity_curve"]
 
         original = next(item for item in client.get("/api/skills").json() if item["name"] == "trend")
-        skill = {"text": original["text"].replace("1.0.0", "1.0.1"), "enabled": False}
+        skill = {"text": original["text"].replace(original["version"], "2.0.1"), "enabled": False}
         saved = client.put("/api/skills/trend", json=skill).json()
-        assert saved["version"] == "1.0.1" and not saved["enabled"]
+        assert saved["version"] == "2.0.1" and not saved["enabled"]
         assert client.patch("/api/skills/trend", json={"enabled": True}).json()["enabled"]
         assert client.delete("/api/skills/trend").status_code == 204
-        assert next(item for item in client.get("/api/skills").json() if item["name"] == "trend")["version"] == "1.0.0"
+        assert next(item for item in client.get("/api/skills").json() if item["name"] == "trend")["version"] == original["version"]
 
         job = client.post("/api/jobs/analysis", json={"symbol": "BNB"})
         assert job.status_code == 202

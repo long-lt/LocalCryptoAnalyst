@@ -1,27 +1,27 @@
-# Đánh giá backtest và sai lệch thời gian
-Version: 1.0.0
+# Backtest Integrity and Look-Ahead Audit
+Version: 2.0.0
 Tags: research,backtest
 
-## Mục tiêu
-Kiểm tra thiên lệch nhìn trước, rò rỉ dữ liệu và độ bền.
+## Objective
+Verify causal signal generation, prevent look-ahead bias, and test cost robustness.
 
-## Phạm vi
-Mô phỏng chiến lược theo quy tắc xác định.
+## Scope
+Deterministic rule-based strategy replay and walk-forward evaluation.
 
-## Phương pháp
-Đối chiếu mốc sẵn có của tín hiệu với lúc vào lệnh. Chia dữ liệu theo thời gian và thay đổi chi phí.
+## Methodology
+Align signal availability timestamps with execution timestamps. Split data strictly chronologically and test under taker fees, slippage, and real funding.
 
-## Điều kiện
-Không chỉnh quy tắc theo kết quả ngoài mẫu. Dùng phí, trượt giá và funding đã biết.
+## Conditions
+Never tune rules on out-of-sample validation data. Apply known fees, slippage, and historical funding.
 
-## Quy trình
-So sánh chạy toàn bộ với tiền tố để kiểm tra tín hiệu. Đọc kết quả ngoài mẫu và kịch bản chi phí tăng.
+## Procedure
+Compare full-series runs against prefix runs to detect repainting. Review out-of-sample Net PnL, Profit Factor, and Max Drawdown.
 
-## Ví dụ
-Nếu stop và target đều chạm cùng nến, mô hình ưu tiên stop.
+## Example
+When stop loss and take profit are both touched within the same 15m bar, assume stop loss triggers first.
 
-## Hạn chế
-Kết quả chỉ mô tả dữ liệu và giả định đã dùng.
+## Limitations
+Historical replay reflects past regimes and execution assumptions only.
 
-## Tài liệu tham khảo
+## References
 https://www.freqtrade.io/en/stable/lookahead-analysis/

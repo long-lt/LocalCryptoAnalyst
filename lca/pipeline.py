@@ -52,7 +52,7 @@ def compact_periodic_payload(payload):
 
 
 def prompt_skills(selected):
-    sections = {"Phương pháp", "Điều kiện", "Hạn chế"}
+    sections = {"Methodology", "Conditions", "Limitations", "Phương pháp", "Điều kiện", "Hạn chế"}
     compact = []
     for skill in selected:
         excerpts = {}

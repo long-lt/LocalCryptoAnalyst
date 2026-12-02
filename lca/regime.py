@@ -171,30 +171,30 @@ def detect_regime(snapshot: dict) -> dict:
     extreme_funding = isinstance(funding_rate, (int, float)) and abs(funding_rate) >= 0.0025
     if extreme_vol or (extreme_funding and atr_pctile_ref >= 90.0):
         if extreme_vol:
-            reasons.append(f"Biến động cực đoan (ATR15m {atr_pct_15m * 100:.2f}%, phân vị ATR {atr_pctile_ref:.0f}%)")
+            reasons.append(f"Extreme volatility (ATR15m {atr_pct_15m * 100:.2f}%, ATR pctile {atr_pctile_ref:.0f}%)")
         if extreme_funding:
-            reasons.append(f"Funding lệch cực đoan ({funding_rate * 100:+.3f}%)")
+            reasons.append(f"Extreme funding dislocation ({funding_rate * 100:+.3f}%)")
         regime = "DISLOCATED"
         tradable = False
         risk_mult = 0.0
         confidence = 90
     # 2. HIGH_VOLATILITY: elevated volatility -> reduce risk budget by 50%
     elif atr_pct_15m >= 0.016 or atr_pct_1h >= 0.028 or (atr_pctile_ref >= 88.0 and (bb_pctile or 50.0) >= 85.0):
-        reasons.append(f"Biến động cao (ATR15m {atr_pct_15m * 100:.2f}%, phân vị ATR {atr_pctile_ref:.0f}%) — giảm 50% ngân sách rủi ro")
+        reasons.append(f"High volatility (ATR15m {atr_pct_15m * 100:.2f}%, ATR pctile {atr_pctile_ref:.0f}%) — 50% risk budget")
         regime = "HIGH_VOLATILITY"
         tradable = True
         risk_mult = 0.5
         confidence = 80
     # 3. TRENDING_UP
     elif bull_score >= 6 and bear_score <= 2 and adx_ref >= 20.0 and (plus_di_1h is None or plus_di_1h >= (minus_di_1h or 0)):
-        reasons.append(f"Xu hướng tăng đa khung (điểm {bull_score}/11, ADX1H {adx_ref:.1f})")
+        reasons.append(f"Multi-timeframe uptrend (bull {bull_score}/11, ADX1H {adx_ref:.1f})")
         regime = "TRENDING_UP"
         tradable = True
         risk_mult = 1.0
         confidence = min(95, 60 + bull_score * 3)
     # 4. TRENDING_DOWN
     elif bear_score >= 6 and bull_score <= 2 and adx_ref >= 20.0 and (minus_di_1h is None or minus_di_1h >= (plus_di_1h or 0)):
-        reasons.append(f"Xu hướng giảm đa khung (điểm {bear_score}/11, ADX1H {adx_ref:.1f})")
+        reasons.append(f"Multi-timeframe downtrend (bear {bear_score}/11, ADX1H {adx_ref:.1f})")
         regime = "TRENDING_DOWN"
         tradable = True
         risk_mult = 1.0
@@ -202,7 +202,7 @@ def detect_regime(snapshot: dict) -> dict:
     # 5. RANGE
     else:
         reasons.append(
-            f"Thị trường đi ngang / tích lũy (ADX1H {adx_ref:.1f}, Bull {bull_score} vs Bear {bear_score}"
+            f"Range / consolidation (ADX1H {adx_ref:.1f}, Bull {bull_score} vs Bear {bear_score}"
             + (f", Hurst {hurst:.2f}" if hurst is not None else "") + ")"
         )
         regime = "RANGE"
@@ -252,7 +252,7 @@ def filter_plans_by_regime(proposals: dict, regime_state: dict, market: dict, mi
     b1h = ((frames.get("1h") or {}).get("structure") or {}).get("bias")
 
     if regime in ("DISLOCATED", "UNKNOWN") or not regime_state.get("tradable", False):
-        return {}, [f"Regime {regime} chặn mở vị thế mới"]
+        return {}, [f"Regime {regime} blocks new entries"]
 
     eligible = {}
     notes = []
@@ -263,28 +263,28 @@ def filter_plans_by_regime(proposals: dict, regime_state: dict, market: dict, mi
 
         if regime == "TRENDING_UP" and direction == "SHORT":
             if not (t1h == "BEARISH" and b1h == "BEARISH" and (t4h == "BEARISH" or b4h == "BEARISH")):
-                notes.append(f"Loại {pid}: ngược xu hướng TRENDING_UP khi 4H/1H chưa đảo chiều giảm")
+                notes.append(f"Dropped {pid}: counter-trend in TRENDING_UP without 4H/1H bearish reversal")
                 continue
         elif regime == "TRENDING_DOWN" and direction == "LONG":
             if not (t1h == "BULLISH" and b1h == "BULLISH" and (t4h == "BULLISH" or b4h == "BULLISH")):
-                notes.append(f"Loại {pid}: ngược xu hướng TRENDING_DOWN khi 4H/1H chưa đảo chiều tăng")
+                notes.append(f"Dropped {pid}: counter-trend in TRENDING_DOWN without 4H/1H bullish reversal")
                 continue
         elif regime == "RANGE" and kind == "pullback":
-            notes.append(f"Loại {pid}: chiến lược pullback thuận xu hướng không áp dụng trong RANGE")
+            notes.append(f"Dropped {pid}: trend-pullback disabled in RANGE regime")
             continue
         elif regime == "RANGE" and kind == "breakout":
             adx = metrics.get("adx_1h")
             hurst = metrics.get("hurst_1h")
             if adx is not None and adx < 16.0 and (hurst is None or hurst < 0.46):
-                notes.append(f"Loại {pid}: RANGE có ADX thấp ({adx:.1f}) dễ phá vỡ giả")
+                notes.append(f"Dropped {pid}: low ADX ({adx:.1f}) in RANGE increases fakeout risk")
                 continue
         elif regime == "HIGH_VOLATILITY":
             if kind == "pullback" and ((direction == "LONG" and t4h != "BULLISH") or (direction == "SHORT" and t4h != "BEARISH")):
-                notes.append(f"Loại {pid}: HIGH_VOLATILITY chặn pullback ngược/thiếu xu hướng 4H")
+                notes.append(f"Dropped {pid}: HIGH_VOLATILITY blocks pullback lacking 4H trend alignment")
                 continue
             req_rr = max(float(min_rr), 1.8)
             if rr < req_rr:
-                notes.append(f"Loại {pid}: HIGH_VOLATILITY yêu cầu R/R ≥ {req_rr:g} (hiện {rr:.2f})")
+                notes.append(f"Dropped {pid}: HIGH_VOLATILITY requires R/R >= {req_rr:g} (got {rr:.2f})")
                 continue
 
         eligible[pid] = {**plan, "regime": regime, "risk_multiplier": regime_state.get("risk_multiplier", 1.0)}
