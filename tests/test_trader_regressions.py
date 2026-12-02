@@ -138,21 +138,6 @@ def test_risk_status_uses_cash_after_settlement(tmp_path):
         assert risk["equity"] == pytest.approx(store.trader_account()["cash"], abs=0.01)
 
 
-def test_standalone_launcher_loads_dotenv_before_binding(tmp_path, monkeypatch):
-    launcher = Path(__file__).resolve().parents[1] / "binance_futures_live_monitor/monitor/__main__.py"
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("HOST", raising=False)
-    monkeypatch.delenv("PORT", raising=False)
-    (tmp_path / ".env").write_text("HOST=localhost\nPORT=8123\n")
-    launched = []
-    monkeypatch.setattr(uvicorn, "run", lambda app, **options: launched.append((app, options)))
-    runpy.run_path(str(launcher), run_name="__main__")
-    assert launched.pop() == ("monitor.app:app", {"host": "localhost", "port": 8123})
-    monkeypatch.setenv("PORT", "8124")
-    runpy.run_path(str(launcher), run_name="__main__")
-    assert launched.pop()[1]["port"] == 8124
-
-
 def test_confirmation_reason_is_saved_with_original_signal(tmp_path):
     settings = Settings(db=tmp_path / "wallet.db")
     store = Store(settings.db)

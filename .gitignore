@@ -1,8 +1,8 @@
 .venv/
 .venv*/
 research/tsfm_bench/.venv-tsfm/
-.serena/cache/
-.serena/project.local.yml
+research/tsfm_bench/results_*.json
+.serena/
 .env
 .env.*
 !.env.example

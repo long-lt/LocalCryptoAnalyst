@@ -93,11 +93,10 @@ LocalCryptoAnalyst/
 │   ├── analyst_benchmark.py      # Bộ benchmark 3 vai LLM (JSON schema, English, Critic anti-sycophancy)
 │   ├── trader.py / monitor.py    # Paper Trader & Monitor nền tự động
 │   └── web/                      # Dashboard giao diện web local
-├── binance_futures_live_monitor/ # Bộ theo dõi luồng Binance Futures độc lập
 ├── research/tsfm_bench/          # Môi trường nghiên cứu độc lập: Dataset Manifest, EWMA-t, Chronos-2, Timestral, Replay
 ├── skills/                       # Thư viện Skill tùy chỉnh (SKILL.md)
 ├── tests/                        # Bộ kiểm thử tự động (pytest)
-├── docs/ & Doc_v2/               # Roadmap, phương pháp, kiến trúc và đặc tả kỹ thuật
+├── docs/                         # Roadmap, phương pháp và tài liệu hệ thống
 ├── LICENSE                       # Giấy phép GNU AGPL-3.0
 └── pyproject.toml                # Cấu hình đóng gói nhẹ
 ```
