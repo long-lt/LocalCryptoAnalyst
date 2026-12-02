@@ -1,3 +1,4 @@
+import asyncio
 from html import escape
 from math import isfinite
 import time
@@ -6,12 +7,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .binance import ANALYSIS_SYMBOLS, INTERVALS, DataError
+from .decision import MIN_AUTO_TRADE_RR, checked_fill_rr, evaluate_confirmation_candle
 from .indicators import normalize
 from .live import STALE_MS
 from .notifications import _fmt_price
 from .risk import evaluate_circuit_breaker, evaluate_trade_intent
 
-MIN_AUTO_TRADE_RR = 1.5
 ENTRY_INTERVAL_MS = INTERVALS["15m"]
 RISK_PROFILES = {
     "safe": {"label": "An toàn", "max_risk_pct": 0.75, "max_leverage": 2.0, "scale": 0.75},
@@ -50,34 +51,44 @@ class Trader:
         self.telegram = telegram
         self.live_quotes = live_quotes
         self._entry_checks = {}
+        self._exec_lock = asyncio.Lock()
+        self._state_lock = asyncio.Lock()
+        self._cached_state = None
+        self._cached_at = 0.0
+
+    def invalidate_cache(self):
+        self._cached_state = None
+        self._cached_at = 0.0
 
     async def configure(self, req: TraderConfigRequest, settings=None):
-        defaults = RISK_PROFILES.get(req.risk_profile, {})
-        updated = self.store.configure_trader_account(
-            req.initial_capital, req.auto_trade, req.reset_wallet, req.risk_profile,
-            req.max_risk_pct or defaults.get("max_risk_pct"),
-            req.max_leverage or defaults.get("max_leverage"),
-        )
-        profile_def = RISK_PROFILES[updated["risk_profile"]]
-        self.store.add_log(
-            "SYSTEM", "TRADER",
-            f"{'Reset ví' if req.reset_wallet else 'Cập nhật cấu hình'} · Vốn {updated['initial_capital']:g} USDT · "
-            f"Rủi ro: {profile_def['label']} (≤{updated['max_risk_pct']:g}%/lệnh · đòn bẩy ≤{updated['max_leverage']:g}x)",
-        )
-        if self.telegram and settings:
-            action = "🔄 <b>TRADER ĐÃ RESET VÍ</b>" if req.reset_wallet else "💼 <b>TRADER CẬP NHẬT CẤU HÌNH</b>"
-            auto_text = "🟢 Bật" if req.auto_trade else "⚪ Tắt"
-            msg = (
-                f"{action}\n"
-                f"<blockquote>"
-                f"💵 Vốn thiết lập: <code>{updated['initial_capital']:,.2f} USDT</code>\n"
-                f"💳 Vốn khả dụng: <code>{updated['cash']:,.2f} USDT</code>\n"
-                f"🛡 Rủi ro: <code>{profile_def['label']}</code> (≤<code>{updated['max_risk_pct']:g}%</code>/lệnh · ≤<code>{updated['max_leverage']:g}x</code>)\n"
-                f"🤖 Tự động vào lệnh theo AI: {auto_text}"
-                f"</blockquote>"
+        async with self._exec_lock:
+            defaults = RISK_PROFILES.get(req.risk_profile, {})
+            updated = self.store.configure_trader_account(
+                req.initial_capital, req.auto_trade, req.reset_wallet, req.risk_profile,
+                req.max_risk_pct or defaults.get("max_risk_pct"),
+                req.max_leverage or defaults.get("max_leverage"),
             )
-            await self.telegram.publish(settings, "TRADER", f"config-{int(time.time())}", msg, parse_mode="HTML", channel="trader")
-        return updated
+            self.invalidate_cache()
+            profile_def = RISK_PROFILES[updated["risk_profile"]]
+            self.store.add_log(
+                "SYSTEM", "TRADER",
+                f"{'Reset ví' if req.reset_wallet else 'Cập nhật cấu hình'} · Vốn {updated['initial_capital']:g} USDT · "
+                f"Rủi ro: {profile_def['label']} (≤{updated['max_risk_pct']:g}%/lệnh · đòn bẩy ≤{updated['max_leverage']:g}x)",
+            )
+            if self.telegram and settings:
+                action = "🔄 <b>TRADER ĐÃ RESET VÍ</b>" if req.reset_wallet else "💼 <b>TRADER CẬP NHẬT CẤU HÌNH</b>"
+                auto_text = "🟢 Bật" if req.auto_trade else "⚪ Tắt"
+                msg = (
+                    f"{action}\n"
+                    f"<blockquote>"
+                    f"💵 Vốn thiết lập: <code>{updated['initial_capital']:,.2f} USDT</code>\n"
+                    f"💳 Vốn khả dụng: <code>{updated['cash']:,.2f} USDT</code>\n"
+                    f"🛡 Rủi ro: <code>{profile_def['label']}</code> (≤<code>{updated['max_risk_pct']:g}%</code>/lệnh · ≤<code>{updated['max_leverage']:g}x</code>)\n"
+                    f"🤖 Tự động vào lệnh theo AI: {auto_text}"
+                    f"</blockquote>"
+                )
+                await self.telegram.publish(settings, "TRADER", f"config-{int(time.time())}", msg, parse_mode="HTML", channel="trader")
+            return updated
 
     async def mark_price(self, symbol: str) -> float:
         return (await self.live_quotes.mark_quote(symbol))["mark_price"]
@@ -121,15 +132,10 @@ class Trader:
         if candle.end + 1 != confirmation:
             raise EntryBlocked("Chưa nhận được đúng nến xác nhận 15m từ Binance")
 
-        plan_risk = abs(trigger - stop)
-        hold_level = round(trigger - sign * round(0.35 * plan_risk, 8), 8)
-        if kind == "pullback":
-            adverse_extreme = candle.low if sign > 0 else candle.high
-            confirmed = sign * (candle.close - hold_level) >= 0 and sign * (adverse_extreme - stop) > 0
-        else:
-            confirmed = sign * (candle.close - trigger) > 0
-            if kind == "retest":
-                confirmed = confirmed and candle.low <= trigger <= candle.high
+        confirmed, hold_level = evaluate_confirmation_candle(
+            direction, kind, trigger, stop,
+            high=candle.high, low=candle.low, close=candle.close,
+        )
         if not confirmed:
             raise EntryBlocked(
                 f"Nến xác nhận 15m đóng {candle.close:g}. Điều kiện {kind}: "
@@ -160,16 +166,18 @@ class Trader:
             if sign * (fill - hold_level) < 0:
                 raise EntryBlocked(f"Đang chờ giá live vào vùng kích hoạt {trigger:g} (hiện {fill:g})")
 
-        risk = sign * (fill - stop)
-        reward = sign * (target - fill)
-        if risk <= 0 or reward <= 0:
-            raise EntryBlocked("Giá vào đã vượt qua SL hoặc TP")
-        rr = reward / risk
-        if not isfinite(rr) or rr < minimum_rr:
-            raise EntryBlocked(f"R/R tại giá vào {rr:.2f} thấp hơn {minimum_rr:g}")
+        try:
+            regime = (record["payload"].get("regime") or {}).get("regime")
+            rr = checked_fill_rr(direction, fill, stop, target, minimum_rr, regime)
+        except ValueError as exc:
+            raise EntryBlocked(str(exc)) from exc
         return fill, stop, target, rr, candle, checked_at, observed
 
     async def open_from_analysis(self, analysis_id: str, settings=None, force: bool = False):
+        async with self._exec_lock:
+            return await self._open_from_analysis(analysis_id, settings=settings, force=force)
+
+    async def _open_from_analysis(self, analysis_id: str, settings=None, force: bool = False):
         record = self.store.get(analysis_id)
         if not record or record["kind"] != "analysis":
             raise ValueError("Không tìm thấy bản ghi phân tích")
@@ -248,6 +256,7 @@ class Trader:
         }, risk_pct=risk_pct, fee_bps=account["fee_bps"], force=force)
         if pos is None:
             return None
+        self.invalidate_cache()
         profile_label = RISK_PROFILES.get(risk_profile, RISK_PROFILES["balanced"])["label"]
         self.store.add_log(
             symbol, "TRADER",
@@ -272,6 +281,10 @@ class Trader:
         return pos
 
     async def process_pending(self, settings, symbols=ANALYSIS_SYMBOLS):
+        async with self._exec_lock:
+            await self._process_pending(settings, symbols)
+
+    async def _process_pending(self, settings, symbols=ANALYSIS_SYMBOLS):
         if not self.store.trader_account()["auto_trade"]:
             self._entry_checks.clear()
             return
@@ -297,16 +310,22 @@ class Trader:
                     or saved.get(analysis_id, {}).get("terminal")):
                 continue
             try:
-                await self.open_from_analysis(analysis_id, settings=settings)
+                await self._open_from_analysis(analysis_id, settings=settings)
             except (ValueError, KeyError, TypeError, OverflowError) as exc:
                 issue = str(exc) if isinstance(exc, ValueError) else "Dữ liệu giá live sai định dạng"
                 if not previous or previous[0] != issue:
                     self.store.save_entry_check(analysis_id, issue, isinstance(exc, EntryBlocked) and exc.terminal)
                     self.store.add_log(signal["symbol"], "TRADER", f"Chưa mở lệnh · {issue}", level="WARN")
+                    self.invalidate_cache()
                 self._entry_checks[analysis_id] = (issue, isinstance(exc, EntryBlocked) and exc.terminal)
 
     async def close_position(self, pos_id: str, exit_price: float | None = None,
                              reason: str = "MANUAL", settings=None):
+        async with self._exec_lock:
+            return await self._close_position(pos_id, exit_price=exit_price, reason=reason, settings=settings)
+
+    async def _close_position(self, pos_id: str, exit_price: float | None = None,
+                              reason: str = "MANUAL", settings=None):
         pos = self.store.get_position(pos_id)
         if not pos or pos["status"] != "OPEN":
             raise ValueError("Không tìm thấy vị thế đang mở")
@@ -321,6 +340,7 @@ class Trader:
         closed = self.store.close_position(pos_id, price, exit_fee, realized, reason, returned)
         if closed is None:
             raise ValueError("Vị thế đã được đóng")
+        self.invalidate_cache()
         risk_info = (
             f" · Rủi ro {pos['risk_pct']:g}% ({pos['risk_amount']:.2f} USDT)"
             if pos.get("risk_pct") is not None and pos.get("risk_amount") is not None
@@ -360,7 +380,15 @@ class Trader:
         return {**pos, "mark_price": mark, "mark_event_at_live": event_at, "price_pnl": gross,
                 "unrealized_pnl": net, "roe_pct": net / pos["margin"] * 100 if pos["margin"] else 0.0}
 
+    async def value_open_positions(self):
+        open_positions = self.store.list_positions(status="OPEN")
+        return [await self.value_position(pos) for pos in open_positions]
+
     async def sync_positions(self, settings=None):
+        async with self._exec_lock:
+            return await self._sync_positions(settings=settings)
+
+    async def _sync_positions(self, settings=None):
         open_positions = self.store.list_positions(status="OPEN")
         closed_events = []
         enriched = []
@@ -374,30 +402,37 @@ class Trader:
             hit_stop = mark <= pos["stop"] if sign > 0 else mark >= pos["stop"]
             hit_target = mark >= pos["target"] if sign > 0 else mark <= pos["target"]
             if hit_stop:
-                closed = await self.close_position(pos["id"], mark, "SL", settings=settings)
+                closed = await self._close_position(pos["id"], mark, "SL", settings=settings)
                 closed_events.append(closed)
                 continue
             if hit_target:
-                closed = await self.close_position(pos["id"], pos["target"], "TP", settings=settings)
+                closed = await self._close_position(pos["id"], pos["target"], "TP", settings=settings)
                 closed_events.append(closed)
                 continue
             enriched.append(pos)
         return enriched, closed_events
 
-    async def state(self, settings=None):
-        if settings is not None:
-            try:
-                await self.process_pending(settings)
-            except Exception:
-                pass
-        open_positions, closed_now = await self.sync_positions(settings=settings)
+    async def _build_state(self, open_positions, closed_now=()):
         account = self.store.trader_account()
         closed_positions = self.store.list_positions(status="CLOSED", limit=50)
         used_margin = sum(p["margin"] for p in open_positions)
-        unrealized_total = sum(p["unrealized_pnl"] or 0.0 for p in open_positions)
+        missing_price_symbols = [p["symbol"] for p in open_positions if p.get("mark_price") is None]
+        valuation_complete = len(missing_price_symbols) == 0
         now = time.time_ns() // 1_000_000
         history = self.store.closed_stats(now)
-        equity = account["cash"] + used_margin + sum(p["price_pnl"] or 0.0 for p in open_positions)
+        if valuation_complete:
+            unrealized_total = sum(p["unrealized_pnl"] for p in open_positions)
+            equity = account["cash"] + used_margin + sum(p["price_pnl"] for p in open_positions)
+            total_return_pct = ((equity / account["initial_capital"]) - 1.0) * 100.0 if account["initial_capital"] > 0 else 0.0
+            valuation_at = max(
+                (p.get("mark_event_at_live") for p in open_positions if p.get("mark_event_at_live") is not None),
+                default=now,
+            )
+        else:
+            unrealized_total = None
+            equity = None
+            total_return_pct = None
+            valuation_at = None
         count = history["closed_count"]
         win_rate = history["wins"] / count * 100 if count else None
         circuit_breaker = evaluate_circuit_breaker(account, open_positions, closed_stats=history, now_ms=now)
@@ -434,7 +469,10 @@ class Trader:
                 "used_margin": used_margin,
                 "unrealized_pnl": unrealized_total,
                 "realized_pnl": history["realized_pnl"],
-                "total_return_pct": ((equity / account["initial_capital"]) - 1.0) * 100.0 if account["initial_capital"] > 0 else 0.0,
+                "total_return_pct": total_return_pct,
+                "valuation_complete": valuation_complete,
+                "valuation_at": valuation_at,
+                "missing_price_symbols": missing_price_symbols,
                 "open_count": len(open_positions),
                 "closed_count": count,
                 "win_rate_pct": win_rate,
@@ -442,5 +480,41 @@ class Trader:
             "open_positions": open_positions,
             "closed_positions": closed_positions,
             "recent_signals": recent_signals,
-            "closed_now": closed_now,
+            "closed_now": list(closed_now),
         }
+
+    async def publish_state(self, closed_now=()):
+        async with self._state_lock:
+            open_positions = await self.value_open_positions()
+            payload = await self._build_state(open_positions, closed_now=closed_now)
+            self._cached_state = payload
+            self._cached_at = time.monotonic()
+            return payload
+
+    async def state(self, settings=None, *, execute: bool = False, max_age: float = 0.0):
+        """Return paper trader state. Read-only by default; execution belongs to the background worker."""
+        if execute:
+            async with self._exec_lock:
+                if settings is not None:
+                    try:
+                        await self._process_pending(settings)
+                    except Exception:
+                        pass
+                open_positions, closed_now = await self._sync_positions(settings=settings)
+            async with self._state_lock:
+                payload = await self._build_state(open_positions, closed_now=closed_now)
+                self._cached_state = payload
+                self._cached_at = time.monotonic()
+                return payload
+
+        if max_age > 0 and self._cached_state is not None and (time.monotonic() - self._cached_at) <= max_age:
+            return self._cached_state
+
+        async with self._state_lock:
+            if max_age > 0 and self._cached_state is not None and (time.monotonic() - self._cached_at) <= max_age:
+                return self._cached_state
+            open_positions = await self.value_open_positions()
+            payload = await self._build_state(open_positions, closed_now=())
+            self._cached_state = payload
+            self._cached_at = time.monotonic()
+            return payload

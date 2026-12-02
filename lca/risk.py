@@ -13,6 +13,8 @@ from decimal import Decimal, ROUND_DOWN, InvalidOperation
 from math import isfinite
 import time
 
+from .decision import minimum_fill_rr
+
 RISK_ENGINE_VERSION = "risk-engine-1.0.0"
 DAY_MS = 86_400_000
 STREAK_COOLDOWN_MS = 3_600_000  # 60 minutes cooldown after >= 3 consecutive losses
@@ -133,9 +135,10 @@ def evaluate_circuit_breaker(
     )
     open_risk_pct = (open_risk_amount / equity) * Decimal("100")
 
+    missing_prices = any(p.get("unrealized_pnl") is None for p in open_positions)
     reasons = []
     state = "ACTIVE"
-    if any(p.get("unrealized_pnl") is None for p in open_positions):
+    if missing_prices:
         state = "PAUSED"
         reasons.append("Thiếu mark price live để đánh giá rủi ro")
     if daily_loss_pct >= limits["daily_loss_limit_pct"]:
@@ -152,15 +155,16 @@ def evaluate_circuit_breaker(
         "allowed": len(reasons) == 0,
         "state": state,
         "reasons": reasons,
-        "equity": float(_q2(equity)),
-        "daily_pnl": float(_q2(daily_pnl)),
-        "daily_loss_pct": float(_q2(daily_loss_pct)),
+        "valuation_complete": not missing_prices,
+        "equity": None if missing_prices else float(_q2(equity)),
+        "daily_pnl": None if missing_prices else float(_q2(daily_pnl)),
+        "daily_loss_pct": None if missing_prices else float(_q2(daily_loss_pct)),
         "daily_loss_limit_pct": float(limits["daily_loss_limit_pct"]),
         "losing_streak": streak,
         "open_count": len(open_positions),
         "max_open_positions": MAX_OPEN_POSITIONS,
         "open_risk_amount": float(_q2(open_risk_amount)),
-        "open_risk_pct": float(_q2(open_risk_pct)),
+        "open_risk_pct": None if missing_prices else float(_q2(open_risk_pct)),
         "max_open_risk_pct": float(limits["max_open_risk_pct"]),
         "version": RISK_ENGINE_VERSION,
     }
@@ -207,9 +211,7 @@ def evaluate_trade_intent(
         return {"approved": False, "reasons": reasons + ["Entry hoặc SL không hợp lệ"], "circuit_breaker": cb}
 
     rr = _dec(decision.get("risk_reward")) if decision.get("risk_reward") else (reward_distance / stop_distance)
-    min_rr_dec = _dec(minimum_rr, "1.5")
-    if regime_name == "HIGH_VOLATILITY":
-        min_rr_dec = max(min_rr_dec, Decimal("1.8"))
+    min_rr_dec = _dec(minimum_fill_rr(minimum_rr, regime_name))
     if rr < min_rr_dec:
         reasons.append(f"R/R {float(_q2(rr)):g} thấp hơn ngưỡng tối thiểu {float(min_rr_dec):g}")
 

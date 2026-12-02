@@ -24,14 +24,16 @@
 
 ## Kết quả kiểm chứng thực tế (Historical Decision Replay · 4H)
 
-Mô phỏng trên dữ liệu lịch sử thật Binance Futures (`data/calibration-2026-12-01`), khớp lệnh bảo thủ trên nến 15m (SL ưu tiên trước TP nếu chạm cùng nến), trừ đủ phí taker 2 chiều (`8 bps`), slippage (`4 bps`) và funding thật:
+Mô phỏng trên dữ liệu lịch sử thật Binance Futures (`data/calibration-2026-12-01`), khớp lệnh bảo thủ trên nến 15m (SL ưu tiên trước TP nếu chạm cùng nến), trừ đủ phí taker 2 chiều (`8 bps`), slippage (`4 bps`) và funding thật. Mỗi mã được đánh giá tại 200 mốc 4H. Replay và Paper Trader dùng cùng sàn R/R khi chọn TP và kiểm tra lại tại giá khớp. Ngưỡng sàn là 1,5 ở điều kiện thông thường và 1,8 trong `HIGH_VOLATILITY`. Cấu hình R/R cao hơn được ưu tiên. Replay dùng giá khớp sau trượt giá, còn Paper Trader dùng mark price quan sát được.
+
+**Giả định riêng của replay:** nếu chưa chạm SL hoặc TP sau 48 nến 15 phút (12 giờ), mô phỏng đóng vị thế ở giá đóng nến cuối có tính trượt giá. Paper Trader tiếp tục theo dõi SL/TP cho đến khi vị thế đóng, kể cả sau 12 giờ.
 
 | Symbol | Số lệnh | Win Rate | Net PnL (sau phí + funding) | Profit Factor | Max Drawdown |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **BTCUSDT** | 42 | 50.0% | **+3.90%** | `1.271` | 8.42% |
-| **ETHUSDT** | 52 | 48.1% | **+14.39%** | `1.627` | 7.74% |
-| **SOLUSDT** | 29 | 55.2% | **+10.85%** | `1.592` | 4.74% |
-| **BNBUSDT** | 37 | 46.0% | **+1.71%** | `1.091` | 6.33% |
+| **BTCUSDT** | 26 | 50.0% | **+7.96%** | `1.757` | 2.84% |
+| **ETHUSDT** | 30 | 60.0% | **+14.51%** | `2.042` | 5.20% |
+| **SOLUSDT** | 28 | 46.4% | **+8.21%** | `1.467` | 3.65% |
+| **BNBUSDT** | 30 | 43.3% | **+3.39%** | `1.209` | 4.33% |
 
 *(Chi tiết benchmark TSFM & Replay xem tại [research/tsfm_bench/README.md](research/tsfm_bench/README.md).)*
 
@@ -68,7 +70,7 @@ cp .env.example .env
 ## Kiểm thử & Benchmark
 
 ```bash
-# Chạy toàn bộ unit tests (93 tests)
+# Chạy toàn bộ bài kiểm thử
 .venv/bin/python -m pytest -q
 
 # Benchmark 3 vai LLM (Analyst, Critic, Synthesizer) + đo VRAM thực tế

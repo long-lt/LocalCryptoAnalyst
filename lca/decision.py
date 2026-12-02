@@ -1,3 +1,4 @@
+from bisect import bisect_left
 from math import isfinite
 
 from .binance import INTERVALS
@@ -5,7 +6,69 @@ from .binance import INTERVALS
 METHOD_VERSION = "decision-1.0.0"
 
 
-def plans(snapshot, minimum_rr):
+MIN_AUTO_TRADE_RR = 1.5
+
+
+def minimum_fill_rr(configured: float, regime: str | None) -> float:
+    floor = 1.8 if regime == "HIGH_VOLATILITY" else MIN_AUTO_TRADE_RR
+    return max(floor, configured)
+
+
+def checked_fill_rr(direction: str, fill: float, stop: float, target: float,
+                    minimum_rr: float, regime: str | None = None) -> float:
+    """Validate the unrounded reward/risk ratio at the execution price."""
+    sign = 1 if direction == "LONG" else -1
+    risk = sign * (fill - stop)
+    reward = sign * (target - fill)
+    if not (risk > 0 and reward > 0):
+        raise ValueError("Giá vào đã vượt qua SL hoặc TP")
+    rr = reward / risk
+    threshold = minimum_fill_rr(minimum_rr, regime)
+    if not isfinite(rr) or rr < threshold:
+        raise ValueError(f"R/R tại giá vào {rr:.2f} thấp hơn {threshold:g}")
+    return rr
+
+
+def confirmation_hold_level(direction: str, entry: float, stop: float) -> float:
+    sign = 1 if direction == "LONG" else -1
+    plan_risk = abs(entry - stop)
+    return round(entry - sign * round(0.35 * plan_risk, 8), 8)
+
+
+def select_confirmation_candle_index(close_times: list[int], confirmation_at: int) -> int | None:
+    """Return index of the 15m candle closing at confirmation_at - 1 ms, or None if missing."""
+    target = int(confirmation_at) - 1
+    idx = bisect_left(close_times, target)
+    if idx < len(close_times) and int(close_times[idx]) == target:
+        return idx
+    return None
+
+
+def evaluate_confirmation_candle(
+    direction: str,
+    kind: str,
+    entry: float,
+    stop: float,
+    *,
+    high: float,
+    low: float,
+    close: float,
+) -> tuple[bool, float]:
+    """Shared 15m confirmation rule used by both Paper Trader and Historical Decision Replay."""
+    sign = 1 if direction == "LONG" else -1
+    hold_level = confirmation_hold_level(direction, entry, stop)
+    if kind == "pullback":
+        adverse_extreme = low if sign > 0 else high
+        confirmed = sign * (close - hold_level) >= 0 and sign * (adverse_extreme - stop) > 0
+        return confirmed, hold_level
+    confirmed = sign * (close - entry) > 0
+    if kind == "retest":
+        confirmed = confirmed and (low <= entry <= high)
+    return confirmed, hold_level
+
+
+def plans(snapshot, minimum_rr, regime=None):
+    minimum_rr = minimum_fill_rr(minimum_rr, regime)
     frames = snapshot["timeframes"]
     micro = frames["15m"]["indicators"]
     price = micro["close"]

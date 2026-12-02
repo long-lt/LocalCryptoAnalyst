@@ -7,6 +7,7 @@ const riskProfilePresets = {
   balanced: {max_risk_pct: 1.5, max_leverage: 3},
   aggressive: {max_risk_pct: 2.5, max_leverage: 5},
 };
+let lastCompleteValuation = null;
 
 function setTraderBadge(ok, label) {
   const badge = $("trader-live-badge");
@@ -40,24 +41,43 @@ function renderTrader(data) {
     syncLabel.textContent = `Live WebSocket · ${new Date().toLocaleTimeString("vi-VN")}`;
   }
 
-  // Reconcile displayed closed PnL sum against summary realized_pnl to expose rounding differences transparently
+  // Reconcile displayed closed PnL sum against summary realized_pnl without misattributing pagination limits to rounding
   let realizedHint = "";
   if (data.closed_positions.length) {
     const displayedSum = data.closed_positions.reduce((acc, p) => acc + Math.round(Number(p.realized_pnl || 0) * 100) / 100, 0);
     const summaryRounded = Math.round(Number(s.realized_pnl || 0) * 100) / 100;
-    if (Math.abs(displayedSum - summaryRounded) >= 0.005) {
+    const totalClosed = Number(s.closed_count ?? data.closed_positions.length);
+    if (totalClosed > data.closed_positions.length) {
+      realizedHint = `Toàn bộ lịch sử (${totalClosed} lệnh): ${signedDec(s.realized_pnl, 2)} · Bảng bên dưới hiển thị ${data.closed_positions.length} lệnh gần nhất (${signedDec(displayedSum, 2)})`;
+    } else if (Math.abs(displayedSum - summaryRounded) >= 0.005) {
       realizedHint = `Tổng chính xác chưa làm tròn: ${signedDec(s.realized_pnl, 2)} (tổng các dòng làm tròn 2 số: ${signedDec(displayedSum, 2)})`;
     }
   }
 
+  const valuationComplete = s.valuation_complete !== false && s.equity != null;
+  if (valuationComplete) {
+    lastCompleteValuation = {
+      equity: s.equity,
+      total_return_pct: s.total_return_pct,
+      valuation_at: s.valuation_at || Date.now(),
+    };
+  }
+  const missingList = Array.isArray(s.missing_price_symbols) && s.missing_price_symbols.length
+    ? s.missing_price_symbols.join(", ")
+    : "một số vị thế đang mở";
+  const lastValNote = lastCompleteValuation
+    ? ` · Định giá đầy đủ gần nhất: ${dec(lastCompleteValuation.equity, 2)} USDT lúc ${new Date(lastCompleteValuation.valuation_at).toLocaleTimeString("vi-VN")}`
+    : "";
+  const missingHint = valuationComplete ? "" : `Thiếu mark price live cho ${missingList}${lastValNote}`;
+
   const statItems = [
-    ["Tổng tài sản (USDT)", dec(s.equity, 2), "", true, ""],
+    ["Tổng tài sản (USDT)", valuationComplete ? dec(s.equity, 2) : "Thiếu giá", valuationComplete ? "" : "muted", true, missingHint],
     ["Vốn khả dụng", dec(s.cash, 2), "", false, ""],
     ["Ký quỹ đang dùng", dec(s.used_margin, 2), "", false, ""],
     ["Vị thế đang mở", `${data.open_positions.length} lệnh`, "", false, ""],
-    ["Lãi/Lỗ tạm tính", signedDec(s.unrealized_pnl, 2), signedCls(s.unrealized_pnl), false, ""],
+    ["Lãi/Lỗ tạm tính", valuationComplete ? signedDec(s.unrealized_pnl, 2) : "Thiếu giá", valuationComplete ? signedCls(s.unrealized_pnl) : "muted", false, missingHint],
     ["Lãi/Lỗ đã chốt", signedDec(s.realized_pnl, 2), signedCls(s.realized_pnl), false, realizedHint],
-    ["Tỷ suất lợi nhuận", signedDec(s.total_return_pct, 2, "%"), signedCls(s.total_return_pct), false, ""],
+    ["Tỷ suất lợi nhuận", valuationComplete ? signedDec(s.total_return_pct, 2, "%") : "Thiếu giá", valuationComplete ? signedCls(s.total_return_pct) : "muted", false, missingHint],
     ["Tỷ lệ thắng", s.win_rate_pct == null ? "—" : dec(s.win_rate_pct, 2) + "%", "", false, ""],
   ];
   $("trader-stats").replaceChildren(...statItems.map(([label, value, cls, isLead, hint]) => {

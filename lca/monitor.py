@@ -100,8 +100,11 @@ async def watch_entries(trader, store, settings, symbols, status):
     while True:
         try:
             eff = _load_effective_settings(settings, store)
-            await trader.sync_positions(settings=eff)
+            sync_result = await trader.sync_positions(settings=eff)
+            closed_now = sync_result[1] if isinstance(sync_result, tuple) and len(sync_result) == 2 else ()
             await trader.process_pending(eff, symbols)
+            if hasattr(trader, "publish_state"):
+                await trader.publish_state(closed_now=closed_now)
             status["last_wallet_check"] = time.time_ns() // 1_000_000
         except Exception:
             log.exception("Không kiểm tra được tín hiệu hoặc vị thế realtime")

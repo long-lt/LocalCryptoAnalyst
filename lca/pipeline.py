@@ -168,8 +168,8 @@ class Pipeline:
                  f"Đã xác minh 4 khung thời gian · Giá đóng 15m: {close_15m:g}",
                  duration_ms=int((time.monotonic() - t0) * 1000))
 
-            raw_proposals = plans(market, settings.min_rr)
             regime_state = detect_regime(market)
+            raw_proposals = plans(market, settings.min_rr, regime_state["regime"])
             result["regime"] = regime_state
             emit(
                 "regime",

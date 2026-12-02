@@ -9,6 +9,7 @@ AI_CRYPTO_TRADING_SYSTEM_OVERVIEW.md:
 from math import isfinite, log, sqrt
 from statistics import fmean, pstdev
 
+from .decision import minimum_fill_rr
 from .indicators import exponential
 
 REGIME_VERSION = "regime-1.0.0"
@@ -282,7 +283,7 @@ def filter_plans_by_regime(proposals: dict, regime_state: dict, market: dict, mi
             if kind == "pullback" and ((direction == "LONG" and t4h != "BULLISH") or (direction == "SHORT" and t4h != "BEARISH")):
                 notes.append(f"Dropped {pid}: HIGH_VOLATILITY blocks pullback lacking 4H trend alignment")
                 continue
-            req_rr = max(float(min_rr), 1.8)
+            req_rr = minimum_fill_rr(min_rr, regime)
             if rr < req_rr:
                 notes.append(f"Dropped {pid}: HIGH_VOLATILITY requires R/R >= {req_rr:g} (got {rr:.2f})")
                 continue

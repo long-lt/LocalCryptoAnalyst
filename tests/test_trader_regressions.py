@@ -86,6 +86,33 @@ def test_trader_websocket_requires_dashboard_origin(tmp_path):
             assert ws.receive_json()["mode"] == "paper"
 
 
+def test_evicted_live_monitor_socket_can_reconnect_with_new_snapshot(tmp_path, monkeypatch):
+    with api(tmp_path) as client:
+        monitor = client.app.state.live_monitor
+        monitor.broadcast_timeout = 0.05
+
+        async def stall_send(message):
+            await asyncio.Event().wait()
+
+        async def broadcast_update():
+            socket, = monitor.clients
+            monkeypatch.setattr(socket, "send_text", stall_send)
+            monitor.update_symbol("BTCUSDT", mark_price=101)
+            monitor.enqueue_broadcast({"type": "mark_batch"})
+
+        with client.websocket_connect("/ws/live-monitor") as socket:
+            assert socket.receive_json()["symbols"] == []
+            client.portal.call(broadcast_update)
+            with pytest.raises(WebSocketDisconnect) as closed:
+                socket.receive_json()
+            assert closed.value.code == 1013
+
+        with client.websocket_connect("/ws/live-monitor") as socket:
+            snapshot = socket.receive_json()
+            assert snapshot["type"] == "snapshot"
+            assert snapshot["symbols"] == [{"symbol": "BTCUSDT", "mark_price": 101}]
+
+
 def test_equity_at_unchanged_mark_charges_one_entry_fee(tmp_path):
     store = Store(tmp_path / "wallet.db")
     open_position(store)
@@ -99,7 +126,7 @@ def test_equity_at_unchanged_mark_charges_one_entry_fee(tmp_path):
 def test_stop_gap_fills_observed_mark_and_reconciles_cash(tmp_path, direction, mark):
     store = Store(tmp_path / "wallet.db")
     open_position(store, direction)
-    state = asyncio.run(Trader(None, store, live_quotes=Quotes(mark)).state())
+    state = asyncio.run(Trader(None, store, live_quotes=Quotes(mark)).state(execute=True))
     closed, = state["closed_now"]
     assert (closed["close_reason"], closed["exit_price"]) == ("SL", mark)
     assert closed["exit_fee"] == pytest.approx(mark * 5 * 0.0005)
@@ -133,9 +160,140 @@ def test_risk_status_uses_cash_after_settlement(tmp_path):
         store = client.app.state.store
         open_position(store)
         client.app.state.trader.live_quotes = Quotes(70)
+        # GET /api/risk/status must be read-only and must not close positions on its own
+        pre_risk = client.get("/api/risk/status").json()
+        assert pre_risk["open_count"] == 1
+        # Only background sync_positions settles SL/TP
+        asyncio.run(client.app.state.trader.sync_positions())
         risk = client.get("/api/risk/status").json()
         assert risk["open_count"] == 0
         assert risk["equity"] == pytest.approx(store.trader_account()["cash"], abs=0.01)
+
+
+def test_dashboard_reads_do_not_mutate_account_across_tab_counts(tmp_path):
+    """Same price feed with 0, 1, or 5 dashboard readers must produce identical trade history."""
+    histories = []
+    for tab_count in (0, 1, 5):
+        sub_dir = tmp_path / f"tabs_{tab_count}"
+        sub_dir.mkdir()
+        with api(sub_dir) as client:
+            store = client.app.state.store
+            open_position(store, "LONG")
+            # Price hits SL (70 <= 80), but dashboard reads alone must NOT close it.
+            client.app.state.trader.live_quotes = Quotes(70)
+            for _ in range(tab_count):
+                resp = client.get("/api/trader")
+                assert resp.status_code == 200
+                assert resp.json()["summary"]["open_count"] == 1
+            if tab_count > 0:
+                with client.websocket_connect("/api/trader/ws", headers={"origin": "http://testserver"}) as ws:
+                    assert ws.receive_json()["summary"]["open_count"] == 1
+            assert len(store.list_positions(status="OPEN")) == 1
+
+            # Worker executes once -> settles position identically for all tab counts
+            asyncio.run(client.app.state.trader.sync_positions())
+            closed = store.list_positions(status="CLOSED")
+            assert len(closed) == 1
+            histories.append((closed[0]["close_reason"], closed[0]["exit_price"], round(closed[0]["realized_pnl"], 6)))
+    assert histories[0] == histories[1] == histories[2]
+
+
+def test_missing_live_quote_marks_valuation_incomplete_instead_of_zero(tmp_path):
+    store = Store(tmp_path / "missing.db")
+    open_position(store, "LONG")
+    trader = Trader(None, store, live_quotes=Quotes(None))
+    state = asyncio.run(trader.state())
+    summary = state["summary"]
+    assert summary["valuation_complete"] is False
+    assert summary["equity"] is None
+    assert summary["unrealized_pnl"] is None
+    assert summary["total_return_pct"] is None
+    assert summary["valuation_at"] is None
+    assert summary["missing_price_symbols"] == ["BTCUSDT"]
+    assert state["circuit_breaker"]["state"] == "PAUSED"
+    assert state["circuit_breaker"]["valuation_complete"] is False
+    assert state["circuit_breaker"]["equity"] is None
+
+
+def test_trader_shared_snapshot_cache_avoids_redundant_signal_unpack(tmp_path, monkeypatch):
+    store = Store(tmp_path / "cache.db")
+    open_position(store, "LONG")
+    calls = 0
+    orig = store.recent_signals
+
+    def counting_recent_signals(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(store, "recent_signals", counting_recent_signals)
+    trader = Trader(None, store, live_quotes=Quotes(101))
+
+    async def exercise():
+        s1 = await trader.state(max_age=2.0)
+        s2 = await trader.state(max_age=2.0)
+        s3 = await trader.state(max_age=2.0)
+        assert s1 is s2 is s3
+        assert calls == 1
+        trader.invalidate_cache()
+        s4 = await trader.state(max_age=2.0)
+        assert s4 is not s1
+        assert calls == 2
+
+    asyncio.run(exercise())
+
+
+def test_replay_confirmation_candle_exact_timestamp_alignment():
+    from research.tsfm_bench.decision_replay import _HistoricalSeries
+
+    step = 900_000
+    ready_at = 1_800_000
+    # Candle 0 closes at ready_at - 1 (exact confirmation candle); Candle 1 closes 15m later.
+    def _make_series(c0_close, c1_close):
+        series = object.__new__(_HistoricalSeries)
+        series.symbol = "BTCUSDT"
+        series.raw = {
+            "15m": [
+                [ready_at - step, 100.0, 103.0, 99.5, c0_close, 10.0, ready_at - 1],
+                [ready_at, 100.0, 104.0, 99.5, c1_close, 10.0, ready_at + step - 1],
+                [ready_at + step, 102.0, 109.0, 101.0, 107.0, 10.0, ready_at + 2 * step - 1],
+            ]
+        }
+        series.close_times = {"15m": [int(r[6]) for r in series.raw["15m"]]}
+        series.funding = []
+        return series
+
+    plan = {
+        "direction": "LONG",
+        "trigger_kind": "breakout",
+        "entry": 101.0,
+        "stop": 98.0,
+        "target": 109.0,
+        "confirmation_at": ready_at,
+        "expires_at": ready_at + step,
+    }
+
+    # Case 1: exact confirmation candle passes (102 > 101), next candle fails (100 < 101) -> MUST fill at exact candle
+    res_pass = _make_series(102.0, 100.0).simulate_plan(plan)
+    assert res_pass is not None
+    assert res_pass["fill_time"] == ready_at - 1
+    assert res_pass["exit_reason"] == "take_profit"
+
+    # This post-slippage fill is between 1.5 and 1.8 despite a planned R/R above 1.8.
+    assert _make_series(102.0, 100.0).simulate_plan({**plan, "regime": "HIGH_VOLATILITY"}) is None
+
+    # Raising the requested threshold rejects this same confirmed fill.
+    assert _make_series(102.0, 100.0).simulate_plan(plan, min_rr=2.0) is None
+
+    # Exactly 1.5 passes; adverse slippage moves the actual ratio below the floor.
+    boundary = {**plan, "target": 108.0}
+    series = _make_series(102.0, 100.0)
+    assert series.simulate_plan(boundary, slippage=0.0) is not None
+    assert series.simulate_plan(boundary, min_rr=1.0) is None
+
+    # Case 2: exact confirmation candle fails (100 < 101), next candle passes (103 > 101) -> MUST NOT fill late
+    res_fail = _make_series(100.0, 103.0).simulate_plan(plan)
+    assert res_fail is None
 
 
 def test_confirmation_reason_is_saved_with_original_signal(tmp_path):

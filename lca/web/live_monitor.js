@@ -174,14 +174,13 @@ function lmRenderStats(s) {
   $("lm-p95").textContent = lmFmtLatency(lmStats.latency?.p95);
   $("lm-p99").textContent = lmFmtLatency(lmStats.latency?.p99);
   $("lm-rtt").textContent = lmFmtLatency(lmStats.ping_rtt_ms);
-  $("lm-csv-meta").textContent = `CSV rows: ${(lmStats.csv_rows || 0).toLocaleString("vi-VN")} · Thư mục: ${lmStats.csv_dir || "data/live_logs"}`;
+  $("lm-csv-meta").textContent = `CSV rows: ${(lmStats.csv_rows || 0).toLocaleString("vi-VN")} · Chưa xác nhận ghi: ${lmStats.csv_dropped || 0}${lmStats.csv_error ? " · " + lmStats.csv_error : ""} · Thư mục: ${lmStats.csv_dir || "data/live_logs"}`;
   lmRenderDepth(lmStats);
 }
 
 async function lmLoadCsvFiles() {
   try {
     const data = await api("live-monitor/csv/files");
-    $("lm-csv-meta").textContent = `CSV rows: ${(data.csv_rows || 0).toLocaleString("vi-VN")} · Thư mục: ${data.dir}`;
     $("lm-csv-files").replaceChildren(table(
       ["Tên file", {label: "Dung lượng", cls: "num"}, "Cập nhật cuối", {label: "Thao tác", cls: "col-actions"}],
       (data.files || []).map((f) => {

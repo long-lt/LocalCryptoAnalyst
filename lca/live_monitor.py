@@ -4,15 +4,18 @@ import asyncio
 import csv
 import json
 import logging
+import os
 import re
 import time
 from collections import deque
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from anyio import create_task_group
 import httpx
-from fastapi import WebSocket
+from fastapi import WebSocket, WebSocketDisconnect
 from websockets.asyncio.client import connect as ws_connect
 
 log = logging.getLogger(__name__)
@@ -62,8 +65,14 @@ class LiveMonitor:
         depth_symbols: list[str] | None = None,
         latency_window: int = 5000,
         csv_enabled: bool = True,
+        csv_batch_size: int = 200,
+        csv_flush_interval: float = 0.5,
+        broadcast_timeout: float = 1.5,
     ):
         self.csv_enabled = csv_enabled
+        self.csv_batch_size = max(1, int(csv_batch_size))
+        self.csv_flush_interval = max(0.05, float(csv_flush_interval))
+        self.broadcast_timeout = max(0.05, float(broadcast_timeout))
         self.http = http
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -72,10 +81,10 @@ class LiveMonitor:
 
         self.symbols: dict[str, dict[str, Any]] = {}
         self.latencies: deque[float] = deque(maxlen=self.latency_window)
-        self.clients: set[WebSocket] = set()
-        self.broadcast_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=20000)
+        self.clients: dict[WebSocket, asyncio.Queue[str | None]] = {}
         self.csv_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=50000)
         self._tasks: list[asyncio.Task] = []
+        self._csv_task: asyncio.Task | None = None
         self._depth_last_u: dict[str, int] = {}
 
         self.stats: dict[str, Any] = {
@@ -90,6 +99,9 @@ class LiveMonitor:
             "market_messages": 0,
             "depth_messages": {sym: 0 for sym in self.depth_symbols},
             "csv_rows": 0,
+            "csv_error": None,
+            "csv_dropped": 0,
+            "broadcast_dropped": 0,
             "last_error": None,
             "ping_rtt_ms": None,
         }
@@ -125,8 +137,11 @@ class LiveMonitor:
             "total_reconnects": self.stats["market_reconnects"] + sum(depth_reconnects.values()),
             "total_sequence_gaps": sum(depth_gaps.values()),
             "csv_rows": self.stats["csv_rows"],
+            "csv_error": self.stats["csv_error"],
+            "csv_dropped": self.stats["csv_dropped"],
+            "broadcast_dropped": self.stats["broadcast_dropped"],
             "csv_dir": str(self.log_dir),
-            "last_error": self.stats["last_error"],
+            "last_error": self.stats["csv_error"] or self.stats["last_error"],
         }
 
     def snapshot(self) -> dict[str, Any]:
@@ -144,15 +159,23 @@ class LiveMonitor:
         try:
             self.csv_queue.put_nowait(row)
         except asyncio.QueueFull:
+            self.stats["csv_dropped"] += 1
             self.stats["last_error"] = "Hàng đợi CSV đầy; một số dòng log bị bỏ qua"
 
     def enqueue_broadcast(self, payload: dict[str, Any]) -> None:
         if not self.clients:
             return
-        try:
-            self.broadcast_queue.put_nowait(payload)
-        except asyncio.QueueFull:
-            pass
+        message = json.dumps(payload, separators=(",", ":"))
+        for client, queue in tuple(self.clients.items()):
+            if queue.full():
+                # Deltas must be delivered in order. Reconnect with a fresh snapshot on overflow.
+                self.clients.pop(client)
+                self.stats["broadcast_dropped"] += queue.qsize() + 1
+                while not queue.empty():
+                    queue.get_nowait()
+                queue.put_nowait(None)
+            else:
+                queue.put_nowait(message)
 
     def handle_ticker_batch(self, items: list[dict[str, Any]], received: int) -> list[dict[str, Any]]:
         changed: list[dict[str, Any]] = []
@@ -324,45 +347,109 @@ class LiveMonitor:
         return path
 
     async def _csv_writer(self) -> None:
-        current_day: str | None = None
         handle = None
         writer = None
+        current_day = None
+        retry_at = 0.0
+
+        def close_file():
+            nonlocal handle
+            if handle is not None:
+                try:
+                    handle.close()
+                finally:
+                    handle = None
+
+        def matches_path(path):
+            try:
+                return os.path.samestat(os.fstat(handle.fileno()), path.stat())
+            except FileNotFoundError:
+                return False
+
+        def write_batch(batch):
+            nonlocal handle, writer, current_day
+            day = datetime.now(timezone.utc).strftime("%Y%m%d")
+            path = self.log_dir / f"market_{day}.csv"
+            if handle is not None and current_day == day and not matches_path(path):
+                log.warning("Reopening deleted or replaced CSV file %s", path)
+                close_file()
+            if handle is None or current_day != day:
+                close_file()
+                handle = path.open("a", newline="", encoding="utf-8")
+                writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="ignore")
+                if handle.tell() == 0:
+                    writer.writeheader()
+                current_day = day
+            writer.writerows(batch)
+            handle.flush()
+            if not matches_path(path):
+                raise OSError(f"Tệp CSV bị xóa hoặc thay thế trong khi ghi: {path}")
+
         try:
             while True:
-                row = await self.csv_queue.get()
-                day = datetime.now(timezone.utc).strftime("%Y%m%d")
-                if day != current_day:
-                    if handle:
-                        handle.close()
-                    path = self.log_dir / f"market_{day}.csv"
-                    new_file = not path.exists()
-                    handle = path.open("a", newline="", encoding="utf-8")
-                    writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS, extrasaction="ignore")
-                    if new_file:
-                        writer.writeheader()
-                    current_day = day
-                writer.writerow(row)
-                handle.flush()
-                self.stats["csv_rows"] += 1
-                self.csv_queue.task_done()
-        finally:
-            if handle:
-                handle.close()
-
-    async def _broadcaster(self) -> None:
-        while True:
-            payload = await self.broadcast_queue.get()
-            if self.clients:
-                dead: list[WebSocket] = []
-                message = json.dumps(payload, separators=(",", ":"))
-                for client in tuple(self.clients):
+                batch = [await self.csv_queue.get()]
+                try:
+                    async with asyncio.timeout(self.csv_flush_interval):
+                        while len(batch) < self.csv_batch_size:
+                            batch.append(await self.csv_queue.get())
+                except TimeoutError:
+                    pass
+                try:
+                    if time.monotonic() < retry_at:
+                        self.stats["csv_dropped"] += len(batch)
+                        continue
+                    await asyncio.to_thread(write_batch, batch)
+                    self.stats["csv_rows"] += len(batch)
+                    self.stats["csv_error"] = None
+                except (OSError, csv.Error, UnicodeError) as exc:
+                    # A partial batch cannot safely be replayed. Count rows whose flush was unconfirmed.
+                    self.stats["csv_error"] = f"Ghi CSV thất bại: {exc}"
+                    self.stats["csv_dropped"] += len(batch)
+                    retry_at = time.monotonic() + 1.0
                     try:
-                        await client.send_text(message)
-                    except Exception:
-                        dead.append(client)
-                for client in dead:
-                    self.clients.discard(client)
-            self.broadcast_queue.task_done()
+                        await asyncio.to_thread(close_file)
+                    except OSError as close_exc:
+                        self.stats["csv_error"] += f"; đóng tệp thất bại: {close_exc}"
+                        log.exception("Closing CSV after write failure")
+                finally:
+                    for _ in batch:
+                        self.csv_queue.task_done()
+        finally:
+            try:
+                await asyncio.to_thread(close_file)
+            except OSError as exc:
+                self.stats["csv_error"] = f"Đóng tệp CSV thất bại: {exc}"
+                log.exception("Closing CSV writer")
+                raise
+
+    async def serve_client(self, client: WebSocket) -> None:
+        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=64)
+        queue.put_nowait(json.dumps(self.snapshot(), separators=(",", ":")))
+        self.clients[client] = queue
+
+        async def send_updates(group):
+            try:
+                while (message := await queue.get()) is not None:
+                    await asyncio.wait_for(client.send_text(message), timeout=self.broadcast_timeout)
+            except (TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
+                pass
+            with suppress(TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
+                await asyncio.wait_for(client.close(code=1013), timeout=self.broadcast_timeout)
+
+            group.cancel_scope.cancel()
+
+        try:
+            async with create_task_group() as group:
+                group.start_soon(send_updates, group)
+                try:
+                    while True:
+                        await client.receive_text()
+                except WebSocketDisconnect:
+                    pass
+                finally:
+                    group.cancel_scope.cancel()
+        finally:
+            self.clients.pop(client, None)
 
     async def _ping_monitor(self, ws) -> None:
         while True:
@@ -506,8 +593,7 @@ class LiveMonitor:
         if self._tasks:
             return
         if self.csv_enabled:
-            self._tasks.append(asyncio.create_task(self._csv_writer()))
-        self._tasks.append(asyncio.create_task(self._broadcaster()))
+            self._csv_task = asyncio.create_task(self._csv_writer())
         self._tasks.append(asyncio.create_task(self._market_stream_worker()))
         for symbol in self.depth_symbols:
             self._tasks.append(asyncio.create_task(self._depth_stream_worker(symbol)))
@@ -519,3 +605,17 @@ class LiveMonitor:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks.clear()
+        writer = self._csv_task
+        if writer is None:
+            return
+        drained = asyncio.create_task(self.csv_queue.join())
+        try:
+            # A failed writer must surface its error even if rows remain queued.
+            await asyncio.wait((writer, drained), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            self._csv_task = None
+            drained.cancel()
+            writer.cancel()
+            await asyncio.gather(drained, return_exceptions=True)
+            with suppress(asyncio.CancelledError):
+                await writer

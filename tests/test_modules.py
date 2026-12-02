@@ -55,6 +55,19 @@ def test_plans_support_both_pre_breakout_and_post_breakout_retest():
     assert low_rr == {}
 
 
+@pytest.mark.parametrize(("configured", "regime", "expected"), [
+    (1.0, "TRENDING_UP", 108.0), (1.5, "TRENDING_UP", 108.0),
+    (1.0, "HIGH_VOLATILITY", 109.5), (2.0, "HIGH_VOLATILITY", 110.0),
+])
+def test_plans_apply_rr_floor_before_selecting_tp(configured, regime, expected):
+    snapshot = _snapshot(close=101.0)
+    # Entry 102 and stop 98 give these targets 1.25R, 1.5R, 1.875R and 2R.
+    snapshot["timeframes"]["4h"]["structure"]["swing_highs"] = [
+        {"price": target} for target in (107.0, 108.0, 109.5, 110.0)
+    ]
+    assert plans(snapshot, configured, regime)["long-breakout"]["target"] == expected
+
+
 def test_futures_flags_unusual_funding_crossed_book_and_stale_oi():
     as_of = 1_700_000_100_000
     candles = [
@@ -374,9 +387,9 @@ def test_trader_opens_from_analysis_and_auto_triggers_tp(tmp_path):
         # MEDIUM + R/R 3.0 + low vol -> AI chọn risk 1.5%, leverage 3x
         assert pos["leverage"] == 3.0
         assert pos["quantity"] == pytest.approx(5000.0 * 0.015 / 2.0)
-        mid = await trader.state()
+        mid = await trader.state(execute=True)
         assert len(mid["open_positions"]) == 1 and mid["open_positions"][0]["unrealized_pnl"] > 0
-        end = await trader.state()
+        end = await trader.state(execute=True)
         return end
 
     final = asyncio.run(run())
@@ -406,6 +419,20 @@ def test_monitor_only_analyzes_selected_three_symbols(tmp_path):
     assert analyzed == list(allowed)
     assert result["scanned"] == result["analyzed"] == 3
     assert result["candidates"] == result["pending"] == 0
+
+
+def test_paper_high_volatility_rechecks_rr_at_mark_and_can_retry(tmp_path):
+    store = Store(tmp_path / "paper.db")
+    binance = _TradeBinance(prices=(101, 100))
+    trader = Trader(binance, store, live_quotes=binance)
+    record_id = store.save("analysis", "ETHUSDT", {
+        "regime": {"regime": "HIGH_VOLATILITY"},
+        "decision": _trade_signal(target=106),
+    })
+    with pytest.raises(EntryBlocked, match="1.8") as err:
+        asyncio.run(trader.open_from_analysis(record_id))
+    assert not err.value.terminal
+    assert asyncio.run(trader.open_from_analysis(record_id))["risk_reward"] == 3
 
 
 def test_auto_trade_checks_reward_and_risk_from_prices(tmp_path):

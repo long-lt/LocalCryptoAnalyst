@@ -1,5 +1,8 @@
 import asyncio
+import csv
 import json
+import os
+from pathlib import Path
 import time
 
 import httpx
@@ -91,6 +94,163 @@ def test_live_monitor_latency_sequence_gaps_and_csv(tmp_path):
             assert mon.stats["csv_rows"] == 6
             assert mon.csv_file("../secret.csv") is None
             assert mon.csv_file(latest.name) == latest.resolve()
+
+    asyncio.run(exercise())
+
+
+def test_live_monitor_stop_drains_multiple_csv_batches(tmp_path, monkeypatch):
+    async def idle(*args):
+        await asyncio.Event().wait()
+
+    async def exercise():
+        async with httpx.AsyncClient() as http:
+            mon = LiveMonitor(http, log_dir=tmp_path, csv_batch_size=2)
+            monkeypatch.setattr(mon, "_market_stream_worker", idle)
+            monkeypatch.setattr(mon, "_depth_stream_worker", idle)
+            mon.start()
+            for i in range(9):
+                mon.enqueue_csv({"event_time_ms": i})
+            await asyncio.wait_for(mon.stop(), timeout=3)
+            with mon.latest_csv().open(newline="", encoding="utf-8") as handle:
+                assert [int(row["event_time_ms"]) for row in csv.DictReader(handle)] == list(range(9))
+            assert mon.stats["csv_rows"] == 9
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows prevents unlink/rename of this open file")
+@pytest.mark.parametrize("replace", [False, True], ids=["deleted", "replaced"])
+def test_csv_writer_reopens_current_path(tmp_path, replace, caplog):
+    async def exercise():
+        monitor = LiveMonitor(None, log_dir=tmp_path, csv_batch_size=1)
+        task = asyncio.create_task(monitor._csv_writer())
+        try:
+            monitor.enqueue_csv({"symbol": "FIRST"})
+            await asyncio.wait_for(monitor.csv_queue.join(), 2)
+            path = monitor.latest_csv()
+            if replace:
+                header = path.read_text().splitlines()[0]
+                path.rename(tmp_path / "archived.csv")
+                path.write_text(header + "\n")
+            else:
+                path.unlink()
+
+            monitor.enqueue_csv({"symbol": "SECOND"})
+            await asyncio.wait_for(monitor.csv_queue.join(), 2)
+            with path.open(newline="") as handle:
+                assert [row["symbol"] for row in csv.DictReader(handle)] == ["SECOND"]
+            assert monitor.stats["csv_rows"] == 2
+            assert "Reopening deleted or replaced CSV" in caplog.text
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_csv_stop_reports_delayed_close_error(tmp_path, monkeypatch, caplog):
+    real_open = Path.open
+
+    class FailedClose:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __getattr__(self, key):
+            return getattr(self.handle, key)
+
+        def close(self):
+            self.handle.close()
+            raise OSError("delayed close failure")
+
+    def open_file(path, *args, **kwargs):
+        handle = real_open(path, *args, **kwargs)
+        return FailedClose(handle) if path.suffix == ".csv" else handle
+
+    async def idle(*args):
+        await asyncio.Event().wait()
+
+    async def exercise():
+        monitor = LiveMonitor(None, log_dir=tmp_path, csv_batch_size=1)
+        monkeypatch.setattr(Path, "open", open_file)
+        monkeypatch.setattr(monitor, "_market_stream_worker", idle)
+        monkeypatch.setattr(monitor, "_depth_stream_worker", idle)
+        monitor.start()
+        monitor.enqueue_csv({"symbol": "TEST"})
+        with pytest.raises(OSError, match="delayed close failure"):
+            await asyncio.wait_for(monitor.stop(), 2)
+        assert "delayed close failure" in monitor.public_stats()["csv_error"]
+        assert "delayed close failure" in caplog.text
+
+    asyncio.run(exercise())
+
+
+def test_live_monitor_clients_receive_independently_and_reconnect_on_overflow(tmp_path):
+    class Client:
+        def __init__(self):
+            self.messages = asyncio.Queue()
+            self.close_code = None
+            self.release = asyncio.Event()
+            self.release.set()
+
+        async def send_text(self, text):
+            await self.release.wait()
+            await self.messages.put(json.loads(text))
+
+        async def close(self, *, code):
+            self.close_code = code
+
+        async def receive_text(self):
+            await asyncio.Event().wait()
+
+    async def exercise():
+        mon = LiveMonitor(None, log_dir=tmp_path, broadcast_timeout=1)
+        fast, slow = Client(), Client()
+        tasks = [asyncio.create_task(mon.serve_client(client)) for client in (fast, slow)]
+        try:
+            for client in (fast, slow):
+                assert (await asyncio.wait_for(client.messages.get(), 1))["type"] == "snapshot"
+            slow.release.clear()
+            for seq in range(70):
+                mon.enqueue_broadcast({"seq": seq})
+                assert await asyncio.wait_for(fast.messages.get(), 1) == {"seq": seq}
+            assert slow not in mon.clients
+            assert mon.public_stats()["broadcast_dropped"] > 0
+            assert slow.close_code is None
+            slow.release.set()
+            await asyncio.wait_for(tasks[1], 1)
+            assert slow.close_code == 1013
+            assert fast in mon.clients
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_csv_write_error_is_visible_and_writer_recovers(tmp_path):
+    async def exercise():
+        mon = LiveMonitor(None, log_dir=tmp_path, csv_batch_size=1)
+        mon.log_dir = tmp_path / "temporarily-missing"
+        writer = asyncio.create_task(mon._csv_writer())
+        try:
+            mon.enqueue_csv({"symbol": "BTCUSDT"})
+            await asyncio.wait_for(mon.csv_queue.join(), 1)
+            stats = mon.public_stats()
+            assert stats["csv_error"] and stats["last_error"] == stats["csv_error"]
+            assert stats["csv_dropped"] == 1 and stats["csv_rows"] == 0
+            mon.log_dir.mkdir()
+            await asyncio.sleep(1.05)
+            mon.enqueue_csv({"symbol": "ETHUSDT"})
+            await asyncio.wait_for(mon.csv_queue.join(), 1)
+            stats = mon.public_stats()
+            assert stats["csv_error"] is None
+            assert stats["csv_rows"] == 1 and stats["csv_dropped"] == 1
+            with mon.latest_csv().open() as handle:
+                assert [row["symbol"] for row in csv.DictReader(handle)] == ["ETHUSDT"]
+        finally:
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
 
     asyncio.run(exercise())
 

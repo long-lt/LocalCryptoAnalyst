@@ -22,7 +22,7 @@ import httpx
 from lca.agents import ANALYST, CRITIC, AgentError, Ollama, Review, Thesis
 from lca.binance import INTERVALS, VENUE
 from lca.config import Settings
-from lca.decision import decide, plans
+from lca.decision import MIN_AUTO_TRADE_RR, checked_fill_rr, decide, evaluate_confirmation_candle, plans, select_confirmation_candle_index
 from lca.indicators import METHOD_VERSION, indicators, normalize
 from lca.market import TIMEFRAMES
 from lca.pipeline import prompt_frame
@@ -82,6 +82,7 @@ class _HistoricalSeries:
         self,
         plan: dict,
         *,
+        min_rr: float = MIN_AUTO_TRADE_RR,
         fee_rate: float = 0.0004,
         slippage: float = 0.0002,
         max_hold_15m_bars: int = 48,
@@ -98,36 +99,28 @@ class _HistoricalSeries:
 
         rows_15m = self.raw["15m"]
         cts_15m = self.close_times["15m"]
-        start_idx = bisect_right(cts_15m, ready_at - 1)
+        confirm_idx = select_confirmation_candle_index(cts_15m, ready_at)
+        if confirm_idx is None:
+            return None
 
-        fill_idx = None
-        fill_price = None
-        fill_time = None
-        for i in range(start_idx, min(len(rows_15m), start_idx + 4)):
-            row = rows_15m[i]
-            close_time = int(row[6])
-            if close_time > expires_at:
-                break
-            high, low, close = float(row[2]), float(row[3]), float(row[4])
-            # Check invalidation before fill
-            if (sign > 0 and low <= stop_lvl) or (sign < 0 and high >= stop_lvl):
-                return None
-            risk = abs(entry_lvl - stop_lvl)
-            if kind == "pullback":
-                hold_level = entry_lvl - sign * (0.35 * risk)
-                confirmed = (close >= hold_level) if sign > 0 else (close <= hold_level)
-            elif kind == "retest":
-                touched = low <= entry_lvl <= high
-                confirmed = touched and ((close > entry_lvl) if sign > 0 else (close < entry_lvl))
-            else:  # breakout
-                confirmed = (close > entry_lvl) if sign > 0 else (close < entry_lvl)
-            if confirmed:
-                fill_idx = i
-                fill_price = close * (1.0 + sign * slippage)
-                fill_time = close_time
-                break
+        row = rows_15m[confirm_idx]
+        close_time = int(row[6])
+        if close_time > expires_at:
+            return None
+        high, low, close = float(row[2]), float(row[3]), float(row[4])
+        confirmed, _ = evaluate_confirmation_candle(
+            direction, kind, entry_lvl, stop_lvl,
+            high=high, low=low, close=close,
+        )
+        if not confirmed:
+            return None
 
-        if fill_idx is None or fill_price is None or fill_time is None:
+        fill_idx = confirm_idx
+        fill_price = close * (1.0 + sign * slippage)
+        fill_time = close_time
+        try:
+            checked_fill_rr(direction, fill_price, stop_lvl, target_lvl, min_rr, plan.get("regime"))
+        except ValueError:
             return None
 
         exit_price = None
@@ -242,8 +235,8 @@ def replay_symbol(
         snap = series.snapshot_at(as_of)
         if snap is None:
             continue
-        raw_plans = plans(snap, min_rr)
         regime = detect_regime(snap)
+        raw_plans = plans(snap, min_rr, regime["regime"])
         eligible, _ = filter_plans_by_regime(raw_plans, regime, snap, min_rr)
         chosen = _select_deterministic_plan(eligible)
         if chosen is None:
@@ -251,7 +244,7 @@ def replay_symbol(
         plan_id, plan = chosen
 
         if as_of >= next_free_base:
-            sim = series.simulate_plan(plan)
+            sim = series.simulate_plan(plan, min_rr=min_rr)
             if sim is not None:
                 sim["plan_id"] = plan_id
                 sim["regime"] = regime["regime"]
@@ -262,7 +255,7 @@ def replay_symbol(
             q = forecast_map.get(as_of - 1)
             ok, pred_prob = _passes_forecast_filter(plan, q)
             if ok:
-                sim_f = series.simulate_plan(plan)
+                sim_f = series.simulate_plan(plan, min_rr=min_rr)
                 if sim_f is not None:
                     sim_f["plan_id"] = plan_id
                     sim_f["regime"] = regime["regime"]
@@ -302,13 +295,13 @@ async def replay_symbol_with_llm(
         snap = series.snapshot_at(as_of)
         if snap is None:
             continue
-        raw_plans = plans(snap, min_rr)
         regime = detect_regime(snap)
+        raw_plans = plans(snap, min_rr, regime["regime"])
         eligible, _ = filter_plans_by_regime(raw_plans, regime, snap, min_rr)
         chosen = _select_deterministic_plan(eligible)
         if chosen is None:
             continue
-        sim = series.simulate_plan(chosen[1])
+        sim = series.simulate_plan(chosen[1], min_rr=min_rr)
         if sim is None:
             continue
         next_free = sim["exit_time"]
@@ -365,7 +358,7 @@ async def replay_symbol_with_llm(
 
             accepted_sim = None
             if final["direction"] != "NO TRADE" and final.get("plan_id") in eligible:
-                accepted_sim = series.simulate_plan(eligible[final["plan_id"]])
+                accepted_sim = series.simulate_plan(eligible[final["plan_id"]], min_rr=min_rr)
                 if accepted_sim is not None:
                     llm_trades.append(accepted_sim)
 

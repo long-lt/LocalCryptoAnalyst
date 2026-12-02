@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import time
 from collections import OrderedDict
@@ -150,14 +149,16 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 if worker is not None:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
-                await state.live_monitor.stop()
-                if live_task is not None:
-                    live_task.cancel()
-                    await asyncio.gather(live_task, return_exceptions=True)
-                for task in list(state.job_tasks):
-                    task.cancel()
-                if state.job_tasks:
-                    await asyncio.gather(*state.job_tasks, return_exceptions=True)
+                try:
+                    await state.live_monitor.stop()
+                finally:
+                    if live_task is not None:
+                        live_task.cancel()
+                        await asyncio.gather(live_task, return_exceptions=True)
+                    for task in list(state.job_tasks):
+                        task.cancel()
+                    if state.job_tasks:
+                        await asyncio.gather(*state.job_tasks, return_exceptions=True)
 
     app = FastAPI(title="Local Crypto Analyst", version="0.3.0", lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
@@ -395,8 +396,8 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             snap = await state.market.snapshot(symbol)
         except DataError as exc:
             raise HTTPException(502, str(exc)) from exc
-        raw_plans = plans(snap, current.min_rr)
         regime_state = detect_regime(snap)
+        raw_plans = plans(snap, current.min_rr, regime_state["regime"])
         eligible, notes = filter_plans_by_regime(raw_plans, regime_state, snap, current.min_rr)
         return {
             "symbol": snap["symbol"],
@@ -415,7 +416,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.get("/api/risk/status")
     async def risk_status():
-        open_positions, _ = await state.trader.sync_positions(settings=settings())
+        open_positions = await state.trader.value_open_positions()
         now = time.time_ns() // 1_000_000
         return evaluate_circuit_breaker(state.store.trader_account(), open_positions,
                                         closed_stats=state.store.closed_stats(now), now_ms=now)
@@ -424,7 +425,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     async def live_monitor_health():
         stats = state.live_monitor.public_stats()
         return {
-            "ok": True,
+            "ok": stats["csv_error"] is None,
             "market_connected": stats["market_connected"],
             "symbols_count": stats["symbols_count"],
             "stats": stats,
@@ -459,15 +460,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     @app.websocket("/ws/live-monitor")
     async def live_monitor_ws(websocket: WebSocket):
         await websocket.accept()
-        state.live_monitor.clients.add(websocket)
-        try:
-            await websocket.send_text(json.dumps(state.live_monitor.snapshot(), separators=(",", ":")))
-            while True:
-                await websocket.receive_text()
-        except (WebSocketDisconnect, Exception):
-            pass
-        finally:
-            state.live_monitor.clients.discard(websocket)
+        await state.live_monitor.serve_client(websocket)
 
     @app.get("/api/market/{symbol}")
     async def market(symbol: str):
@@ -640,7 +633,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.get("/api/trader")
     async def get_trader():
-        return await state.trader.state(settings())
+        return await state.trader.state(max_age=0.75)
 
     @app.get("/api/trader/backup")
     async def download_trader_backup():
@@ -666,6 +659,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             raise HTTPException(422, "Tệp sao lưu Trader không hợp lệ hoặc sai phiên bản") from exc
         if not preview:
             state.store.restore_trader(backup)
+            state.trader.invalidate_cache()
         return backup.summary()
 
     @app.websocket("/api/trader/ws")
@@ -678,7 +672,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         await websocket.accept()
         try:
             while True:
-                payload = await state.trader.state(settings())
+                payload = await state.trader.state(max_age=0.75)
                 await websocket.send_json(payload)
                 try:
                     await asyncio.wait_for(websocket.receive_text(), timeout=1.0)
@@ -696,7 +690,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             await state.trader.configure(body, settings=current)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        return await state.trader.state(current)
+        return await state.trader.state()
 
     @app.post("/api/trader/open/{analysis_id}")
     async def open_trader_position(analysis_id: str):
@@ -706,7 +700,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             raise HTTPException(422, str(exc)) from exc
         if pos is None:
             raise HTTPException(409, "Tín hiệu đã được dùng hoặc tài khoản vừa thay đổi")
-        return {"position": pos, "state": await state.trader.state(settings())}
+        return {"position": pos, "state": await state.trader.state()}
 
     @app.post("/api/trader/close/{pos_id}")
     async def close_trader_position(pos_id: str):
@@ -714,7 +708,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             closed = await state.trader.close_position(pos_id, reason="MANUAL", settings=settings())
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        return {"position": closed, "state": await state.trader.state(settings())}
+        return {"position": closed, "state": await state.trader.state()}
 
     @app.put("/api/settings")
     async def update_settings(body: SettingsRequest):
