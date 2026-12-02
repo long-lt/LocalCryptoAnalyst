@@ -263,9 +263,11 @@ def replay_symbol(
                     filtered_trades.append(sim_f)
                     next_free_filt = sim_f["exit_time"]
 
+    window_days = round((eval_times[-1] - eval_times[0]) / 86_400_000, 1) if len(eval_times) >= 2 else 0.0
     return {
         "symbol": symbol,
         "evaluated_timestamps": len(eval_times),
+        "window_days": window_days,
         "strategy_baseline": trading_metrics(baseline_trades),
         "with_forecast_filter": trading_metrics(filtered_trades) if forecast_map is not None else None,
     }
@@ -395,6 +397,7 @@ def main() -> None:
     parser.add_argument("--timeframe", choices=("1h", "4h"), default="4h")
     parser.add_argument("--horizon", type=int, default=4)
     parser.add_argument("--min-rr", type=float, default=1.5)
+    parser.add_argument("--max-evals", type=int, default=200, help="Max evaluation timestamps (0 = full history)")
     parser.add_argument("--with-llm", action="store_true", help="Run A/B comparison with real Ollama Analyst -> Critic")
     parser.add_argument("--llm-model", default="qwen3.5:4b")
     parser.add_argument("--llm-max-setups", type=int, default=10)
@@ -453,13 +456,18 @@ def main() -> None:
             forecast_map=forecast_by_symbol.get(sym),
             min_rr=args.min_rr,
             step_hours=step_hours,
+            max_evals=args.max_evals,
         )
         out_rows.append(res)
         b = res["strategy_baseline"]
         f = res["with_forecast_filter"]
+        ci = b["win_rate_ci95"]
+        ex = b["exit_reasons"]
         print(
-            f"[Replay {sym} {args.timeframe}] Base: trades={b['trades']} WR={b['win_rate']*100:.1f}% "
-            f"Net={b['net_pnl_pct']:+.2f}% PF={b['profit_factor']} DD={b['max_drawdown_pct']:.2f}%"
+            f"[Replay {sym} {args.timeframe} · {res['evaluated_timestamps']} bars ({res['window_days']}d)] "
+            f"Base: trades={b['trades']} WR={b['win_rate']*100:.1f}% (CI95 {ci[0]*100:.1f}-{ci[1]*100:.1f}%) "
+            f"Net={b['net_pnl_pct']:+.2f}% PF={b['profit_factor']} Payoff={b['payoff_ratio']} DD={b['max_drawdown_pct']:.2f}% "
+            f"Exits(TP/SL/TO)={ex['take_profit']}/{ex['stop_loss']}/{ex['timeout']}"
             + (
                 f" | +{args.filter_model}: trades={f['trades']} WR={f['win_rate']*100:.1f}% "
                 f"Net={f['net_pnl_pct']:+.2f}% PF={f['profit_factor']} DD={f['max_drawdown_pct']:.2f}% Brier={f['brier_score']}"

@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import __version__
 from .model_setup import catalog, hardware, installed_details, installed_models, recommendations
 from .regime import detect_regime, filter_plans_by_regime
 from .risk import evaluate_circuit_breaker
@@ -160,7 +161,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                     if state.job_tasks:
                         await asyncio.gather(*state.job_tasks, return_exceptions=True)
 
-    app = FastAPI(title="Local Crypto Analyst", version="0.3.0", lifespan=lifespan)
+    app = FastAPI(title="Local Crypto Analyst", version=__version__, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "[::1]", "testserver"])
 
     @app.middleware("http")
@@ -457,8 +458,16 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             raise HTTPException(404, "Không tìm thấy file CSV yêu cầu.")
         return FileResponse(path, filename=path.name, media_type="text/csv")
 
+    def _valid_ws_origin(websocket: WebSocket) -> bool:
+        scheme = "https" if websocket.url.scheme == "wss" else "http"
+        expected = f"{scheme}://{websocket.headers.get('host', '')}"
+        return websocket.headers.getlist("origin") == [expected]
+
     @app.websocket("/ws/live-monitor")
     async def live_monitor_ws(websocket: WebSocket):
+        if not _valid_ws_origin(websocket):
+            await websocket.close(code=1008)
+            return
         await websocket.accept()
         await state.live_monitor.serve_client(websocket)
 
@@ -664,9 +673,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.websocket("/api/trader/ws")
     async def trader_websocket(websocket: WebSocket):
-        scheme = "https" if websocket.url.scheme == "wss" else "http"
-        expected = f"{scheme}://{websocket.headers.get('host', '')}"
-        if websocket.headers.getlist("origin") != [expected]:
+        if not _valid_ws_origin(websocket):
             await websocket.close(code=1008)
             return
         await websocket.accept()

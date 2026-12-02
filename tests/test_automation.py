@@ -85,7 +85,10 @@ def test_trade_notifications_follow_actual_paper_fills(tmp_path):
     async def exercise():
         settings = Settings(db=tmp_path / "wallet.db", telegram_token="1:test", telegram_chat_id="42")
         store = Store(settings.db)
-        analysis_id = store.save("analysis", "BTCUSDT", {"decision": _trade_signal()})
+        analysis_id = store.save("analysis", "BTCUSDT", {
+            "regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0},
+            "decision": _trade_signal(),
+        })
         quotes = _TradeBinance(prices=(100, 107))
         delivered = []
         def upstream(request):

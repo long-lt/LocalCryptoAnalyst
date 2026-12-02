@@ -375,6 +375,7 @@ def test_trader_opens_from_analysis_and_auto_triggers_tp(tmp_path):
     store = Store(tmp_path / "trader.sqlite3")
     analysis_id = store.save("analysis", "BTCUSDT", {
         "symbol": "BTCUSDT",
+        "regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0},
         "snapshot": {"timeframes": {"15m": {"indicators": {"close": 100.0, "atr14": 1.0}}}},
         "decision": _trade_signal(),
     })
@@ -441,6 +442,7 @@ def test_auto_trade_checks_reward_and_risk_from_prices(tmp_path):
     binance = _TradeBinance(close=99, prices=(99.9, 100))
     trader = Trader(binance, store, live_quotes=binance)
     threshold = store.save("analysis", "ETHUSDT", {
+        "regime": {"regime": "TRENDING_DOWN", "risk_multiplier": 1.0},
         "decision": _trade_signal("SHORT", target=97),
     })
     # The valid fill for a short can move away from the trigger and make reward/risk worse.
@@ -496,8 +498,14 @@ def test_pending_orders_open_once_and_record_actual_fill(tmp_path):
     store = Store(settings.db)
     confirmation = (time.time_ns() // 1_000_000) // 900_000 * 900_000
     decision = _trade_signal(kind="retest", confirmation=confirmation)
-    signal = store.save("analysis", "BTCUSDT", {"decision": decision})
-    store.save("analysis", "BTCUSDT", {"decision": _trade_signal(confirmation=confirmation + 900_000)})
+    signal = store.save("analysis", "BTCUSDT", {
+        "regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0},
+        "decision": decision,
+    })
+    store.save("analysis", "BTCUSDT", {
+        "regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0},
+        "decision": _trade_signal(confirmation=confirmation + 900_000),
+    })
     binance = _TradeBinance(now=confirmation + 1, prices=(100.5,))
     trader = Trader(binance, store, live_quotes=binance)
 

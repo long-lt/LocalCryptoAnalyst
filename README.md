@@ -11,7 +11,7 @@
 1. **Python Core giữ toàn quyền kiểm soát số học & rủi ro:**
    - Tự tính toàn bộ chỉ báo kỹ thuật (`EMA`, `RSI`, `MACD`, `ATR`, `Support/Resistance`), cấu trúc thị trường (`Swing`, `BOS`, `CHoCH`, `Sweep`), dữ liệu Futures (`Funding`, `OI`, `Taker Buy`, `Order Book`) và lọc chế độ thị trường (`TRENDING_UP`, `TRENDING_DOWN`, `RANGE`, `HIGH_VOLATILITY`, `DISLOCATED`) trong [lca/regime.py](lca/regime.py).
    - Mọi mức **Entry / SL / TP / R:R** đều do [lca/decision.py](lca/decision.py) tính toán xác định (`breakout`, `retest`, `pullback`) — **LLM tuyệt đối không được tự bịa giá hay vượt qua Decision Gate**.
-   - **Bộ lọc tối ưu đã kiểm chứng out-of-sample (70/30):** chặn hoàn toàn `pullback` trong `RANGE`, chặn `pullback` ngược xu hướng `4H` trong `HIGH_VOLATILITY`, yêu cầu đồng thuận xu hướng `1H` + lọc chống mua/bán đuổi theo `RSI15m`, và đặt SL chống nhiễu `1.5×ATR14(1H)` (R/R ≥ 2.0).
+   - **Bộ lọc theo chế độ thị trường (Python Core):** chặn hoàn toàn `pullback` trong `RANGE`, chặn `pullback` ngược xu hướng `4H` trong `HIGH_VOLATILITY`, yêu cầu đồng thuận xu hướng `1H` + lọc chống mua/bán đuổi theo `RSI15m`, và đặt SL chống nhiễu `1.5×ATR14(1H)` (R/R ≥ 2.0).
 2. **Hội đồng LLM 3 vai chạy tuần tự (100% Tiếng Anh cho hiệu suất tối đa):**
    - `Analyst` → `Critic (Reviewer)` → `Synthesizer` dùng prompt `agents-2.0.0-en` trong [lca/agents.py](lca/agents.py) với Pydantic schema nghiêm ngặt (`extra="forbid"`).
    - Mặc định `ollama_think=False` (`Thinking OFF`) cho tốc độ ổn định và vừa chu kỳ Monitor 4 phút.
@@ -22,30 +22,43 @@
 
 ---
 
-## Kết quả kiểm chứng thực tế (Historical Decision Replay · 4H)
+## Kết quả mô phỏng lịch sử (Historical Decision Replay · 4H)
 
-Mô phỏng trên dữ liệu lịch sử thật Binance Futures (`data/calibration-2026-12-01`), khớp lệnh bảo thủ trên nến 15m (SL ưu tiên trước TP nếu chạm cùng nến), trừ đủ phí taker 2 chiều (`8 bps`), slippage (`4 bps`) và funding thật. Mỗi mã được đánh giá tại 200 mốc 4H. Replay và Paper Trader dùng cùng sàn R/R khi chọn TP và kiểm tra lại tại giá khớp. Ngưỡng sàn là 1,5 ở điều kiện thông thường và 1,8 trong `HIGH_VOLATILITY`. Cấu hình R/R cao hơn được ưu tiên. Replay dùng giá khớp sau trượt giá, còn Paper Trader dùng mark price quan sát được.
+Mô phỏng trên dữ liệu lịch sử thật Binance Futures (`data/calibration-2026-12-01`, Python Core chỉ dùng dữ liệu đã đóng, chưa gồm lớp LLM), khớp lệnh bảo thủ trên nến 15m (SL ưu tiên trước TP nếu chạm cùng nến), trừ đủ phí taker 2 chiều (`8 bps`), slippage (`4 bps`) và funding thật. Replay và Paper Trader dùng chung quy tắc xác nhận nến 15m, cùng chuẩn `bias` từ `structure.py`, và cùng sàn R/R tại giá khớp (`1,5` ở điều kiện thường, `1,8` trong `HIGH_VOLATILITY`).
 
-**Giả định riêng của replay:** nếu chưa chạm SL hoặc TP sau 48 nến 15 phút (12 giờ), mô phỏng đóng vị thế ở giá đóng nến cuối có tính trượt giá. Paper Trader tiếp tục theo dõi SL/TP cho đến khi vị thế đóng, kể cả sau 12 giờ.
+**Giả định riêng & giới hạn cần lưu ý:**
+- Nếu chưa chạm SL hoặc TP sau 48 nến 15 phút (12 giờ), mô phỏng đóng vị thế ở giá đóng nến cuối có tính trượt giá (`TO`). Paper Trader tiếp tục theo dõi SL/TP cho đến khi vị thế đóng.
+- Kết quả dưới đây là mô phỏng trên tập lịch sử cố định (chưa có chia walk-forward out-of-sample tự động trên toàn bộ bộ luật hiện tại) và **chưa chứng minh lợi ích định lượng của lớp LLM**.
 
-| Symbol | Số lệnh | Win Rate | Net PnL (sau phí + funding) | Profit Factor | Max Drawdown |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **BTCUSDT** | 26 | 50.0% | **+7.96%** | `1.757` | 2.84% |
-| **ETHUSDT** | 30 | 60.0% | **+14.51%** | `2.042` | 5.20% |
-| **SOLUSDT** | 28 | 46.4% | **+8.21%** | `1.467` | 3.65% |
-| **BNBUSDT** | 30 | 43.3% | **+3.39%** | `1.209` | 4.33% |
+### Toàn bộ lịch sử có sẵn (1.268 mốc 4H · 211,2 ngày · 545 lệnh)
 
-*(Chi tiết benchmark TSFM & Replay xem tại [research/tsfm_bench/README.md](research/tsfm_bench/README.md).)*
+| Symbol | Số lệnh | Win Rate (Wilson CI 95%) | Net PnL | Profit Factor | Payoff | Max DD | Thoát lệnh (TP / SL / TO) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **BTCUSDT** | 133 | 39.9% *(31.9–48.3%)* | **-3.39%** | `0.962` | `1.452` | 25.32% | 20 / 61 / 52 |
+| **ETHUSDT** | 153 | 42.5% *(34.9–50.4%)* | **+10.55%** | `1.136` | `1.538` | 20.79% | 24 / 66 / 63 |
+| **SOLUSDT** | 123 | 40.6% *(32.4–49.5%)* | **+13.14%** | `1.165` | `1.701` | 16.17% | 21 / 54 / 48 |
+| **BNBUSDT** | 136 | 33.1% *(25.7–41.4%)* | **-18.60%** | `0.765` | `1.547` | 24.34% | 22 / 76 / 38 |
+
+### Cửa sổ gần nhất (200 mốc 4H · 33,2 ngày · 117 lệnh — mẫu nhỏ, CI rộng)
+
+| Symbol | Số lệnh | Win Rate (Wilson CI 95%) | Net PnL | Profit Factor | Payoff | Max DD | Thoát lệnh (TP / SL / TO) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **BTCUSDT** | 27 | 51.8% *(34.0–69.3%)* | **+7.87%** | `1.735` | `1.611` | 2.92% | 5 / 7 / 15 |
+| **ETHUSDT** | 30 | 63.3% *(45.5–78.1%)* | **+14.64%** | `2.053` | `1.188` | 5.20% | 6 / 7 / 17 |
+| **SOLUSDT** | 30 | 43.3% *(27.4–60.8%)* | **+4.91%** | `1.255` | `1.642` | 5.27% | 5 / 11 / 14 |
+| **BNBUSDT** | 30 | 43.3% *(27.4–60.8%)* | **+3.39%** | `1.209` | `1.581` | 4.33% | 7 / 15 / 8 |
+
+*(Chi tiết benchmark TSFM & Replay xem tại [research/tsfm_bench/README.md](research/tsfm_bench/README.md). Chạy lại toàn bộ lịch sử bằng `--max-evals 0`.)*
 
 ---
 
 ## Khuyến nghị cấu hình GPU & Model Ollama
 
-| Phần cứng | Model Ollama khuyến nghị | Cấu hình | Ghi chú thực tế |
+| Phần cứng | Model Ollama khuyến nghị | Cấu hình | Trạng thái & ghi chú |
 | :--- | :--- | :--- | :--- |
-| **RTX 3060 12GB** | `qwen3.5:9b` | `Q4_K_M`, `num_ctx=8192`, `think=OFF` | Phù hợp chạy đầy đủ 3 vai `Analyst → Critic → Synthesizer`. |
-| **RTX 4060 8GB** | `qwen3.5:4b` | `Q4_K_M`, `num_ctx=8192`, `think=OFF` | ~4.7–4.9 GiB VRAM thực tế, ổn định và nhanh cho Monitor. |
-| **MacBook Apple Silicon 16GB** | `qwen3.5:4b` (Monitor) / `qwen3.5:9b` (thủ công) | `Q4_K_M`, `think=OFF` | Đo thực tế trên M3 16GB: p50 `15.3s`/lượt, `4.88 GiB` VRAM. |
+| **RTX 3060 12GB** | `qwen3.5:9b` | `Q4_K_M`, `num_ctx=8192`, `think=OFF` | *Ước lượng — chưa đo thực tế trên Windows.* |
+| **RTX 4060 8GB** | `qwen3.5:4b` | `Q4_K_M`, `num_ctx=8192`, `think=OFF` | *Ước lượng (~4.7–4.9 GiB VRAM) — chưa đo thực tế trên Windows.* |
+| **MacBook Apple Silicon 16GB** | `qwen3.5:4b` (Monitor) / `qwen3.5:9b` (thủ công) | `Q4_K_M`, `think=OFF` | **Đã đo thực tế** trên M3 16GB: p50 `15.3s`/lượt, `4.88 GiB` VRAM. |
 
 ---
 

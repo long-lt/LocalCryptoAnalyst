@@ -47,6 +47,18 @@ def evaluate_forecasts(
     }
 
 
+def wilson_ci(wins: int, n: int, z: float = 1.959963984540054) -> list[float]:
+    """95% Wilson score interval for a binomial proportion."""
+    if n <= 0:
+        return [0.0, 0.0]
+    p = wins / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
+    return [round(max(0.0, center - half), 4), round(min(1.0, center + half), 4)]
+
+
 def trading_metrics(trades: list[dict]) -> dict:
     """Compute post-cost strategy metrics from simulated trade records."""
     n = len(trades)
@@ -54,10 +66,13 @@ def trading_metrics(trades: list[dict]) -> dict:
         return {
             "trades": 0,
             "win_rate": 0.0,
+            "win_rate_ci95": [0.0, 0.0],
             "net_pnl_pct": 0.0,
             "profit_factor": 0.0,
+            "payoff_ratio": 0.0,
             "max_drawdown_pct": 0.0,
             "avg_return_pct": 0.0,
+            "exit_reasons": {"take_profit": 0, "stop_loss": 0, "timeout": 0},
             "brier_score": None,
         }
     rets = [float(t["net_return"]) for t in trades]
@@ -76,6 +91,13 @@ def trading_metrics(trades: list[dict]) -> dict:
     gross_win = sum(wins)
     gross_loss = sum(losses)
     pf = (gross_win / gross_loss) if gross_loss > 0 else (math.inf if gross_win > 0 else 0.0)
+    avg_win = (gross_win / len(wins)) if wins else 0.0
+    avg_loss = (gross_loss / len(losses)) if losses else 0.0
+    payoff = (avg_win / avg_loss) if avg_loss > 0 else (math.inf if avg_win > 0 else 0.0)
+    exit_counts = {"take_profit": 0, "stop_loss": 0, "timeout": 0}
+    for t in trades:
+        reason = t.get("exit_reason") or "timeout"
+        exit_counts[reason] = exit_counts.get(reason, 0) + 1
     brier_items = [
         (float(t["pred_prob"]) - (1.0 if t["net_return"] > 0 else 0.0)) ** 2
         for t in trades
@@ -84,9 +106,12 @@ def trading_metrics(trades: list[dict]) -> dict:
     return {
         "trades": n,
         "win_rate": round(len(wins) / n, 4),
+        "win_rate_ci95": wilson_ci(len(wins), n),
         "net_pnl_pct": round((equity - 1.0) * 100.0, 3),
         "profit_factor": round(pf, 3) if math.isfinite(pf) else "inf",
+        "payoff_ratio": round(payoff, 3) if math.isfinite(payoff) else "inf",
         "max_drawdown_pct": round(max_dd * 100.0, 3),
         "avg_return_pct": round((sum(rets) / n) * 100.0, 4),
+        "exit_reasons": exit_counts,
         "brier_score": round(sum(brier_items) / len(brier_items), 5) if brier_items else None,
     }

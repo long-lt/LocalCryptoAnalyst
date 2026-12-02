@@ -186,10 +186,11 @@ def evaluate_trade_intent(
     closed_positions = list(closed_positions or [])
     reasons = []
 
-    # Gate 1: Regime Gate
-    regime_state = (payload or {}).get("regime") or {}
-    regime_name = regime_state.get("regime") or "UNKNOWN"
-    if regime_name in ("DISLOCATED", "UNKNOWN") and regime_state:
+    # Gate 1: Regime Gate (fail-closed when regime metadata is missing, DISLOCATED, or UNKNOWN)
+    regime_state = (payload or {}).get("regime")
+    regime_name = regime_state.get("regime") if isinstance(regime_state, dict) else None
+    if not regime_name or regime_name in ("DISLOCATED", "UNKNOWN"):
+        regime_name = regime_name or "UNKNOWN"
         reasons.append(f"Regime Gate chặn: thị trường ở trạng thái {regime_name}")
 
     # Gate 2: Circuit Breaker Gate
@@ -276,7 +277,8 @@ def evaluate_trade_intent(
         reasons.append("Vốn khả dụng không đủ để mở lệnh mới")
         return {"approved": False, "reasons": reasons, "circuit_breaker": cb}
 
-    risk_amount = cash * (risk_pct / Decimal("100"))
+    sizing_base = equity if equity > 0 else cash
+    risk_amount = sizing_base * (risk_pct / Decimal("100"))
     qty_by_risk = risk_amount / stop_distance
     # Giới hạn ký quỹ mỗi vị thế tối đa 33% equity (hoặc cash còn lại) để không chiếm toàn bộ ví cho 1 mã khi SL hẹp
     per_pos_margin_cap = min(cash, (equity * Decimal("0.33")) if equity > 0 else cash)

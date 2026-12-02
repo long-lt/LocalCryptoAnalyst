@@ -1,5 +1,9 @@
 METHOD_VERSION = "structure-1.1.0"
 
+BIAS_UPTREND = "UPTREND"
+BIAS_DOWNTREND = "DOWNTREND"
+BIAS_RANGE = "RANGE"
+
 
 def structure(candles, width=2):
     """A pivot becomes usable after width right-hand candles have closed."""
@@ -39,7 +43,7 @@ def structure(candles, width=2):
                                          "confirmed_at": candle.end + 1, "label": label + side[0].upper()})
     highs, lows = pivots["high"], pivots["low"]
     labels = [items[-1]["label"] for items in (highs, lows) if items]
-    bias = "UPTREND" if labels == ["HH", "HL"] else "DOWNTREND" if labels == ["LH", "LL"] else "RANGE"
+    bias = BIAS_UPTREND if labels == ["HH", "HL"] else BIAS_DOWNTREND if labels == ["LH", "LL"] else BIAS_RANGE
     temporary = []
     for i in range(max(width, len(candles) - width), len(candles)):
         window = candles[i - width:]

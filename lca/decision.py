@@ -3,7 +3,7 @@ from math import isfinite
 
 from .binance import INTERVALS
 
-METHOD_VERSION = "decision-1.0.0"
+METHOD_VERSION = "decision-1.1.0"
 
 
 MIN_AUTO_TRADE_RR = 1.5

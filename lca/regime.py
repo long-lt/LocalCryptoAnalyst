@@ -11,9 +11,20 @@ from statistics import fmean, pstdev
 
 from .decision import minimum_fill_rr
 from .indicators import exponential
+from .structure import BIAS_DOWNTREND, BIAS_RANGE, BIAS_UPTREND
 
-REGIME_VERSION = "regime-1.0.0"
+REGIME_VERSION = "regime-1.1.0"
 REGIMES = ("TRENDING_UP", "TRENDING_DOWN", "RANGE", "HIGH_VOLATILITY", "DISLOCATED", "UNKNOWN")
+
+
+def normalize_structure_bias(value: str | None) -> str:
+    """Map structure.py bias vocabulary (and legacy aliases) to canonical UPTREND/DOWNTREND/RANGE."""
+    token = (value or "").strip().upper()
+    if token in (BIAS_UPTREND, "BULLISH"):
+        return BIAS_UPTREND
+    if token in (BIAS_DOWNTREND, "BEARISH"):
+        return BIAS_DOWNTREND
+    return BIAS_RANGE
 
 
 def _adx14(candles, period=14):
@@ -150,13 +161,13 @@ def detect_regime(snapshot: dict) -> dict:
     hurst = _hurst_exponent(c1h or c15)
 
     trends = {tf: (frames.get(tf) or {}).get("indicators", {}).get("trend", "MIXED") for tf in ("1d", "4h", "1h", "15m")}
-    biases = {tf: ((frames.get(tf) or {}).get("structure") or {}).get("bias", "NEUTRAL") for tf in ("1d", "4h", "1h", "15m")}
+    biases = {tf: normalize_structure_bias(((frames.get(tf) or {}).get("structure") or {}).get("bias")) for tf in ("1d", "4h", "1h", "15m")}
     weights = {"1d": 3, "4h": 3, "1h": 2, "15m": 1}
     bull_score = sum(w for tf, w in weights.items() if trends[tf] == "BULLISH") + sum(
-        1 for tf in ("4h", "1h") if biases[tf] == "BULLISH"
+        1 for tf in ("4h", "1h") if biases[tf] == BIAS_UPTREND
     )
     bear_score = sum(w for tf, w in weights.items() if trends[tf] == "BEARISH") + sum(
-        1 for tf in ("4h", "1h") if biases[tf] == "BEARISH"
+        1 for tf in ("4h", "1h") if biases[tf] == BIAS_DOWNTREND
     )
 
     futures = snapshot.get("futures") or {}
@@ -249,8 +260,8 @@ def filter_plans_by_regime(proposals: dict, regime_state: dict, market: dict, mi
     frames = (market or {}).get("timeframes") or {}
     t4h = ((frames.get("4h") or {}).get("indicators") or {}).get("trend")
     t1h = ((frames.get("1h") or {}).get("indicators") or {}).get("trend")
-    b4h = ((frames.get("4h") or {}).get("structure") or {}).get("bias")
-    b1h = ((frames.get("1h") or {}).get("structure") or {}).get("bias")
+    b4h = normalize_structure_bias(((frames.get("4h") or {}).get("structure") or {}).get("bias"))
+    b1h = normalize_structure_bias(((frames.get("1h") or {}).get("structure") or {}).get("bias"))
 
     if regime in ("DISLOCATED", "UNKNOWN") or not regime_state.get("tradable", False):
         return {}, [f"Regime {regime} blocks new entries"]
@@ -263,11 +274,11 @@ def filter_plans_by_regime(proposals: dict, regime_state: dict, market: dict, mi
         rr = float(plan.get("risk_reward") or 0.0)
 
         if regime == "TRENDING_UP" and direction == "SHORT":
-            if not (t1h == "BEARISH" and b1h == "BEARISH" and (t4h == "BEARISH" or b4h == "BEARISH")):
+            if not (t1h == "BEARISH" and b1h == BIAS_DOWNTREND and (t4h == "BEARISH" or b4h == BIAS_DOWNTREND)):
                 notes.append(f"Dropped {pid}: counter-trend in TRENDING_UP without 4H/1H bearish reversal")
                 continue
         elif regime == "TRENDING_DOWN" and direction == "LONG":
-            if not (t1h == "BULLISH" and b1h == "BULLISH" and (t4h == "BULLISH" or b4h == "BULLISH")):
+            if not (t1h == "BULLISH" and b1h == BIAS_UPTREND and (t4h == "BULLISH" or b4h == BIAS_UPTREND)):
                 notes.append(f"Dropped {pid}: counter-trend in TRENDING_DOWN without 4H/1H bullish reversal")
                 continue
         elif regime == "RANGE" and kind == "pullback":

@@ -139,3 +139,84 @@ def test_range_blocks_pullback_and_high_volatility_blocks_counter_trend_pullback
     hv_regime = {"regime": "HIGH_VOLATILITY", "tradable": True, "risk_multiplier": 0.5, "metrics": {}}
     eligible_hv, _ = filter_plans_by_regime(raw_plans, hv_regime, hv_snap, 1.5)
     assert list(eligible_hv) == ["long-pullback"]
+
+
+def _zigzag_candles(up=True):
+    from lca.indicators import Candle
+
+    # Build clear HH/HL (or LH/LL) pivot sequence so structure() produces real UPTREND/DOWNTREND bias.
+    pattern = [100, 102, 106, 103, 101, 104, 110, 107, 105, 108, 114, 111, 109, 112, 116]
+    if not up:
+        pattern = [220 - p for p in pattern]
+    candles = []
+    for i, c in enumerate(pattern):
+        candles.append(Candle(
+            start=i * 3_600_000,
+            end=(i + 1) * 3_600_000 - 1,
+            open=float(c),
+            high=float(c + 0.5),
+            low=float(c - 0.5),
+            close=float(c),
+            volume=1000.0,
+            taker_buy=500.0,
+        ))
+    return candles
+
+
+def test_regime_uses_real_structure_output_bias_and_reversal_exception():
+    from lca.structure import BIAS_DOWNTREND, BIAS_UPTREND, structure
+
+    up_struct = structure(_zigzag_candles(up=True))
+    down_struct = structure(_zigzag_candles(up=False))
+    assert up_struct["bias"] == BIAS_UPTREND
+    assert down_struct["bias"] == BIAS_DOWNTREND
+
+    # Real UPTREND bias on 4h & 1h must contribute +2 to bull_score (3+3+2+1 + 2 = 11)
+    snap = _make_snapshot(trend="BULLISH", bias="RANGE", atr_pct=0.006, step=0.6)
+    snap["timeframes"]["4h"] = {**snap["timeframes"]["4h"], "structure": up_struct}
+    snap["timeframes"]["1h"] = {**snap["timeframes"]["1h"], "structure": up_struct}
+    reg = detect_regime(snap)
+    assert reg["regime"] == "TRENDING_UP"
+    assert reg["metrics"]["bull_score"] == 11
+
+    # Counter-trend SHORT in TRENDING_UP must be allowed when 1h+4h show real BEARISH/DOWNTREND reversal
+    rev_snap = _make_snapshot(trend="BULLISH", bias="RANGE", atr_pct=0.006, step=0.6)
+    rev_snap["timeframes"]["1h"] = {
+        **rev_snap["timeframes"]["1h"],
+        "indicators": {**rev_snap["timeframes"]["1h"]["indicators"], "trend": "BEARISH"},
+        "structure": down_struct,
+    }
+    rev_snap["timeframes"]["4h"] = {
+        **rev_snap["timeframes"]["4h"],
+        "structure": down_struct,
+    }
+    raw_plans = {
+        "short-breakout": {"direction": "SHORT", "trigger_kind": "breakout", "risk_reward": 2.2, "entry": 98, "stop": 100, "target": 93.6},
+    }
+    eligible, _ = filter_plans_by_regime(raw_plans, {"regime": "TRENDING_UP", "tradable": True, "risk_multiplier": 1.0}, rev_snap, 1.5)
+    assert list(eligible) == ["short-breakout"]
+
+
+def test_risk_engine_fails_closed_when_regime_missing_and_sizes_from_equity():
+    account = {"cash": 700.0, "fee_bps": 5.0, "risk_profile": "balanced", "max_risk_pct": 1.5, "max_leverage": 3.0}
+    decision = {"direction": "LONG", "entry": 100.0, "stop": 98.0, "target": 105.0, "risk_reward": 2.5, "confidence": "MEDIUM"}
+
+    # Missing regime must fail-closed
+    missing_regime = evaluate_trade_intent({}, decision, account)
+    assert missing_regime["approved"] is False
+    assert any("UNKNOWN" in r for r in missing_regime["reasons"])
+
+    # With an open position (margin=300, price_pnl=0 -> equity=1000, cash=700),
+    # 1.5% risk should size against equity (15.0 USDT) rather than shrinking to cash (10.5 USDT).
+    open_pos = [{
+        "symbol": "ETHUSDT", "entry": 2000.0, "stop": 1980.0, "quantity": 0.5,
+        "margin": 300.0, "unrealized_pnl": 0.0, "price_pnl": 0.0, "risk_amount": 10.0,
+    }]
+    payload = {
+        "regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0},
+        "snapshot": {"timeframes": {"15m": {"indicators": {"close": 100.0, "atr14": 0.8}}}},
+    }
+    verdict = evaluate_trade_intent(payload, decision, account, open_positions=open_pos)
+    assert verdict["approved"] is True
+    assert verdict["risk_pct"] == 1.5
+    assert verdict["risk_amount"] == 15.0
