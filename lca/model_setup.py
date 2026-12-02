@@ -20,7 +20,7 @@ CONTEXT_TOKENS = 8192  # matches num_ctx used by lca.agents for Ollama requests
 REGISTRY = "https://registry.ollama.ai/v2/library"
 MANIFEST_ACCEPT = "application/vnd.docker.distribution.manifest.v2+json"
 # Allowlist of model tags the advisor may suggest. Only names live here; sizes are fetched live.
-CANDIDATES = ("qwen3:1.7b", "qwen3:4b", "qwen3:8b", "qwen3:14b", "qwen3.5:4b",
+CANDIDATES = ("qwen3:1.7b", "qwen3:4b", "qwen3:8b", "qwen3:14b", "qwen3.5:4b", "qwen3.5:9b",
               "gemma3:4b", "gemma3:12b", "llama3.1:8b")
 OVERHEAD_GIB = 0.6        # runtime + compute graph allowance
 WEIGHT_FACTOR = 1.05      # loaded weights are slightly larger than the GGUF blob
@@ -86,9 +86,19 @@ def hardware():
             "disk_gib": round(shutil.disk_usage(storage).free / GIB, 1), "gpu": gpu}
 
 
+def is_hybrid_attention(model_info):
+    """Detect hybrid architectures (e.g. Qwen3.5 Gated DeltaNet + Attention) where standard KV math is inaccurate."""
+    if not isinstance(model_info, dict):
+        return False
+    return any(
+        ".ssm." in key or key.endswith(".full_attention_interval") or key.startswith("qwen35.")
+        for key in model_info
+    )
+
+
 def kv_cache_bytes(model_info, context=CONTEXT_TOKENS):
     """Exact f16 KV-cache size from GGUF metadata returned by Ollama /api/show, or None."""
-    if not isinstance(model_info, dict):
+    if not isinstance(model_info, dict) or is_hybrid_attention(model_info):
         return None
     def pick(suffix):
         for key, value in model_info.items():
@@ -187,11 +197,58 @@ async def installed_details(http, url, names, machine):
         if size is None:
             return {"model": name, "status": "unavailable", "parameter_size": details.get("parameter_size"),
                     "quantization": details.get("quantization_level")}
-        need = estimate_need(size, kv_cache_bytes(data.get("model_info")))
+        model_info = data.get("model_info")
+        need = estimate_need(size, kv_cache_bytes(model_info))
         return {"model": name, "status": "ok", "parameter_size": details.get("parameter_size"),
                 "quantization": details.get("quantization_level"), "size_gb": round(size / 1e9, 2),
+                "hybrid_attention": is_hybrid_attention(model_info),
                 "fit": classify(need["need_gib"], machine), **need}
     return list(await asyncio.gather(*(one(name) for name in names)))
+
+
+async def ollama_capabilities(http, url, name):
+    """Inspect model capabilities (including thinking support) via Ollama /api/show."""
+    try:
+        response = await http.post(url + "/api/show", json={"model": name}, timeout=10)
+        response.raise_for_status()
+        data = response.json()
+    except (httpx.HTTPError, ValueError, TypeError):
+        return {"status": "unavailable", "capabilities": [], "supports_thinking": None}
+    caps = data.get("capabilities") if isinstance(data.get("capabilities"), list) else []
+    details = data.get("details") or {}
+    return {
+        "status": "ok",
+        "capabilities": caps,
+        "supports_thinking": "thinking" in caps if caps else None,
+        "parameter_size": details.get("parameter_size"),
+        "quantization": details.get("quantization_level"),
+        "hybrid_attention": is_hybrid_attention(data.get("model_info")),
+    }
+
+
+async def ollama_runtime_vram(http, url, model_name=None):
+    """Read live loaded-model memory footprint from Ollama /api/ps and nvidia-smi when available."""
+    loaded = []
+    try:
+        response = await http.get(url + "/api/ps", timeout=5)
+        response.raise_for_status()
+        for item in response.json().get("models") or []:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name") or item.get("model")
+            if model_name and name != model_name:
+                continue
+            size = item.get("size")
+            size_vram = item.get("size_vram")
+            loaded.append({
+                "model": name,
+                "size_gib": round(size / GIB, 2) if isinstance(size, int) else None,
+                "vram_gib": round(size_vram / GIB, 2) if isinstance(size_vram, int) else None,
+                "context_length": item.get("context_length"),
+            })
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        loaded = []
+    return {"ollama_ps": loaded, "nvidia": _nvidia_gpu()}
 
 
 async def _blob_size(http, url, name):

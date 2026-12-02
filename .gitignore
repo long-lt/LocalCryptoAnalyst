@@ -1,4 +1,8 @@
 .venv/
+.venv*/
+research/tsfm_bench/.venv-tsfm/
+.serena/cache/
+.serena/project.local.yml
 .env
 .env.*
 !.env.example

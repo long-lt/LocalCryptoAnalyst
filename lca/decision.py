@@ -77,26 +77,43 @@ def plans(snapshot, minimum_rr):
 
     # Chiến lược Trend-Pullback / Continuation từ vùng giá hiện tại khi có ATR14 & EMA20
     ema20 = micro.get("ema20")
+    rsi15 = micro.get("rsi14")
+    ind_1h = (frames.get("1h") or {}).get("indicators") or {}
+    t1h = ind_1h.get("trend")
+    atr1h = ind_1h.get("atr14")
     if isinstance(atr14, (int, float)) and isfinite(atr14) and atr14 > 0 and isinstance(ema20, (int, float)) and isfinite(ema20):
         for direction, sign, stop_key, local_target_key in (
             ("LONG", 1, "15m.support", "15m.resistance"),
             ("SHORT", -1, "15m.resistance", "15m.support"),
         ):
+            # Yêu cầu đồng thuận xu hướng 1H và không mua/bán đuổi theo RSI15m
+            if t1h in ("BULLISH", "BEARISH", "MIXED"):
+                if (sign > 0 and t1h != "BULLISH") or (sign < 0 and t1h != "BEARISH"):
+                    continue
+            if isinstance(rsi15, (int, float)) and isfinite(rsi15):
+                if (sign > 0 and rsi15 > 65.0) or (sign < 0 and rsi15 < 35.0):
+                    continue
             struct_stop = levels.get(stop_key)
             if not isinstance(struct_stop, (int, float)) or not isfinite(struct_stop):
                 continue
             entry = round(float(price), 8)
-            stop = struct_stop
-            stop_logic = f"Mức cấu trúc {stop_key}"
-            stop_evidence = stop_key
-            atr_stop = round(entry - sign * (1.8 * atr14), 8)
-            if atr_stop > 0 and sign * (atr_stop - struct_stop) > 0 and sign * (entry - atr_stop) > 0:
-                stop = atr_stop
-                stop_logic = f"SL linh hoạt 1.8×ATR14 (chặt hơn {stop_key} {struct_stop:g})"
-                stop_evidence = "15m.indicators"
+            if isinstance(atr1h, (int, float)) and isfinite(atr1h) and atr1h > 0:
+                stop = round(entry - sign * (1.5 * atr1h), 8)
+                stop_logic = "SL chống nhiễu 1.5×ATR14(1H)"
+                stop_evidence = "1h.indicators"
+            else:
+                stop = struct_stop
+                stop_logic = f"Mức cấu trúc {stop_key}"
+                stop_evidence = stop_key
+                atr_stop = round(entry - sign * (1.8 * atr14), 8)
+                if atr_stop > 0 and sign * (atr_stop - struct_stop) > 0 and sign * (entry - atr_stop) > 0:
+                    stop = atr_stop
+                    stop_logic = f"SL linh hoạt 1.8×ATR14 (chặt hơn {stop_key} {struct_stop:g})"
+                    stop_evidence = "15m.indicators"
             risk = sign * (entry - stop)
-            if risk <= 0:
+            if stop <= 0 or risk <= 0:
                 continue
+            req_rr = max(float(minimum_rr), 2.0) if stop_evidence == "1h.indicators" else float(minimum_rr)
             candidates = sorted(
                 (sign * (value - entry), key, value)
                 for key, value in levels.items()
@@ -104,12 +121,19 @@ def plans(snapshot, minimum_rr):
             )
             chosen = next(
                 ((reward, target_key, target) for reward, target_key, target in candidates
-                 if isfinite(reward / risk) and (reward / risk) >= minimum_rr),
+                 if isfinite(reward / risk) and (reward / risk) >= req_rr),
                 None,
             )
-            if chosen is None:
+            if chosen is not None:
+                reward, target_key, target = chosen
+                target_logic = f"Mức cấu trúc gần nhất đạt R/R ({target_key})"
+            elif stop_evidence == "1h.indicators":
+                reward = risk * req_rr
+                target = round(entry + sign * reward, 8)
+                target_key = "1h.indicators"
+                target_logic = f"Mục tiêu {req_rr:g}R theo biên độ ATR14(1H)"
+            else:
                 continue
-            reward, target_key, target = chosen
             rr = reward / risk
             tol = round(0.35 * risk, 8)
             hold_level = round(entry - sign * tol, 8)
@@ -122,9 +146,9 @@ def plans(snapshot, minimum_rr):
                 "entry_condition": condition,
                 "invalidation": f"Giá live {'≤' if sign > 0 else '≥'} {stop:g} hoặc tín hiệu hết hạn.",
                 "stop_logic": stop_logic,
-                "target_logic": f"Mức cấu trúc gần nhất đạt R/R ({target_key})",
+                "target_logic": target_logic,
                 "risk": {"price_distance": risk, "fraction_of_entry": risk / entry},
-                "evidence": ["15m.indicators", stop_evidence, target_key],
+                "evidence": list(dict.fromkeys(["15m.indicators", stop_evidence, target_key])),
                 "confirmation_at": ready_at,
                 "expires_at": expires_at,
             }

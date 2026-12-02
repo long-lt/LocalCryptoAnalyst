@@ -1,0 +1,49 @@
+{
+  "filter_model": "ewma_t",
+  "results": [
+    {
+      "symbol": "BTCUSDT",
+      "evaluated_timestamps": 197,
+      "strategy_baseline": {
+        "trades": 144,
+        "win_rate": 0.3125,
+        "net_pnl_pct": -15.946,
+        "profit_factor": 0.666,
+        "max_drawdown_pct": 19.025,
+        "avg_return_pct": -0.1178,
+        "brier_score": null
+      },
+      "with_forecast_filter": {
+        "trades": 144,
+        "win_rate": 0.3125,
+        "net_pnl_pct": -15.946,
+        "profit_factor": 0.666,
+        "max_drawdown_pct": 19.025,
+        "avg_return_pct": -0.1178,
+        "brier_score": 0.23224
+      }
+    },
+    {
+      "symbol": "ETHUSDT",
+      "evaluated_timestamps": 197,
+      "strategy_baseline": {
+        "trades": 145,
+        "win_rate": 0.3586,
+        "net_pnl_pct": -10.331,
+        "profit_factor": 0.824,
+        "max_drawdown_pct": 17.904,
+        "avg_return_pct": -0.0711,
+        "brier_score": null
+      },
+      "with_forecast_filter": {
+        "trades": 145,
+        "win_rate": 0.3586,
+        "net_pnl_pct": -10.331,
+        "profit_factor": 0.824,
+        "max_drawdown_pct": 17.904,
+        "avg_return_pct": -0.0711,
+        "brier_score": 0.23737
+      }
+    }
+  ]
+}

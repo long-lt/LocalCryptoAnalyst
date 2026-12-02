@@ -4,7 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-crypto-analyst"
-version = "0.3.0"
+version = "0.4.0"
+description = "Local Binance USD-M Futures market analyst with deterministic regime/risk engine and local Ollama LLM critique."
+readme = "README.md"
+license = {text = "AGPL-3.0-or-later"}
 requires-python = ">=3.11,<3.15"
 dependencies = [
     "fastapi>=0.115,<1",

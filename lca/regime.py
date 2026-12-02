@@ -269,6 +269,9 @@ def filter_plans_by_regime(proposals: dict, regime_state: dict, market: dict, mi
             if not (t1h == "BULLISH" and b1h == "BULLISH" and (t4h == "BULLISH" or b4h == "BULLISH")):
                 notes.append(f"Loại {pid}: ngược xu hướng TRENDING_DOWN khi 4H/1H chưa đảo chiều tăng")
                 continue
+        elif regime == "RANGE" and kind == "pullback":
+            notes.append(f"Loại {pid}: chiến lược pullback thuận xu hướng không áp dụng trong RANGE")
+            continue
         elif regime == "RANGE" and kind == "breakout":
             adx = metrics.get("adx_1h")
             hurst = metrics.get("hurst_1h")
@@ -276,6 +279,9 @@ def filter_plans_by_regime(proposals: dict, regime_state: dict, market: dict, mi
                 notes.append(f"Loại {pid}: RANGE có ADX thấp ({adx:.1f}) dễ phá vỡ giả")
                 continue
         elif regime == "HIGH_VOLATILITY":
+            if kind == "pullback" and ((direction == "LONG" and t4h != "BULLISH") or (direction == "SHORT" and t4h != "BEARISH")):
+                notes.append(f"Loại {pid}: HIGH_VOLATILITY chặn pullback ngược/thiếu xu hướng 4H")
+                continue
             req_rr = max(float(min_rr), 1.8)
             if rr < req_rr:
                 notes.append(f"Loại {pid}: HIGH_VOLATILITY yêu cầu R/R ≥ {req_rr:g} (hiện {rr:.2f})")

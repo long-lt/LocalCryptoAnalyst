@@ -19,6 +19,7 @@ class Settings(BaseModel):
     ai_provider: Literal["ollama", "agy"] = "ollama"
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = Field(default="qwen3:8b", pattern=r"^[A-Za-z0-9_./:-]{1,120}$")
+    ollama_think: bool = False
     ollama_timeout: int = Field(default=180, ge=5, le=600)
     agy_bin: str = Field(default="agy", min_length=1, max_length=240)
     agy_model: str = Field(default="gemini-3.8-flash-medium", pattern=r"^[A-Za-z0-9_./:-]{1,120}$")

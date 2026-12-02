@@ -1,0 +1,6 @@
+# Optional isolated research dependencies for TSFM models (DO NOT add to root pyproject.toml)
+numpy>=1.26
+torch>=2.3
+chronos-forecasting>=2.0
+# Install Timestral from Mistral's official repo/package when benchmarking Timestral-209M:
+# pip install git+https://github.com/mistralai/timestral.git

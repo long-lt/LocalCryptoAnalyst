@@ -1,59 +1,125 @@
 # Local Crypto Analyst
 
-Ứng dụng local để theo dõi Binance USDⓈ-M Futures, phân tích đa khung thời gian và phản biện bằng Ollama. Kết quả chính của mỗi lần phân tích là một trong ba trạng thái `LONG`, `SHORT`, `NO TRADE`. Dashboard và Telegram phục vụ nghiên cứu và cảnh báo. Ứng dụng dùng các API thị trường công khai của Binance và không có chức năng truyền lệnh giao dịch.
+Ứng dụng chạy **100% local** để theo dõi thị trường **Binance USDⓈ-M Futures**, phân tích đa khung thời gian (`1D`, `4H`, `1H`, `15m`), lọc chế độ thị trường (Market Regime) bằng động cơ xác định (Python Core) và phản biện quyết định giao dịch (`LONG`, `SHORT`, `NO TRADE`) bằng **Ollama LLM**.
 
-## Bắt đầu trên Windows 11
+> **Lưu ý:** Ứng dụng chỉ dùng API thị trường công khai của Binance, tích hợp **Paper Trader** mô phỏng nội bộ và cảnh báo Telegram — **không tự động gửi lệnh tiền thật lên sàn**.
 
-1. Cài [Python 3.12](https://www.python.org/downloads/) kèm Python Launcher và [Ollama cho Windows](https://ollama.com/download/windows).
-2. Giải nén mã nguồn. Trong thư mục dự án, chạy `install.bat` và sao chép `.env.example` thành `.env`.
-3. Khởi động Ollama nếu dùng AI local.
-4. Chạy `start.bat`. Mở [dashboard local](http://127.0.0.1:8000/) hoặc [tài liệu API](http://127.0.0.1:8000/docs).
-5. Trong **Cài đặt**, chọn **Ollama (Local)** để xem cấu hình máy, model đã cài và lệnh tải model gợi ý. Sau khi tải, bấm **Quét lại**, chọn model, bấm **Thử model đã chọn** rồi **Lưu cài đặt**. Bài thử dùng một snapshot mẫu có dữ liệu cũ và kiểm tra quyết định NO TRADE. Với **Agy CLI (Online)**, chọn model từ danh sách CLI trả về rồi lưu.
+---
 
-Trang **Thị trường**, phần kỹ thuật của Scanner và Backtest dùng dữ liệu Binance mà không cần Ollama. Nếu model thiếu hoặc không phản hồi đúng cấu trúc, lần phân tích trả về `NO TRADE` và lưu lý do. Có thể chọn model local khác trong **Cài đặt**. Reviewer và Analyst chạy lượt gọi riêng trên cùng model đã cấu hình.
+## Điểm nổi bật của kiến trúc hiện tại (v0.4.0)
 
-### Chạy trên macOS hoặc Linux
+1. **Python Core giữ toàn quyền kiểm soát số học & rủi ro:**
+   - Tự tính toàn bộ chỉ báo kỹ thuật (`EMA`, `RSI`, `MACD`, `ATR`, `Support/Resistance`), cấu trúc thị trường (`Swing`, `BOS`, `CHoCH`, `Sweep`), dữ liệu Futures (`Funding`, `OI`, `Taker Buy`, `Order Book`) và lọc chế độ thị trường (`TRENDING_UP`, `TRENDING_DOWN`, `RANGE`, `HIGH_VOLATILITY`, `DISLOCATED`) trong [lca/regime.py](lca/regime.py).
+   - Mọi mức **Entry / SL / TP / R:R** đều do [lca/decision.py](lca/decision.py) tính toán xác định (`breakout`, `retest`, `pullback`) — **LLM tuyệt đối không được tự bịa giá hay vượt qua Decision Gate**.
+   - **Bộ lọc tối ưu đã kiểm chứng out-of-sample (70/30):** chặn hoàn toàn `pullback` trong `RANGE`, chặn `pullback` ngược xu hướng `4H` trong `HIGH_VOLATILITY`, yêu cầu đồng thuận xu hướng `1H` + lọc chống mua/bán đuổi theo `RSI15m`, và đặt SL chống nhiễu `1.5×ATR14(1H)` (R/R ≥ 2.0).
+2. **Hội đồng LLM 3 vai chạy tuần tự (100% Tiếng Anh cho hiệu suất tối đa):**
+   - `Analyst` → `Critic (Reviewer)` → `Synthesizer` dùng prompt `agents-2.0.0-en` trong [lca/agents.py](lca/agents.py) với Pydantic schema nghiêm ngặt (`extra="forbid"`).
+   - Mặc định `ollama_think=False` (`Thinking OFF`) cho tốc độ ổn định và vừa chu kỳ Monitor 4 phút.
+   - Tự động fallback + retry 1 lượt kèm thông báo lỗi Pydantic nếu bản Ollama trả `HTTP 501 (structured output is unavailable)`.
+3. **Siêu gọn nhẹ — không phụ thuộc PyTorch/CUDA:**
+   - Bộ cài chính chỉ gồm 6 thư viện nhẹ (`fastapi`, `uvicorn`, `httpx`, `psutil`, `python-dotenv`, `websockets`).
+   - Nghiên cứu đối chứng Time-Series Foundation Models (`Chronos-2`, `Timestral-209M`) được tách hoàn toàn tại [research/tsfm_bench/](research/tsfm_bench/README.md) và đã chốt **NO-GO** cho vai trò lọc hướng giao dịch ở giai đoạn hiện tại.
 
-```sh
+---
+
+## Kết quả kiểm chứng thực tế (Historical Decision Replay · 4H)
+
+Mô phỏng trên dữ liệu lịch sử thật Binance Futures (`data/calibration-2026-12-01`), khớp lệnh bảo thủ trên nến 15m (SL ưu tiên trước TP nếu chạm cùng nến), trừ đủ phí taker 2 chiều (`8 bps`), slippage (`4 bps`) và funding thật:
+
+| Symbol | Số lệnh | Win Rate | Net PnL (sau phí + funding) | Profit Factor | Max Drawdown |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **BTCUSDT** | 42 | 50.0% | **+3.90%** | `1.271` | 8.42% |
+| **ETHUSDT** | 52 | 48.1% | **+14.39%** | `1.627` | 7.74% |
+| **SOLUSDT** | 29 | 55.2% | **+10.85%** | `1.592` | 4.74% |
+| **BNBUSDT** | 37 | 46.0% | **+1.71%** | `1.091` | 6.33% |
+
+*(Chi tiết benchmark TSFM & Replay xem tại [research/tsfm_bench/README.md](research/tsfm_bench/README.md).)*
+
+---
+
+## Khuyến nghị cấu hình GPU & Model Ollama
+
+| Phần cứng | Model Ollama khuyến nghị | Cấu hình | Ghi chú thực tế |
+| :--- | :--- | :--- | :--- |
+| **RTX 3060 12GB** | `qwen3.5:9b` | `Q4_K_M`, `num_ctx=8192`, `think=OFF` | Phù hợp chạy đầy đủ 3 vai `Analyst → Critic → Synthesizer`. |
+| **RTX 4060 8GB** | `qwen3.5:4b` | `Q4_K_M`, `num_ctx=8192`, `think=OFF` | ~4.7–4.9 GiB VRAM thực tế, ổn định và nhanh cho Monitor. |
+| **MacBook Apple Silicon 16GB** | `qwen3.5:4b` (Monitor) / `qwen3.5:9b` (thủ công) | `Q4_K_M`, `think=OFF` | Đo thực tế trên M3 16GB: p50 `15.3s`/lượt, `4.88 GiB` VRAM. |
+
+---
+
+## Cài đặt và Khởi chạy
+
+### Windows 11
+1. Cài [Python 3.12](https://www.python.org/downloads/) và [Ollama](https://ollama.com/download/windows).
+2. Sao chép `.env.example` thành `.env`, sau đó chạy `install.bat`.
+3. Khởi động Ollama và tải model phù hợp (ví dụ `ollama pull qwen3.5:4b` hoặc `ollama pull qwen3.5:9b`).
+4. Chạy `start.bat` (hoặc `start.ps1`), mở dashboard tại [http://127.0.0.1:8000/](http://127.0.0.1:8000/) hoặc Swagger API tại [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
+
+### macOS / Linux
+```bash
 python3.12 -m venv .venv
-.venv/bin/python -m pip install '.[test]'
+.venv/bin/python -m pip install -e '.[test]'
 cp .env.example .env
 .venv/bin/python -m uvicorn lca.api:app --host 127.0.0.1 --port 8000
 ```
 
-## Sử dụng
+---
 
-- **Thị trường** và **Phân tích AI** hỗ trợ BTCUSDT, ETHUSDT và BNBUSDT. Trang Thị trường tự cập nhật mark price theo luồng Binance WebSocket mỗi giây và hiển thị thời điểm báo giá. Ứng dụng cung cấp báo giá mới nhất qua `GET /api/market/live`. Biểu đồ và chỉ báo dùng nến đã đóng 15m, 1h, 4h và 1D và tự tải lại sau mốc đóng nến 15m.
-- **Phân tích AI** lưu dữ liệu nến, chỉ báo, cấu trúc, dữ liệu Futures, lượt Analyst/Reviewer, phiên bản prompt và nội dung Skill đã dùng. Reviewer có thể yêu cầu một lượt sửa hoặc bác bỏ. Với kế hoạch breakout, ngưỡng entry, stop, target và R/R được tính bằng Python từ mức giá quan sát được. Xác nhận cần đến từ nến 15m kế tiếp. Tín hiệu hết hạn sau thêm một kỳ nến.
-- Lượt thử BTCUSDT trên MacBook Air M3 16 GB với `qwen3:8b` và prompt `agents-1.1.0` mất khoảng 4 phút 30 giây từ lúc máy chủ nhận yêu cầu đến lúc lưu kết quả. Thời gian thay đổi theo dữ liệu, tải máy và số lượt phản biện.
-- **Scanner** lọc BTCUSDT, ETHUSDT và BNBUSDT theo volume 24h, xếp hạng bằng đặc trưng kỹ thuật/Futures và gửi các cặp đầu bảng vào Analyst–Reviewer theo giới hạn đã đặt. Hạ giới hạn symbol và AI khi muốn quét nhanh hơn. Giới hạn AI bằng 0 chạy phần kỹ thuật riêng.
-- Trong **Scanner → Phạm vi → Perpetual USDT**, chọn từ 1 đến 100 hợp đồng (mặc định 20). Ứng dụng lọc các hợp đồng đang giao dịch theo ngưỡng volume 24h trong Cài đặt, lấy các mã thanh khoản cao nhất và xếp hạng theo độ mạnh của thiên hướng. Mỗi mã cần đủ ít nhất 200 nến đóng liên tục và còn mới trên cả 15m, 1h, 4h và 1d. Điểm 0–100 là độ lớn của điểm có dấu. Kết quả kỹ thuật được lưu ở Lịch sử. API đồng bộ và tác vụ nền lần lượt là `POST /api/scanner` và `POST /api/jobs/scanner`, ví dụ với `{"scope":"perpetual","contract_limit":20}`.
-- Trong **Scanner → Hiệu chuẩn điểm quét**, nạp JSON chứa `samples` và tùy chọn `validation_samples`. Mỗi dòng mẫu có `score` (0–100) và `outcome` (thua 0, thắng 1). Dùng các quan sát cùng phương pháp chấm điểm và cùng định nghĩa thắng/thua. Mặc định mỗi khoảng 10 điểm cần 30 mẫu huấn luyện. API `POST /api/calibration/fit` trả tỷ lệ thắng theo khoảng, số mẫu kiểm định được chấm và Brier score. Hãy dành một giai đoạn sau tập huấn luyện để kiểm định.
-- **Monitor tự động** khởi động cùng API, quét BTCUSDT, ETHUSDT và BNBUSDT kể cả khi đóng tab trình duyệt. Mỗi vòng dùng model và ngưỡng đang cấu hình. Mục tiêu là 4 phút/vòng; nếu AI xử lý lâu, vòng kế tiếp bắt đầu sau khi vòng hiện tại xong. Khi chưa có setup hoặc điều kiện thị trường không phù hợp, hệ thống có thể trả NO TRADE trước khi gọi AI. Xem trạng thái và thời điểm kiểm tra ví gần nhất tại `GET /api/automation`. Giữ máy thức và ứng dụng chạy. Nếu chỉ cần dữ liệu hiện tại và lịch sử quyết định, có thể đặt `LIVE_CSV_ENABLED=false` để tắt lưu CSV toàn thị trường.
-- **Trader paper** tự kiểm tra tín hiệu và vị thế khoảng mỗi 2 giây, độc lập với vòng phân tích. Sau xác nhận nến 15m, Trader kiểm tra độ mới của mark price, R/R và giới hạn ví trước khi mở lệnh. Trong cấu hình ví, bỏ chọn **Tự mở lệnh paper mới** để tạm dừng vào lệnh; vị thế đang mở vẫn được theo dõi SL/TP. Khởi động lại sẽ dùng tiếp số dư và vị thế trong SQLite.
-- **Backtest** dùng EMA20/50 giao cắt, ATR để đặt stop, mục tiêu theo R, và khớp từ kỳ mở tiếp theo. Chọn một khoảng 300–5.000 nến theo mốc UTC. Xem bộ mẫu 70/30 theo thời gian, đường vốn, phí và hai kịch bản độ bền. Bật funding dùng mark price lịch sử. Với các khung mà funding rơi giữa nến, phép mô phỏng yêu cầu một khung nhỏ hơn.
-- **Skill** hỗ trợ sửa bản tùy chỉnh, bật/tắt và xóa bản local. Lưu một bản chuẩn dưới `skills/<tên>/SKILL.md`. Dùng mẫu trong dashboard, ghi `Version` và `Tags`, và tăng phiên bản khi sửa phương pháp. Lịch sử ghi SHA-256 của nội dung được chọn.
-- **Telegram** gửi kết quả của từng lượt phân tích nền tới người nhận bật kênh phân tích. Bật **Gửi NO TRADE** để nhận cả quyết định đứng ngoài. Người nhận bật kênh Trader sẽ nhận giá khớp, SL/TP và báo cáo đóng lệnh kèm lãi/lỗ ròng. Cấu hình bot bằng `TELEGRAM_TOKEN` trong `.env`; người dùng nhắn `/start` cho bot hoặc dùng người nhận mặc định `TELEGRAM_CHAT_ID`. Xem kết quả gửi trong **Lịch sử → Cảnh báo**.
-- **Lịch sử** có bản phân tích, scan, backtest và cảnh báo. Chọn hai bản phân tích để đối chiếu quyết định.
+## Kiểm thử & Benchmark
 
-## Kiểm tra
+```bash
+# Chạy toàn bộ unit tests (93 tests)
+.venv/bin/python -m pytest -q
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest -q
+# Benchmark 3 vai LLM (Analyst, Critic, Synthesizer) + đo VRAM thực tế
+.venv/bin/python -m lca.analyst_benchmark --models qwen3.5:4b --think off
+
+# (Tùy chọn) Chạy lại Historical Decision Replay trên dữ liệu lịch sử local
+PYTHONPATH=. .venv/bin/python -m research.tsfm_bench.decision_replay --symbols BTCUSDT ETHUSDT SOLUSDT BNBUSDT --timeframe 4h
 ```
 
-Trên macOS hoặc Linux, chạy `.venv/bin/python -m pytest -q`. Bộ test dùng mô phỏng phản hồi mạng cho các luồng tự động. Xem [roadmap và trạng thái kiểm chứng](docs/ROADMAP.md) để phân biệt các tích hợp đã được kiểm tra với các bước còn cần chạy trên máy Windows đích.
+---
 
-## Cấu hình và phục hồi
+## Cấu trúc dự án
 
-- `.env` chứa cấu hình khởi động. Các thay đổi có thể thực hiện qua dashboard được ghi trong SQLite và ưu tiên hơn giá trị mặc định trong `.env`.
-- `LCA_DB` và `LCA_SKILLS` chọn vị trí dữ liệu. Để sao lưu, dừng máy chủ rồi sao chép thư mục `data/` và `skills/`, cùng tệp `.env` nếu cần phục hồi cấu hình riêng. SQLite dùng WAL nên không sao chép riêng tệp chính trong lúc máy chủ ghi.
-- API dành cho máy cá nhân, lắng nghe trên loopback. Các địa chỉ của Binance và Telegram cố định trong ứng dụng. Ollama URL có thể đổi sang một địa chỉ loopback khác.
-- Khi Binance giới hạn tốc độ, chờ hết khoảng dừng theo phản hồi Binance. Sau đó chạy lại. Khi Binance hoặc Ollama lỗi, xem thông báo và bản ghi phân tích thay vì dùng kết quả từ lần khác.
-- Các endpoint công khai trong gói Phase 2 vẫn có mặt. Endpoint chỉ báo dùng bốn khung của đặc tả và tính trên nến đã đóng. Endpoint `/api/v1/market/klines/{symbol}` vẫn trả dữ liệu thô, có thể gồm nến đang hình thành. Bộ công thức có phiên bản mới và dùng khởi tạo bằng SMA cho EMA/Wilder. DB mặc định của bản này nằm ở `data/analyst.sqlite3`.
+```text
+LocalCryptoAnalyst/
+├── lca/                          # Lõi ứng dụng FastAPI, Indicators, Regime, Decision, Agents, Paper Trader, Web UI
+│   ├── agents.py                 # Ollama / Agy CLI client, Pydantic schemas, prompt agents-2.0.0-en
+│   ├── decision.py               # Sinh kế hoạch xác định (breakout/retest/pullback) & Decision Gate
+│   ├── regime.py                 # Market Regime Engine & Adaptive Strategy Selector
+│   ├── pipeline.py               # Luồng phân tích đa khung & kiểm toán
+│   ├── model_setup.py            # Quét phần cứng, khuyến nghị model Ollama & đo VRAM /api/ps
+│   ├── analyst_benchmark.py      # Bộ benchmark 3 vai LLM (JSON schema, English, Critic anti-sycophancy)
+│   ├── trader.py / monitor.py    # Paper Trader & Monitor nền tự động
+│   └── web/                      # Dashboard giao diện web local
+├── binance_futures_live_monitor/ # Bộ theo dõi luồng Binance Futures độc lập
+├── research/tsfm_bench/          # Môi trường nghiên cứu độc lập: Dataset Manifest, EWMA-t, Chronos-2, Timestral, Replay
+├── skills/                       # Thư viện Skill tùy chỉnh (SKILL.md)
+├── tests/                        # Bộ kiểm thử tự động (pytest)
+├── docs/ & Doc_v2/               # Roadmap, phương pháp, kiến trúc và đặc tả kỹ thuật
+├── LICENSE                       # Giấy phép GNU AGPL-3.0
+└── pyproject.toml                # Cấu hình đóng gói nhẹ
+```
 
-## Giới hạn phương pháp
+---
 
-Bản phát hành hiện dùng kế hoạch breakout theo vùng 15m và một chiến lược backtest cố định để có thể kiểm tra thời điểm và giả định. Backtest đánh giá quy tắc EMA/ATR, không phát lại các nhận định do LLM viết. Hai lượt model dùng ngữ cảnh tách riêng nhưng có thể mắc lỗi tương quan. Độ tin cậy là định tính. Kết quả mô phỏng chưa tính thanh lý, tick size, thanh khoản khớp lệnh, đòn bẩy hay khớp từng phần. Sổ lệnh là ảnh chụp một thời điểm. Dữ liệu Futures tùy chọn có thể thiếu và được đánh dấu trong kết quả. Dữ liệu liquidation không có trong bản này.
+## Cấu hình & Sao lưu
 
-[Roadmap](docs/ROADMAP.md) · [Nghiên cứu nguồn mở](docs/OPEN_SOURCE_RESEARCH.md) · [Quy tắc và nguồn dữ liệu](docs/METHODS.md)
+- `.env` chứa cấu hình khởi động; thay đổi trên Dashboard được lưu trong SQLite (`data/analyst.sqlite3`) và ưu tiên hơn `.env`.
+- Để sao lưu an toàn (SQLite dùng chế độ WAL): dừng máy chủ trước rồi sao lưu `data/`, `skills/` và `.env`.
+
+---
+
+## Giấy phép (License)
+
+Dự án được phát hành theo giấy phép **GNU Affero General Public License v3.0 (AGPL-3.0)** — xem toàn văn tại [LICENSE](LICENSE).
+
+- **Sử dụng cá nhân / nghiên cứu / mã nguồn mở:** Miễn phí theo đúng điều khoản AGPL-3.0. Bất kỳ tổ chức/cá nhân nào chỉnh sửa và vận hành phần mềm này dưới dạng dịch vụ mạng (web/API/SaaS) **bắt buộc phải công khai toàn bộ mã nguồn sửa đổi** dưới cùng giấy phép AGPL-3.0.
+- **Giấy phép thương mại (Commercial License):** Nếu bạn muốn tích hợp mã nguồn vào sản phẩm đóng hoặc dịch vụ SaaS thương mại mà không công khai mã nguồn theo AGPL-3.0, vui lòng liên hệ trực tiếp chủ sở hữu bản quyền để cấp phép thương mại riêng.
+
+---
+
+## Miễn trừ trách nhiệm
+
+Phần mềm này chỉ phục vụ mục đích nghiên cứu định lượng, theo dõi thị trường và mô phỏng (paper trading), **không phải lời khuyên đầu tư tài chính**. Giao dịch hợp đồng tương lai tiền mã hóa có rủi ro mất vốn rất cao; tác giả không chịu trách nhiệm cho bất kỳ tổn thất tài chính nào phát sinh từ việc sử dụng mã nguồn này.

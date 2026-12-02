@@ -122,3 +122,20 @@ def test_risk_engine_halves_budget_in_high_volatility_and_vetoes_dislocated():
     dis_check = evaluate_trade_intent({"regime": {"regime": "DISLOCATED", "risk_multiplier": 0.0}}, decision, account)
     assert dis_check["approved"] is False
     assert any("DISLOCATED" in r for r in dis_check["reasons"])
+
+
+def test_range_blocks_pullback_and_high_volatility_blocks_counter_trend_pullback():
+    raw_plans = {
+        "long-pullback": {"direction": "LONG", "trigger_kind": "pullback", "risk_reward": 2.0, "entry": 100, "stop": 98, "target": 104},
+        "short-pullback": {"direction": "SHORT", "trigger_kind": "pullback", "risk_reward": 2.0, "entry": 100, "stop": 102, "target": 96},
+    }
+    range_snap = _make_snapshot(trend="MIXED", bias="NEUTRAL", atr_pct=0.005, step=0.0)
+    range_regime = {"regime": "RANGE", "tradable": True, "risk_multiplier": 0.85, "metrics": {"adx_1h": 14.0, "hurst_1h": 0.45}}
+    eligible_range, notes_range = filter_plans_by_regime(raw_plans, range_regime, range_snap, 1.5)
+    assert eligible_range == {}
+    assert len(notes_range) == 2
+
+    hv_snap = _make_snapshot(trend="BULLISH", bias="BULLISH", atr_pct=0.020, step=0.1)
+    hv_regime = {"regime": "HIGH_VOLATILITY", "tradable": True, "risk_multiplier": 0.5, "metrics": {}}
+    eligible_hv, _ = filter_plans_by_regime(raw_plans, hv_regime, hv_snap, 1.5)
+    assert list(eligible_hv) == ["long-pullback"]
