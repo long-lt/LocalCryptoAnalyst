@@ -26,7 +26,7 @@ def test_background_cycle_sends_final_results_without_dashboard_and_has_one_owne
             data = {"symbol": symbol, "decision": {"direction": "NO TRADE"}, "attempts": []}
             return {**data, "id": store.save("analysis", symbol, data)}
 
-        market = SimpleNamespace(universe=AsyncMock(return_value=ANALYSIS_SYMBOLS))
+        market = SimpleNamespace(client=AsyncMock(), futures_archive=None, universe=AsyncMock(return_value=ANALYSIS_SYMBOLS))
         trader = SimpleNamespace(sync_positions=AsyncMock(), process_pending=AsyncMock())
         async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
             args = (None, store, market, SimpleNamespace(analyze=analyze), Telegram(http, store), settings, trader)

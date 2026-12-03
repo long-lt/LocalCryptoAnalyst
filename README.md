@@ -95,6 +95,28 @@ PYTHONPATH=. .venv/bin/python -m research.tsfm_bench.decision_replay --symbols B
 
 ---
 
+## Funding Paper Trader, kho nến và replay Futures
+
+Monitor tự đối soát funding theo các kỳ Binance có thời điểm sau lúc mở và đến hết lúc đóng vị thế. Funding dương trừ tiền của LONG và cộng tiền cho SHORT. Cột **Funding ròng** hiển thị số USDT đã cộng hoặc trừ. Monitor chờ 5 phút để sàn công bố dữ liệu, nên lãi/lỗ của lệnh vừa đóng có thể cập nhật ở vòng sau. Khi thiếu mark price tại kỳ thanh toán, ứng dụng dùng giá vào lệnh và tăng bộ đếm `funding_fallbacks`. Vị thế đã đóng trước khi nâng cấp giữ nguyên kết quả cũ.
+
+Snapshot thị trường dùng lại nến đã đóng trong SQLite và tải bù các đoạn thiếu của cửa sổ phân tích. Snapshot lưu cả lịch sử funding và OI nhận được. Monitor bổ sung mark price 15 phút. Để kiểm tra hoặc nạp một giai đoạn cụ thể, mở Swagger tại `/docs`. Các mốc thời gian là mili giây UTC.
+
+| Thao tác | API và khoảng thời gian |
+| --- | --- |
+| Kiểm tra khoảng trống | `GET /api/archive/{symbol}/audit` với `interval`, `start`, `end`. Hai đầu là giờ mở nến, tính cả hai đầu. |
+| Tải bù nến đã đóng | `POST /api/archive/{symbol}/repair` với cùng tham số. Kết quả trả số nến và các khoảng vẫn còn thiếu. |
+| Nạp lịch sử Futures | `POST /api/archive/{symbol}/futures/{source}` với `start`, `end`. Nguồn gồm `funding` theo giờ thanh toán, `oi` theo giờ quan sát và `mark` theo giờ đóng nến 15 phút. Số dòng nhận được phụ thuộc lịch sử sàn cung cấp. |
+
+Chạy replay với kho SQLite:
+
+```bash
+.venv/bin/python -m research.tsfm_bench.decision_replay --archive-db data/analyst.sqlite3 --symbols BTCUSDT --timeframe 4h --out /tmp/btc-replay.json
+```
+
+Replay ưu tiên nến trong `--data-dir` cho từng khung và đọc khung còn thiếu từ SQLite. Để dùng toàn bộ nến trong kho, trỏ `--data-dir` tới một thư mục trống. Cần tối thiểu 200 nến đã đóng liên tục ở mỗi khung để đánh giá một snapshot. Replay hợp nhất funding trong tệp và SQLite theo thời điểm, ưu tiên bản ghi SQLite khi trùng. OI dùng số lượng hợp đồng. Mark price phải khớp đúng nến 15 phút. Mỗi báo cáo có `futures_coverage` ghi số snapshot sử dụng được theo nguồn trên tổng số snapshot hợp lệ. Khoảng thiếu lịch sử có thể làm chi phí funding mô phỏng bị đánh giá thấp.
+
+---
+
 ## Cấu trúc dự án
 
 ```text

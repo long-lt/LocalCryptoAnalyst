@@ -15,6 +15,8 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import gzip
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import time
 
@@ -25,6 +27,7 @@ from lca.binance import INTERVALS, VENUE
 from lca.config import Settings
 from lca.decision import MIN_AUTO_TRADE_RR, checked_fill_rr, decide, evaluate_confirmation_candle, plans, select_confirmation_candle_index
 from lca.indicators import METHOD_VERSION, indicators, normalize
+from lca.futures_archive import HistoricalFutures
 from lca.market import TIMEFRAMES
 from lca.pipeline import prompt_frame
 from lca.regime import detect_regime, filter_plans_by_regime
@@ -40,14 +43,36 @@ def _load_raw(data_dir: Path, symbol: str, suffix: str) -> list:
 
 
 class _HistoricalSeries:
-    def __init__(self, data_dir: Path, symbol: str):
+    def __init__(self, data_dir: Path, symbol: str, archive_db: Path | None = None):
         self.symbol = symbol
-        self.raw = {tf: _load_raw(data_dir, symbol, tf) for tf in TIMEFRAMES}
+        points = {"oi": {}, "mark": {}, "funding": {}}
+        self.raw = {}
+        funding_file = data_dir / f"{symbol}-funding.json.gz"
+        if funding_file.exists() or archive_db is None:
+            points["funding"].update((int(row["fundingTime"]), float(row["fundingRate"]))
+                                     for row in _load_raw(data_dir, symbol, "funding"))
+        if archive_db is not None:
+            uri = Path(archive_db).resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                db.execute("BEGIN")
+                for source, at, value in db.execute(
+                    "SELECT source, at, value FROM futures_history WHERE symbol=?", (symbol,)
+                ):
+                    points[source][at] = value
+                for tf in TIMEFRAMES:
+                    if not (data_dir / f"{symbol}-{tf}.json.gz").exists():
+                        self.raw[tf] = [json.loads(raw) for (raw,) in db.execute(
+                            "SELECT raw FROM contract_candles WHERE symbol=? AND interval=? ORDER BY opened",
+                            (symbol, tf))]
+                        if not self.raw[tf]:
+                            raise ValueError(f"Missing archived candles for {symbol} {tf}")
+        for tf in TIMEFRAMES:
+            if tf not in self.raw:
+                self.raw[tf] = _load_raw(data_dir, symbol, tf)
         self.close_times = {tf: [int(r[6]) for r in rows] for tf, rows in self.raw.items()}
-        self.funding = sorted(
-            (int(ev["fundingTime"]), float(ev["fundingRate"]))
-            for ev in _load_raw(data_dir, symbol, "funding")
-        )
+        self.funding = sorted(points["funding"].items())
+        self.context = HistoricalFutures(points)
+        self.coverage = {"snapshots": 0, "funding": 0, "oi": 0, "mark": 0}
 
     def snapshot_at(self, as_of: int, limit: int = 350) -> dict | None:
         frames = {}
@@ -62,6 +87,8 @@ class _HistoricalSeries:
                 candles, _ = normalize(window, tf, as_of, minimum=200)
             except Exception:
                 return None
+            if tf == "15m":
+                candles_15m = candles
             frames[tf] = {
                 "last_closed_at": candles[-1].end + 1,
                 "age_ms": as_of - candles[-1].end - 1,
@@ -70,13 +97,17 @@ class _HistoricalSeries:
                 "structure": structure(candles),
                 "candles": [asdict(c) for c in candles],
             }
+        futures = self.context.snapshot(frames["15m"]["last_closed_at"] - 1, candles_15m)
+        self.coverage["snapshots"] += 1
+        for source, quality in futures["data_quality"].items():
+            self.coverage[source] += int(quality == "fresh")
         return {
             "symbol": self.symbol,
             "venue": VENUE,
             "as_of": as_of,
             "timeframes": frames,
             "indicator_method": METHOD_VERSION,
-            "futures": {},
+            "futures": futures,
         }
 
     def simulate_plan(
@@ -134,6 +165,8 @@ class _HistoricalSeries:
         end_idx = min(len(rows_15m), fill_idx + 1 + max_hold_15m_bars)
         for j in range(fill_idx + 1, end_idx):
             row = rows_15m[j]
+            if int(row[0]) != int(rows_15m[j-1][6]) + 1:
+                return None
             open_p, high, low, close = float(row[1]), float(row[2]), float(row[3]), float(row[4])
             ct = int(row[6])
             gap_sl = (open_p <= stop_lvl) if sign > 0 else (open_p >= stop_lvl)
@@ -308,6 +341,7 @@ def replay_symbol(
     data_dir: Path,
     symbol: str,
     *,
+    archive_db: Path | None = None,
     forecast_map: dict[int, dict[str, float]] | None = None,
     min_rr: float = 1.5,
     step_hours: int = 4,
@@ -318,7 +352,7 @@ def replay_symbol(
     friction_mult: float = 1.0,
     include_double_friction: bool = False,
 ) -> dict:
-    series = _HistoricalSeries(data_dir, symbol)
+    series = _HistoricalSeries(data_dir, symbol, archive_db)
     eff_minutes = step_minutes if step_minutes is not None else step_hours * 60
     if eff_minutes == 15:
         tf_key = "15m"
@@ -343,6 +377,7 @@ def replay_symbol(
     result = {
         "symbol": symbol,
         "timeframe": tf_key,
+        "futures_coverage": series.coverage,
         "evaluated_timestamps": len(eval_times),
         "window_days": window_days,
         "friction_mult": friction_mult,
@@ -391,13 +426,14 @@ async def replay_symbol_with_llm(
     data_dir: Path,
     symbol: str,
     *,
+    archive_db: Path | None = None,
     model: str = "qwen3.5:4b",
     min_rr: float = 1.5,
     step_hours: int = 4,
     max_setups: int = 10,
 ) -> dict:
     """Compare Python Core vs Python Core + LLM (Analyst -> Critic -> decide()) on identical setups."""
-    series = _HistoricalSeries(data_dir, symbol)
+    series = _HistoricalSeries(data_dir, symbol, archive_db)
     tf_key = "4h" if step_hours == 4 else "1h"
     rows = series.raw[tf_key]
     eval_times = [int(r[6]) + 1 for r in rows[220:-16]]
@@ -437,13 +473,14 @@ async def replay_symbol_with_llm(
             t0 = time.monotonic()
             features = {tf: prompt_frame(data) for tf, data in snap["timeframes"].items()}
             evidence = {f"{tf}.{group}" for tf in features for group in ("indicators", "structure")}
+            evidence.update(f"futures.{key}" for key in snap["futures"] if key != "data_quality")
             payload = {
                 "symbol": symbol,
                 "as_of": as_of,
                 "data_quality": "FRESH",
                 "regime": {"regime": regime["regime"], "reasons": regime.get("reasons", [])},
                 "frames": features,
-                "futures": {},
+                "futures": snap["futures"],
                 "skills": [],
                 "evidence_ids": sorted(evidence),
                 "plans": {
@@ -495,6 +532,7 @@ async def replay_symbol_with_llm(
     return {
         "symbol": symbol,
         "model": model,
+        "futures_coverage": series.coverage,
         "setups_evaluated": len(selected),
         "python_core_same_setups": trading_metrics(base_trades),
         "python_plus_llm": trading_metrics(llm_trades),
@@ -504,6 +542,7 @@ async def replay_symbol_with_llm(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Historical Decision Replay on LocalCryptoAnalyst rules.")
+    parser.add_argument("--archive-db", type=Path, help="SQLite history for Futures and missing candle files")
     parser.add_argument("--data-dir", default="data/calibration-2026-12-01")
     parser.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT"])
     parser.add_argument("--forecast-json", default="research/tsfm_bench/results_forecast.json")
@@ -531,6 +570,7 @@ def main() -> None:
                 res = await replay_symbol_with_llm(
                     Path(args.data_dir),
                     sym,
+                    archive_db=args.archive_db,
                     model=args.llm_model,
                     min_rr=args.min_rr,
                     step_hours=step_hours,
@@ -572,6 +612,7 @@ def main() -> None:
         res = replay_symbol(
             Path(args.data_dir),
             sym,
+            archive_db=args.archive_db,
             forecast_map=forecast_by_symbol.get(sym),
             min_rr=args.min_rr,
             step_minutes=step_minutes,

@@ -132,9 +132,13 @@ class Store:
             position_columns = {row["name"] for row in db.execute("PRAGMA table_info(trader_positions)")}
             for name, sql_type in (("confirmation_at", "INTEGER"), ("confirmation_close", "REAL"),
                                    ("risk_reward", "REAL"), ("mark_event_at", "INTEGER"),
+                                   ("funding_net", "REAL NOT NULL DEFAULT 0"), ("funding_checked_at", "INTEGER"),
+                                   ("funding_fallbacks", "INTEGER NOT NULL DEFAULT 0"),
                                    ("risk_pct", "REAL"), ("risk_amount", "REAL"), ("risk_profile", "TEXT")):
                 if name not in position_columns:
                     db.execute(f"ALTER TABLE trader_positions ADD COLUMN {name} {sql_type}")
+            if "funding_checked_at" not in position_columns:
+                db.execute("UPDATE trader_positions SET funding_checked_at=closed_at WHERE status='CLOSED'")
             account_columns = {row["name"] for row in db.execute("PRAGMA table_info(trader_account)")}
             for name, sql_def in (
                 ("risk_profile", "TEXT NOT NULL DEFAULT 'balanced'"),
@@ -490,7 +494,7 @@ class Store:
         with self.connection() as db:
             updated = db.execute("""
                 UPDATE trader_positions
-                SET status='CLOSED', exit_price=?, exit_fee=?, realized_pnl=?, close_reason=?, closed_at=?
+                SET status='CLOSED', exit_price=?, exit_fee=?, realized_pnl=?+funding_net, close_reason=?, closed_at=?
                 WHERE id=? AND status='OPEN'
             """, (float(exit_price), float(exit_fee), float(realized_pnl), close_reason, now, pos_id))
             if not updated.rowcount:

@@ -340,6 +340,7 @@ class Trader:
         closed = self.store.close_position(pos_id, price, exit_fee, realized, reason, returned)
         if closed is None:
             raise ValueError("Vị thế đã được đóng")
+        realized = closed["realized_pnl"]
         self.invalidate_cache()
         risk_info = (
             f" · Rủi ro {pos['risk_pct']:g}% ({pos['risk_amount']:.2f} USDT)"

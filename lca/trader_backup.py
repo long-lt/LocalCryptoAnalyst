@@ -18,7 +18,7 @@ class BackupRow(BaseModel):
 class BackupAccount(BackupRow):
     id: Literal[1]
     initial_capital: Positive
-    cash: Nonnegative
+    cash: FiniteFloat
     risk_pct: Nonnegative
     leverage: Positive
     fee_bps: Nonnegative
@@ -45,6 +45,9 @@ class BackupPosition(BackupRow):
     exit_price: Positive | None = None
     exit_fee: Nonnegative | None = None
     realized_pnl: FiniteFloat | None = None
+    funding_checked_at: Timestamp | None = None
+    funding_net: FiniteFloat = 0.0
+    funding_fallbacks: Annotated[int, Field(ge=0)] = 0
     close_reason: str | None = None
     opened_at: Timestamp
     closed_at: Timestamp | None = None
@@ -68,6 +71,9 @@ class TraderBackup(BackupRow):
     def check_positions(self):
         if len({position.id for position in self.positions}) != len(self.positions):
             raise ValueError("ID vị thế trùng lặp")
+        for position in self.positions:
+            if position.status == "CLOSED" and "funding_checked_at" not in position.model_fields_set:
+                position.funding_checked_at = position.closed_at
         open_positions = [position for position in self.positions if position.status == "OPEN"]
         if len({position.symbol for position in open_positions}) != len(open_positions):
             raise ValueError("Có nhiều vị thế đang mở cho cùng một mã")

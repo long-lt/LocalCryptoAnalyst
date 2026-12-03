@@ -23,6 +23,7 @@ from .risk import evaluate_circuit_breaker
 from .decision import plans
 from .agents import MODEL_TEST_SNAPSHOT, ANALYST, AgentError, Thesis, Ollama, active_model_label, check_agy_cli, list_agy_models
 from .backtest import Backtester, BacktestSpec
+from .archive import CandleArchive
 from .binance import ANALYSIS_SYMBOLS, Binance, DataError, INTERVALS, VENUE, analysis_symbol, normalize_symbol
 from .contract_scanner import scan_contracts
 from .calibration import CalibrationRequest, fit_calibration
@@ -120,7 +121,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         state.job_tasks = set()
         async with httpx.AsyncClient(timeout=12, trust_env=False, transport=transport) as http:
             state.binance = Binance(http, min_interval=binance_interval)
-            state.market = Market(state.binance)
+            state.market = Market(state.binance, CandleArchive(state.store))
             state.agents = Ollama(http, state.store)
             state.telegram = Telegram(http, state.store)
             state.pipeline = Pipeline(state.market, state.agents, state.skills, state.store)
@@ -470,6 +471,18 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             return
         await websocket.accept()
         await state.live_monitor.serve_client(websocket)
+
+    @app.post("/api/archive/{symbol}/futures/{source}")
+    async def archive_futures(symbol: str, source: Literal["funding", "oi", "mark"], start: int, end: int):
+        return await state.market.futures_archive.sync(state.binance, symbol, source, start, end)
+
+    @app.get("/api/archive/{symbol}/audit")
+    async def archive_audit(symbol: str, interval: CoreInterval, start: int, end: int):
+        return state.market.archive.audit(symbol, interval, start, end)
+
+    @app.post("/api/archive/{symbol}/repair")
+    async def archive_repair(symbol: str, interval: CoreInterval, start: int, end: int):
+        return await state.market.archive.repair(state.binance, symbol, interval, start, end)
 
     @app.get("/api/market/{symbol}")
     async def market(symbol: str):

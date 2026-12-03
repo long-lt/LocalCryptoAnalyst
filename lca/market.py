@@ -2,6 +2,7 @@ import asyncio
 from dataclasses import asdict
 
 from .binance import DataError, INTERVALS, VENUE, analysis_symbol
+from .futures_archive import FuturesArchive
 from .futures import futures_snapshot
 from .indicators import METHOD_VERSION, indicators, normalize
 from .structure import structure
@@ -10,7 +11,9 @@ TIMEFRAMES = ("1d", "4h", "1h", "15m")
 
 
 class Market:
-    def __init__(self, client):
+    def __init__(self, client, archive=None):
+        self.archive = archive
+        self.futures_archive = FuturesArchive(archive.store) if archive is not None else None
         self.client = client
 
     async def universe(self):
@@ -29,8 +32,12 @@ class Market:
         frames = {}
         all_candles = {}
         intervals = (interval,) if interval else TIMEFRAMES
-        rows = await asyncio.gather(*(self.client.candles(symbol, tf, limit=350, endTime=as_of // INTERVALS[tf] * INTERVALS[tf] - 1)
-                                      for tf in intervals))
+        if self.archive is None:
+            requests = (self.client.candles(symbol, tf, limit=350,
+                        endTime=as_of // INTERVALS[tf] * INTERVALS[tf] - 1) for tf in intervals)
+        else:
+            requests = (self.archive.recent(self.client, symbol, tf, as_of, 350) for tf in intervals)
+        rows = await asyncio.gather(*requests)
         for tf, raw in zip(intervals, rows):
             candles, _ = normalize(raw, tf, as_of, minimum=200)
             all_candles[tf] = candles
@@ -41,5 +48,9 @@ class Market:
                 "candles": [asdict(c) for c in candles],
             }
         futures = await futures_snapshot(self.client, symbol, as_of, all_candles["15m"]) if include_futures else None
+        if futures is not None and self.futures_archive is not None:
+            points = [("oi", row["at"], row["quantity"]) for row in futures.get("oi_history", []) if row["quantity"] > 0]
+            points.extend(("funding", row["at"], row["rate"]) for row in futures.get("funding_history", []))
+            self.futures_archive.save(symbol, points)
         return {"symbol": symbol, "venue": VENUE, "as_of": as_of, "timeframes": frames,
                 "indicator_method": METHOD_VERSION, "futures": futures}

@@ -9,6 +9,8 @@ import time
 import httpx
 
 from .agents import Ollama, active_model_label
+from .funding import reconcile_wallet
+from .archive import CandleArchive
 from .binance import ANALYSIS_SYMBOLS, Binance, DataError, analysis_symbol
 from .config import Settings
 from .market import Market
@@ -135,9 +137,25 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                 started = time.monotonic()
                 status["last_cycle_started"] = time.time_ns() // 1_000_000
                 try:
+                    try:
+                        await reconcile_wallet(market.client, store, time.time_ns() // 1_000_000)
+                        status.pop("funding_error", None)
+                    except Exception as exc:
+                        status["funding_error"] = str(exc)
+                        log.exception("Funding reconciliation failed")
                     summary = await run_cycle(selected, store, market, pipeline, telegram, settings,
                                               trader=trader if once else None)
                     status["last_cycle"] = summary
+                    if market.futures_archive is not None:
+                        try:
+                            now = await market.client.clock()
+                            end = now // 900_000 * 900_000 - 1
+                            for symbol in selected:
+                                await market.futures_archive.collect_mark(market.client, symbol, end)
+                            status.pop("mark_archive_error", None)
+                        except Exception as exc:
+                            status["mark_archive_error"] = str(exc)
+                            log.exception("Mark price archive sync failed")
                     status["last_cycle_finished"] = time.time_ns() // 1_000_000
                     status.pop("cycle_error", None)
                 except Exception as exc:
@@ -171,7 +189,7 @@ async def main():
 
     async with httpx.AsyncClient(timeout=15, trust_env=False) as http:
         client = Binance(http)
-        market = Market(client)
+        market = Market(client, CandleArchive(store))
         agents = Ollama(http, store)
         telegram = Telegram(http, store)
         pipeline = Pipeline(market, agents, skills, store)

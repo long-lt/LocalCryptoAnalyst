@@ -100,6 +100,7 @@ function renderTrader(data) {
       {label: "Giá Realtime", cls: "num"},
       {label: "SL / TP", cls: "num"},
       {label: "Ký quỹ (KL)", cls: "num"},
+      {label: "Funding ròng", cls: "num"},
       {label: "PnL tạm tính", cls: "num"},
       {label: "Thao tác", cls: "col-actions"},
     ],
@@ -132,6 +133,7 @@ function renderTrader(data) {
         markNode,
         `${price(p.stop)} / ${price(p.target)}`,
         `${dec(p.margin, 2)} (${dec(p.quantity, 4)})`,
+        signedDec(p.funding_net || 0, 2),
         pnlNode,
         closeBtn,
       ];
@@ -205,6 +207,7 @@ function renderTrader(data) {
       {label: "Exit", cls: "num"},
       "Lý do",
       {label: "Phí", cls: "num"},
+      {label: "Funding ròng", cls: "num"},
       {label: "Lãi/Lỗ ròng", cls: "num"},
     ],
     data.closed_positions.map((p) => {
@@ -216,7 +219,7 @@ function renderTrader(data) {
         : `${dec(p.leverage, 1)}x`;
       return [
         time(p.closed_at), recordLink(p.symbol, p.analysis_id), p.direction, riskCol, price(p.entry), price(p.exit_price),
-        reasonBadge, dec((p.entry_fee || 0) + (p.exit_fee || 0), 2), pnl,
+        reasonBadge, dec((p.entry_fee || 0) + (p.exit_fee || 0), 2), signedDec(p.funding_net || 0, 2), pnl,
       ];
     }), "Chưa có lệnh nào đã đóng."));
 }
