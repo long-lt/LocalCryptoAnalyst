@@ -222,16 +222,10 @@ def evaluate_trade_intent(
     max_risk_pct = _dec((account or {}).get("max_risk_pct"), str(limits["max_risk_pct"]))
     max_leverage = _dec((account or {}).get("max_leverage"), str(limits["max_leverage"]))
 
-    confidence = (decision.get("confidence") or "LOW").upper()
-    if confidence == "HIGH":
-        base_risk = Decimal("2.0") if rr >= Decimal("2.5") else Decimal("1.5")
-        base_lev = Decimal("5.0") if rr >= Decimal("2.5") else Decimal("3.0")
-    elif confidence == "MEDIUM":
-        base_risk = Decimal("1.5") if rr >= Decimal("2.5") else Decimal("1.0")
-        base_lev = Decimal("3.0") if rr >= Decimal("2.5") else Decimal("2.0")
-    else:
-        base_risk = Decimal("0.5")
-        base_lev = Decimal("1.0")
+    # Deterministic sizing driven solely by R/R, risk profile, regime, and volatility
+    # (decoupled from uncalibrated LLM self-reported confidence).
+    base_risk = Decimal("1.5") if rr >= Decimal("2.5") else Decimal("1.0")
+    base_lev = Decimal("3.0") if rr >= Decimal("2.5") else Decimal("2.0")
 
     risk_pct = min(max_risk_pct, _q2(base_risk * limits["scale"]))
     leverage = min(max_leverage, base_lev)

@@ -30,23 +30,23 @@ Mô phỏng trên dữ liệu lịch sử thật Binance Futures (`data/calibrat
 - Nếu chưa chạm SL hoặc TP sau 48 nến 15 phút (12 giờ), mô phỏng đóng vị thế ở giá đóng nến cuối có tính trượt giá (`TO`). Paper Trader tiếp tục theo dõi SL/TP cho đến khi vị thế đóng.
 - Kết quả dưới đây là mô phỏng trên tập lịch sử cố định (chưa có chia walk-forward out-of-sample tự động trên toàn bộ bộ luật hiện tại) và **chưa chứng minh lợi ích định lượng của lớp LLM**.
 
-### Toàn bộ lịch sử có sẵn (1.268 mốc 4H · 211,2 ngày · 545 lệnh)
+### Toàn bộ lịch sử có sẵn (1.268 mốc 4H · 211,2 ngày · 553 lệnh)
 
-| Symbol | Số lệnh | Win Rate (Wilson CI 95%) | Net PnL | Profit Factor | Payoff | Max DD | Thoát lệnh (TP / SL / TO) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **BTCUSDT** | 133 | 39.9% *(31.9–48.3%)* | **-3.39%** | `0.962` | `1.452` | 25.32% | 20 / 61 / 52 |
-| **ETHUSDT** | 153 | 42.5% *(34.9–50.4%)* | **+10.55%** | `1.136` | `1.538` | 20.79% | 24 / 66 / 63 |
-| **SOLUSDT** | 123 | 40.6% *(32.4–49.5%)* | **+13.14%** | `1.165` | `1.701` | 16.17% | 21 / 54 / 48 |
-| **BNBUSDT** | 136 | 33.1% *(25.7–41.4%)* | **-18.60%** | `0.765` | `1.547` | 24.34% | 22 / 76 / 38 |
+| Symbol | Số lệnh | Win Rate (Wilson CI 95%) | Expectancy (Bootstrap CI 95%) | SizedNet (1% risk) | SizedDD | Profit Factor | Payoff | Thoát lệnh (TP / SL / TO) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **BTCUSDT** | 134 | 39.6% *(31.7–48.0%)* | `-0.155R` *(-0.350..+0.045)* | **-18.54%** | 29.23% | `0.970` | `1.482` | 21 / 64 / 49 |
+| **ETHUSDT** | 155 | 42.6% *(35.1–50.4%)* | `+0.019R` *(-0.185..+0.215)* | **-0.72%** | 15.21% | `1.119` | `1.509` | 24 / 67 / 64 |
+| **SOLUSDT** | 123 | 40.6% *(32.4–49.5%)* | `-0.017R` *(-0.228..+0.196)* | **-4.86%** | 13.49% | `1.117` | `1.630` | 19 / 54 / 50 |
+| **BNBUSDT** | 141 | 34.0% *(26.7–42.2%)* | `-0.195R` *(-0.401..+0.010)* | **-20.43%** | 25.21% | `0.804` | `1.558` | 22 / 77 / 42 |
 
-### Cửa sổ gần nhất (200 mốc 4H · 33,2 ngày · 117 lệnh — mẫu nhỏ, CI rộng)
+### Cửa sổ gần nhất (200 mốc 4H · 33,2 ngày · 120 lệnh — mẫu nhỏ, CI rộng)
 
-| Symbol | Số lệnh | Win Rate (Wilson CI 95%) | Net PnL | Profit Factor | Payoff | Max DD | Thoát lệnh (TP / SL / TO) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **BTCUSDT** | 27 | 51.8% *(34.0–69.3%)* | **+7.87%** | `1.735` | `1.611` | 2.92% | 5 / 7 / 15 |
-| **ETHUSDT** | 30 | 63.3% *(45.5–78.1%)* | **+14.64%** | `2.053` | `1.188` | 5.20% | 6 / 7 / 17 |
-| **SOLUSDT** | 30 | 43.3% *(27.4–60.8%)* | **+4.91%** | `1.255` | `1.642` | 5.27% | 5 / 11 / 14 |
-| **BNBUSDT** | 30 | 43.3% *(27.4–60.8%)* | **+3.39%** | `1.209` | `1.581` | 4.33% | 7 / 15 / 8 |
+| Symbol | Số lệnh | Win Rate (Wilson CI 95%) | Expectancy (Bootstrap CI 95%) | SizedNet (1% risk) | SizedDD | Profit Factor | Payoff | Thoát lệnh (TP / SL / TO) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **BTCUSDT** | 27 | 51.8% *(34.0–69.3%)* | `+0.110R` *(-0.265..+0.481)* | **+2.26%** | 3.68% | `1.735` | `1.611` | 5 / 7 / 15 |
+| **ETHUSDT** | 32 | 62.5% *(45.2–77.1%)* | `+0.272R` *(-0.098..+0.686)* | **+9.06%** | 2.42% | `1.766` | `1.060` | 6 / 8 / 18 |
+| **SOLUSDT** | 30 | 43.3% *(27.4–60.8%)* | `+0.087R` *(-0.333..+0.516)* | **+1.93%** | 3.92% | `1.255` | `1.642` | 5 / 11 / 14 |
+| **BNBUSDT** | 31 | 45.2% *(29.2–62.2%)* | `+0.028R` *(-0.403..+0.474)* | **+1.92%** | 4.12% | `1.244` | `1.511` | 7 / 15 / 9 |
 
 *(Chi tiết benchmark TSFM & Replay xem tại [research/tsfm_bench/README.md](research/tsfm_bench/README.md). Chạy lại toàn bộ lịch sử bằng `--max-evals 0`.)*
 

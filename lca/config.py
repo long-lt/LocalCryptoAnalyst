@@ -9,6 +9,26 @@ import os
 from .binance import ANALYSIS_SYMBOLS
 
 
+ALLOWED_AGY_NAMES = frozenset({"agy", "agy.exe", "agy.cmd"})
+
+
+def validate_agy_bin_value(value: str) -> str:
+    candidate = (value or "").strip()
+    if not candidate or len(candidate) > 240:
+        raise ValueError("agy_bin phải từ 1 đến 240 ký tự")
+    if any(ch in candidate for ch in ("\x00", "\n", "\r", ";", "&", "|", "`", "$")):
+        raise ValueError("agy_bin chứa ký tự không hợp lệ")
+    if candidate.endswith(("/", "\\")):
+        raise ValueError("agy_bin không được kết thúc bằng dấu phân cách thư mục")
+    # Support both POSIX and Windows separators when checking basename and traversal
+    parts = [p for p in candidate.replace("\\", "/").split("/") if p]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError("agy_bin không được chứa đường dẫn tương đối '..'")
+    if parts[-1].lower() not in ALLOWED_AGY_NAMES:
+        raise ValueError("agy_bin chỉ được trỏ tới tệp thực thi 'agy' (agy, agy.exe, agy.cmd)")
+    return candidate
+
+
 class Settings(BaseModel):
     db: Path = Path("data/analyst.sqlite3")
     skills: Path = Path("skills")
@@ -38,6 +58,11 @@ class Settings(BaseModel):
     @classmethod
     def cap_scan_limits(cls, value: int) -> int:
         return min(value, len(ANALYSIS_SYMBOLS))
+
+    @field_validator("agy_bin")
+    @classmethod
+    def safe_agy_bin(cls, value: str) -> str:
+        return validate_agy_bin_value(value)
 
     @field_validator("ollama_url")
     @classmethod

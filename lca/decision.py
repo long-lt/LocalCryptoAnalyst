@@ -149,10 +149,9 @@ def plans(snapshot, minimum_rr, regime=None):
             ("LONG", 1, "15m.support", "15m.resistance"),
             ("SHORT", -1, "15m.resistance", "15m.support"),
         ):
-            # Yêu cầu đồng thuận xu hướng 1H và không mua/bán đuổi theo RSI15m
-            if t1h in ("BULLISH", "BEARISH", "MIXED"):
-                if (sign > 0 and t1h != "BULLISH") or (sign < 0 and t1h != "BEARISH"):
-                    continue
+            # Yêu cầu đồng thuận xu hướng 1H (fail-closed khi thiếu hoặc giá trị lạ) và không mua/bán đuổi theo RSI15m
+            if (sign > 0 and t1h != "BULLISH") or (sign < 0 and t1h != "BEARISH"):
+                continue
             if isinstance(rsi15, (int, float)) and isfinite(rsi15):
                 if (sign > 0 and rsi15 > 65.0) or (sign < 0 and rsi15 < 35.0):
                     continue

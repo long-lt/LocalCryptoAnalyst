@@ -7,7 +7,7 @@ AI_CRYPTO_TRADING_SYSTEM_OVERVIEW.md:
     TRENDING_UP, TRENDING_DOWN, RANGE, HIGH_VOLATILITY, DISLOCATED, UNKNOWN
 """
 from math import isfinite, log, sqrt
-from statistics import fmean, pstdev
+from statistics import fmean, median, pstdev
 
 from .decision import minimum_fill_rr
 from .indicators import exponential
@@ -80,13 +80,14 @@ def _bb_width_series(candles, period=20, mult=2.0):
     return widths
 
 
-def _percentile_rank(series, lookback=100):
+def _percentile_rank(series, lookback=100, current=None):
     if not series:
         return None
     window = series[-lookback:]
-    target = window[-1]
-    below = sum(1 for item in window if item <= target)
-    return round(100.0 * below / len(window), 1)
+    target = window[-1] if current is None else current
+    below = sum(1 for item in window if item < target)
+    equal = sum(1 for item in window if item == target)
+    return round(100.0 * (below + 0.5 * equal) / len(window), 1)
 
 
 def _hurst_exponent(candles, max_lag=24):
@@ -154,7 +155,11 @@ def detect_regime(snapshot: dict) -> dict:
     adx_15m, _, _ = _adx14(c15) if c15 else (None, None, None)
     atr_pct_15m = (atr15 / close) if atr15 > 0 else 0.0
     atr_pct_1h = (float(ind_1h.get("atr14") or 0.0) / float(ind_1h["close"])) if ind_1h.get("close") and ind_1h.get("atr14") else atr_pct_15m
-    atr_pctile = _percentile_rank(_atr_series(c1h or c15))
+    atr_series = _atr_series(c1h or c15)
+    atr_current = atr_pct_1h if c1h else atr_pct_15m
+    atr_pctile = _percentile_rank(atr_series, current=atr_current) if atr_series else None
+    atr_median = median(atr_series[-100:]) if len(atr_series) >= 20 else None
+    atr_rel_1h = (atr_current / atr_median) if (atr_median and atr_median > 0) else None
     bb_widths = _bb_width_series(c1h or c15)
     bb_width = round(bb_widths[-1], 4) if bb_widths else None
     bb_pctile = _percentile_rank(bb_widths)
@@ -179,7 +184,20 @@ def detect_regime(snapshot: dict) -> dict:
     atr_pctile_ref = atr_pctile if atr_pctile is not None else 50.0
 
     # 1. DISLOCATED: extreme shock or market dislocation -> fail-closed NO_TRADE
-    extreme_vol = atr_pct_15m >= 0.035 or atr_pct_1h >= 0.055 or (atr_pctile_ref >= 98.0 and atr_pct_15m >= 0.022)
+    if atr_pctile is not None and atr_rel_1h is not None:
+        extreme_vol = (
+            atr_pct_15m >= 0.04
+            or atr_pct_1h >= 0.06
+            or (atr_pctile_ref >= 98.0 and atr_rel_1h >= 2.5 and atr_pct_15m >= 0.025)
+        )
+        high_vol = (
+            (atr_pctile_ref >= 88.0 and ((bb_pctile or 50.0) >= 85.0 or atr_rel_1h >= 1.5))
+            or atr_rel_1h >= 2.0
+        )
+    else:
+        extreme_vol = atr_pct_15m >= 0.035 or atr_pct_1h >= 0.055
+        high_vol = atr_pct_15m >= 0.016 or atr_pct_1h >= 0.028
+
     extreme_funding = isinstance(funding_rate, (int, float)) and abs(funding_rate) >= 0.0025
     if extreme_vol or (extreme_funding and atr_pctile_ref >= 90.0):
         if extreme_vol:
@@ -191,7 +209,7 @@ def detect_regime(snapshot: dict) -> dict:
         risk_mult = 0.0
         confidence = 90
     # 2. HIGH_VOLATILITY: elevated volatility -> reduce risk budget by 50%
-    elif atr_pct_15m >= 0.016 or atr_pct_1h >= 0.028 or (atr_pctile_ref >= 88.0 and (bb_pctile or 50.0) >= 85.0):
+    elif high_vol:
         reasons.append(f"High volatility (ATR15m {atr_pct_15m * 100:.2f}%, ATR pctile {atr_pctile_ref:.0f}%) — 50% risk budget")
         regime = "HIGH_VOLATILITY"
         tradable = True
@@ -235,6 +253,7 @@ def detect_regime(snapshot: dict) -> dict:
             "atr_pct_15m": round(atr_pct_15m * 100, 3),
             "atr_pct_1h": round(atr_pct_1h * 100, 3),
             "atr_percentile_1h": atr_pctile,
+            "atr_rel_1h": round(atr_rel_1h, 3) if atr_rel_1h is not None else None,
             "bb_width_1h": bb_width,
             "bb_percentile_1h": bb_pctile,
             "hurst_1h": hurst,

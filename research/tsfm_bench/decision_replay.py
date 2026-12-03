@@ -12,6 +12,7 @@ import argparse
 import asyncio
 from bisect import bisect_right
 from dataclasses import asdict
+from datetime import datetime, timezone
 import gzip
 import json
 from pathlib import Path
@@ -85,9 +86,10 @@ class _HistoricalSeries:
         min_rr: float = MIN_AUTO_TRADE_RR,
         fee_rate: float = 0.0004,
         slippage: float = 0.0002,
+        friction_mult: float = 1.0,
         max_hold_15m_bars: int = 48,
     ) -> dict | None:
-        """Simulate 15m confirmation + conservative SL/TP execution + real funding."""
+        """Simulate 15m confirmation + gap-aware conservative SL/TP execution + real funding."""
         direction = plan["direction"]
         sign = 1 if direction == "LONG" else -1
         kind = plan["trigger_kind"]
@@ -96,6 +98,8 @@ class _HistoricalSeries:
         target_lvl = float(plan["target"])
         ready_at = int(plan["confirmation_at"])
         expires_at = int(plan["expires_at"])
+        eff_fee = float(fee_rate) * float(friction_mult)
+        eff_slip = float(slippage) * float(friction_mult)
 
         rows_15m = self.raw["15m"]
         cts_15m = self.close_times["15m"]
@@ -116,7 +120,7 @@ class _HistoricalSeries:
             return None
 
         fill_idx = confirm_idx
-        fill_price = close * (1.0 + sign * slippage)
+        fill_price = close * (1.0 + sign * eff_slip)
         fill_time = close_time
         try:
             checked_fill_rr(direction, fill_price, stop_lvl, target_lvl, min_rr, plan.get("regime"))
@@ -126,27 +130,42 @@ class _HistoricalSeries:
         exit_price = None
         exit_time = None
         exit_reason = "timeout"
+        gap_fill = False
         end_idx = min(len(rows_15m), fill_idx + 1 + max_hold_15m_bars)
         for j in range(fill_idx + 1, end_idx):
             row = rows_15m[j]
-            high, low, close = float(row[2]), float(row[3]), float(row[4])
+            open_p, high, low, close = float(row[1]), float(row[2]), float(row[3]), float(row[4])
             ct = int(row[6])
+            gap_sl = (open_p <= stop_lvl) if sign > 0 else (open_p >= stop_lvl)
+            gap_tp = (open_p >= target_lvl) if sign > 0 else (open_p <= target_lvl)
+            if gap_sl:
+                exit_price = open_p * (1.0 - sign * eff_slip)
+                exit_time = ct
+                exit_reason = "stop_loss"
+                gap_fill = True
+                break
+            if gap_tp:
+                exit_price = open_p * (1.0 - sign * eff_slip)
+                exit_time = ct
+                exit_reason = "take_profit"
+                gap_fill = True
+                break
             hit_sl = (low <= stop_lvl) if sign > 0 else (high >= stop_lvl)
             hit_tp = (high >= target_lvl) if sign > 0 else (low <= target_lvl)
             # Conservative intrabar rule: if both SL and TP hit in same 15m candle, SL triggers first
             if hit_sl:
-                exit_price = stop_lvl * (1.0 - sign * slippage)
+                exit_price = stop_lvl * (1.0 - sign * eff_slip)
                 exit_time = ct
                 exit_reason = "stop_loss"
                 break
             if hit_tp:
-                exit_price = target_lvl * (1.0 - sign * slippage)
+                exit_price = target_lvl * (1.0 - sign * eff_slip)
                 exit_time = ct
                 exit_reason = "take_profit"
                 break
         if exit_price is None:
             last_row = rows_15m[end_idx - 1]
-            exit_price = float(last_row[4]) * (1.0 - sign * slippage)
+            exit_price = float(last_row[4]) * (1.0 - sign * eff_slip)
             exit_time = int(last_row[6])
 
         # Sum real funding rates incurred while position was open
@@ -156,7 +175,9 @@ class _HistoricalSeries:
                 funding_cost += sign * rate
 
         gross_ret = sign * (exit_price - fill_price) / fill_price
-        net_ret = gross_ret - (2.0 * fee_rate) - funding_cost
+        net_ret = gross_ret - (2.0 * eff_fee) - funding_cost
+        initial_risk_frac = sign * (fill_price - stop_lvl) / fill_price
+        r_multiple = (net_ret / initial_risk_frac) if initial_risk_frac > 0 else 0.0
         return {
             "direction": direction,
             "trigger_kind": kind,
@@ -165,9 +186,13 @@ class _HistoricalSeries:
             "fill_price": round(fill_price, 6),
             "exit_price": round(exit_price, 6),
             "exit_reason": exit_reason,
+            "gap_fill": gap_fill,
             "gross_return": round(gross_ret, 6),
             "funding_cost": round(funding_cost, 6),
             "net_return": round(net_ret, 6),
+            "initial_risk_pct": round(initial_risk_frac * 100.0, 4),
+            "r_multiple": round(r_multiple, 4),
+            "risk_multiplier": float(plan.get("risk_multiplier", 1.0)),
         }
 
 
@@ -208,29 +233,14 @@ def _passes_forecast_filter(
     return allowed, pred_prob
 
 
-def replay_symbol(
-    data_dir: Path,
-    symbol: str,
+def _precompute_setups(
+    series: _HistoricalSeries,
+    eval_times: list[int],
     *,
-    forecast_map: dict[int, dict[str, float]] | None = None,
     min_rr: float = 1.5,
-    step_hours: int = 4,
-    max_evals: int = 200,
-) -> dict:
-    series = _HistoricalSeries(data_dir, symbol)
-    tf_key = "4h" if step_hours == 4 else "1h"
-    rows = series.raw[tf_key]
-    eval_times = [int(r[6]) + 1 for r in rows[220:-16]]
-    if forecast_map:
-        eval_times = [t for t in eval_times if (t - 1) in forecast_map]
-    if max_evals and len(eval_times) > max_evals:
-        eval_times = eval_times[-max_evals:]
-
-    baseline_trades: list[dict] = []
-    filtered_trades: list[dict] = []
-    next_free_base = 0
-    next_free_filt = 0
-
+) -> list[tuple[int, dict, str, dict]]:
+    """Compute (as_of, regime, plan_id, plan) once per timestamp so stress/holdout reuse it."""
+    setups: list[tuple[int, dict, str, dict]] = []
     for as_of in eval_times:
         snap = series.snapshot_at(as_of)
         if snap is None:
@@ -242,9 +252,28 @@ def replay_symbol(
         if chosen is None:
             continue
         plan_id, plan = chosen
+        setups.append((as_of, regime, plan_id, plan))
+    return setups
 
+
+def _run_eval_window(
+    series: _HistoricalSeries,
+    eval_times: list[int],
+    *,
+    precomputed: list[tuple[int, dict, str, dict]] | None = None,
+    forecast_map: dict[int, dict[str, float]] | None = None,
+    min_rr: float = 1.5,
+    friction_mult: float = 1.0,
+) -> tuple[list[dict], list[dict]]:
+    baseline_trades: list[dict] = []
+    filtered_trades: list[dict] = []
+    next_free_base = 0
+    next_free_filt = 0
+
+    setups = precomputed if precomputed is not None else _precompute_setups(series, eval_times, min_rr=min_rr)
+    for as_of, regime, plan_id, plan in setups:
         if as_of >= next_free_base:
-            sim = series.simulate_plan(plan, min_rr=min_rr)
+            sim = series.simulate_plan(plan, min_rr=min_rr, friction_mult=friction_mult)
             if sim is not None:
                 sim["plan_id"] = plan_id
                 sim["regime"] = regime["regime"]
@@ -255,7 +284,7 @@ def replay_symbol(
             q = forecast_map.get(as_of - 1)
             ok, pred_prob = _passes_forecast_filter(plan, q)
             if ok:
-                sim_f = series.simulate_plan(plan, min_rr=min_rr)
+                sim_f = series.simulate_plan(plan, min_rr=min_rr, friction_mult=friction_mult)
                 if sim_f is not None:
                     sim_f["plan_id"] = plan_id
                     sim_f["regime"] = regime["regime"]
@@ -263,14 +292,99 @@ def replay_symbol(
                     filtered_trades.append(sim_f)
                     next_free_filt = sim_f["exit_time"]
 
+    return baseline_trades, filtered_trades
+
+
+def _parse_split_date_ms(split_date: str | None) -> int | None:
+    if not split_date:
+        return None
+    dt = datetime.fromisoformat(split_date)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp() * 1000)
+
+
+def replay_symbol(
+    data_dir: Path,
+    symbol: str,
+    *,
+    forecast_map: dict[int, dict[str, float]] | None = None,
+    min_rr: float = 1.5,
+    step_hours: int = 4,
+    step_minutes: int | None = None,
+    max_evals: int = 200,
+    holdout_ratio: float | None = None,
+    split_ts: int | None = None,
+    friction_mult: float = 1.0,
+    include_double_friction: bool = False,
+) -> dict:
+    series = _HistoricalSeries(data_dir, symbol)
+    eff_minutes = step_minutes if step_minutes is not None else step_hours * 60
+    if eff_minutes == 15:
+        tf_key = "15m"
+        rows = series.raw[tf_key]
+        # Skip warm-up so 1d/4h/1h/15m all have >= 200 closed bars, and leave 48 bars tail
+        eval_times = [int(r[6]) + 1 for r in rows[220:-50]]
+    else:
+        tf_key = "4h" if eff_minutes >= 240 else "1h"
+        rows = series.raw[tf_key]
+        eval_times = [int(r[6]) + 1 for r in rows[220:-16]]
+
+    if forecast_map:
+        eval_times = [t for t in eval_times if (t - 1) in forecast_map]
+    if max_evals and len(eval_times) > max_evals:
+        eval_times = eval_times[-max_evals:]
+
+    precomputed = _precompute_setups(series, eval_times, min_rr=min_rr)
+    baseline_trades, filtered_trades = _run_eval_window(
+        series, eval_times, precomputed=precomputed, forecast_map=forecast_map, min_rr=min_rr, friction_mult=friction_mult,
+    )
     window_days = round((eval_times[-1] - eval_times[0]) / 86_400_000, 1) if len(eval_times) >= 2 else 0.0
-    return {
+    result = {
         "symbol": symbol,
+        "timeframe": tf_key,
         "evaluated_timestamps": len(eval_times),
         "window_days": window_days,
+        "friction_mult": friction_mult,
         "strategy_baseline": trading_metrics(baseline_trades),
         "with_forecast_filter": trading_metrics(filtered_trades) if forecast_map is not None else None,
     }
+
+    if include_double_friction:
+        stress_trades, _ = _run_eval_window(
+            series, eval_times, precomputed=precomputed, forecast_map=None, min_rr=min_rr, friction_mult=friction_mult * 2.0,
+        )
+        result["double_friction"] = trading_metrics(stress_trades)
+
+    if split_ts is not None or (holdout_ratio is not None and 0.0 < holdout_ratio < 1.0):
+        if split_ts is not None:
+            in_times = [t for t in eval_times if t < split_ts]
+            oos_times = [t for t in eval_times if t >= split_ts]
+            actual_split_ts = split_ts
+        else:
+            cut = max(1, min(len(eval_times) - 1, int(len(eval_times) * (1.0 - float(holdout_ratio)))))
+            in_times = eval_times[:cut]
+            oos_times = eval_times[cut:]
+            actual_split_ts = oos_times[0] if oos_times else None
+        in_setups = [item for item in precomputed if actual_split_ts is None or item[0] < actual_split_ts]
+        oos_setups = [item for item in precomputed if actual_split_ts is not None and item[0] >= actual_split_ts]
+        in_trades, _ = _run_eval_window(series, in_times, precomputed=in_setups, min_rr=min_rr, friction_mult=friction_mult)
+        oos_trades, _ = _run_eval_window(series, oos_times, precomputed=oos_setups, min_rr=min_rr, friction_mult=friction_mult)
+        holdout_block = {
+            "split_ts": actual_split_ts,
+            "in_sample_bars": len(in_times),
+            "out_of_sample_bars": len(oos_times),
+            "in_sample": trading_metrics(in_trades),
+            "out_of_sample": trading_metrics(oos_trades),
+        }
+        if include_double_friction:
+            oos_stress, _ = _run_eval_window(
+                series, oos_times, precomputed=oos_setups, min_rr=min_rr, friction_mult=friction_mult * 2.0,
+            )
+            holdout_block["out_of_sample_double_friction"] = trading_metrics(oos_stress)
+        result["holdout"] = holdout_block
+
+    return result
 
 
 async def replay_symbol_with_llm(
@@ -394,17 +508,22 @@ def main() -> None:
     parser.add_argument("--symbols", nargs="+", default=["BTCUSDT", "ETHUSDT"])
     parser.add_argument("--forecast-json", default="research/tsfm_bench/results_forecast.json")
     parser.add_argument("--filter-model", default="ewma_t")
-    parser.add_argument("--timeframe", choices=("1h", "4h"), default="4h")
+    parser.add_argument("--timeframe", choices=("15m", "1h", "4h"), default="4h")
     parser.add_argument("--horizon", type=int, default=4)
     parser.add_argument("--min-rr", type=float, default=1.5)
     parser.add_argument("--max-evals", type=int, default=200, help="Max evaluation timestamps (0 = full history)")
+    parser.add_argument("--holdout-ratio", type=float, default=None, help="Chronological OOS fraction, e.g. 0.3")
+    parser.add_argument("--split-date", default=None, help="Fixed UTC ISO split date for holdout, e.g. 2026-09-01")
+    parser.add_argument("--stress-friction", action="store_true", help="Also evaluate with 2x fees and slippage")
     parser.add_argument("--with-llm", action="store_true", help="Run A/B comparison with real Ollama Analyst -> Critic")
     parser.add_argument("--llm-model", default="qwen3.5:4b")
     parser.add_argument("--llm-max-setups", type=int, default=10)
     parser.add_argument("--out", default="research/tsfm_bench/results_replay.json")
     args = parser.parse_args()
 
+    step_minutes = 15 if args.timeframe == "15m" else (60 if args.timeframe == "1h" else 240)
     step_hours = 4 if args.timeframe == "4h" else 1
+    split_ts = _parse_split_date_ms(args.split_date)
     if args.with_llm:
         async def _run_all():
             rows = []
@@ -455,18 +574,35 @@ def main() -> None:
             sym,
             forecast_map=forecast_by_symbol.get(sym),
             min_rr=args.min_rr,
-            step_hours=step_hours,
+            step_minutes=step_minutes,
             max_evals=args.max_evals,
+            holdout_ratio=args.holdout_ratio,
+            split_ts=split_ts,
+            include_double_friction=args.stress_friction,
         )
         out_rows.append(res)
         b = res["strategy_baseline"]
         f = res["with_forecast_filter"]
         ci = b["win_rate_ci95"]
+        rci = b["expectancy_r_ci95"]
         ex = b["exit_reasons"]
+        extra = ""
+        if res.get("double_friction"):
+            df = res["double_friction"]
+            extra += f" | 2xFric: ExpR={df['expectancy_r']:+.3f}R SizedNet={df['sized_net_pnl_pct']:+.2f}%"
+        if res.get("holdout"):
+            oos = res["holdout"]["out_of_sample"]
+            extra += (
+                f" | OOS(n={oos['trades']}): ExpR={oos['expectancy_r']:+.3f}R "
+                f"(CI95 {oos['expectancy_r_ci95'][0]:+.3f}..{oos['expectancy_r_ci95'][1]:+.3f}) "
+                f"SizedNet={oos['sized_net_pnl_pct']:+.2f}%"
+            )
         print(
             f"[Replay {sym} {args.timeframe} · {res['evaluated_timestamps']} bars ({res['window_days']}d)] "
             f"Base: trades={b['trades']} WR={b['win_rate']*100:.1f}% (CI95 {ci[0]*100:.1f}-{ci[1]*100:.1f}%) "
-            f"Net={b['net_pnl_pct']:+.2f}% PF={b['profit_factor']} Payoff={b['payoff_ratio']} DD={b['max_drawdown_pct']:.2f}% "
+            f"ExpR={b['expectancy_r']:+.3f}R (CI95 {rci[0]:+.3f}..{rci[1]:+.3f}) "
+            f"SizedNet={b['sized_net_pnl_pct']:+.2f}% SizedDD={b['sized_max_drawdown_pct']:.2f}% "
+            f"PF={b['profit_factor']} Payoff={b['payoff_ratio']} "
             f"Exits(TP/SL/TO)={ex['take_profit']}/{ex['stop_loss']}/{ex['timeout']}"
             + (
                 f" | +{args.filter_model}: trades={f['trades']} WR={f['win_rate']*100:.1f}% "
@@ -474,6 +610,7 @@ def main() -> None:
                 if f
                 else ""
             )
+            + extra
         )
 
     out_path = Path(args.out)

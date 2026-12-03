@@ -83,10 +83,13 @@ class AgentError(ValueError):
 
 
 def resolve_agy_bin(configured: str = "agy") -> str | None:
-    candidate = (configured or "agy").strip()
-    if not candidate:
+    from .config import validate_agy_bin_value
+
+    try:
+        candidate = validate_agy_bin_value(configured or "agy")
+    except ValueError:
         return None
-    if os.path.sep in candidate:
+    if os.path.sep in candidate or "/" in candidate or "\\" in candidate:
         path = Path(candidate).expanduser()
         return str(path) if path.is_file() and os.access(path, os.X_OK) else None
     found = shutil.which(candidate)
