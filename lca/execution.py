@@ -258,8 +258,21 @@ class BinanceFuturesBroker:
 
         try:
             created = await self.binance.signed("POST", "/fapi/v1/algoOrder", **params)
-        except DataError as exc:
-            raise ExecutionError(f"Không tạo được Algo {order_type} cho {symbol}: {exc}") from exc
+        except DataError as submit_error:
+            # A timeout/transport error can happen after Binance accepted the request.
+            # Recover by the deterministic clientAlgoId before ever submitting a duplicate.
+            try:
+                created = await self.binance.signed(
+                    "GET", "/fapi/v1/algoOrder", clientAlgoId=client_algo_id
+                )
+            except DataError:
+                raise ExecutionError(
+                    f"Không tạo hoặc truy vấn được Algo {order_type} cho {symbol}: {submit_error}"
+                ) from submit_error
+            if not isinstance(created, dict) or not created.get("algoId"):
+                raise ExecutionError(
+                    f"Binance không xác nhận Algo {client_algo_id} sau lỗi gửi lệnh: {submit_error}"
+                ) from submit_error
 
         if not isinstance(created, dict) or not created.get("algoId"):
             raise ExecutionError(f"Binance không trả algoId hợp lệ cho {symbol} {order_type}")
@@ -384,8 +397,6 @@ class BinanceFuturesBroker:
             raise ExecutionError(
                 f"Khối lượng TP1 khớp ({actual_qty:g}) lớn hơn vị thế nội bộ ({float(pos['quantity']):g})"
             )
-        if actual_fee <= 0:
-            actual_fee = float(avg_price) * actual_qty * (float(fee_bps) / 10_000.0)
         return {
             "fill_price": float(avg_price),
             "closed_qty": min(actual_qty, float(pos["quantity"])),
@@ -568,10 +579,30 @@ class BinanceFuturesBroker:
         self._assert_armed()
         sym = normalize_symbol(pos["symbol"])
         cleanup_warnings: list[str] = []
-        try:
-            await self.binance.signed("DELETE", "/fapi/v1/allOpenOrders", symbol=sym)
-        except DataError as exc:
-            cleanup_warnings.append(f"Không hủy được plain open orders của {sym}: {exc}")
+        risk_rows = await self.binance.signed("GET", "/fapi/v2/positionRisk", symbol=sym)
+        raw_amt = 0.0
+        for row in risk_rows if isinstance(risk_rows, list) else []:
+            if row.get("symbol") == sym:
+                raw_amt = float(row.get("positionAmt") or 0.0)
+                break
+        expected_sign = 1 if pos["direction"] == "LONG" else -1
+        if raw_amt and raw_amt * expected_sign <= 0:
+            raise ExecutionError(
+                f"Chiều vị thế Binance {sym} không khớp với vị thế bot; giữ nguyên lệnh bảo vệ để đối soát thủ công"
+            )
+
+        amt = abs(raw_amt)
+        if amt > 0:
+            rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(sym))
+            expected_qty = float(pos["quantity"])
+            tolerance = max(float(rules.step_size), expected_qty * 1e-6)
+            if abs(amt - expected_qty) > tolerance:
+                raise ExecutionError(
+                    f"Khối lượng Binance {amt:g} {sym} lệch vị thế bot {expected_qty:g}; "
+                    "không tự đóng để tránh tác động vị thế ngoài bot"
+                )
+
+        # Cancel only order IDs owned by this bot. Never wipe unrelated manual orders on the symbol.
         for key in ("sl_order_id", "tp_order_id", "tp1_order_id"):
             order_id = pos.get(key)
             if not order_id:
@@ -579,14 +610,8 @@ class BinanceFuturesBroker:
             try:
                 await self._cancel_algo_or_legacy_order(sym, str(order_id))
             except ExecutionError as exc:
-                # A reduce-only market exit is still attempted; stale close-position orders cannot reverse exposure.
                 cleanup_warnings.append(str(exc))
-        risk_rows = await self.binance.signed("GET", "/fapi/v2/positionRisk", symbol=sym)
-        amt = 0.0
-        for row in risk_rows if isinstance(risk_rows, list) else []:
-            if row.get("symbol") == sym:
-                amt = abs(float(row.get("positionAmt") or 0.0))
-                break
+
         if amt <= 0:
             trades = await self.binance.signed("GET", "/fapi/v1/userTrades", symbol=sym, limit=5)
             last_trade = trades[-1] if isinstance(trades, list) and trades else None
@@ -597,7 +622,6 @@ class BinanceFuturesBroker:
             return {"exit_price": exit_price, "exit_fee": exit_fee, "exchange_order_id": None,
                     "warnings": cleanup_warnings}
 
-        rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(sym))
         q_qty = rules.quantize_qty(amt)
         exit_side = "SELL" if pos["direction"] == "LONG" else "BUY"
         order = await self.binance.signed(
