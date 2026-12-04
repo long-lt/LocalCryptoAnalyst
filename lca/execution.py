@@ -336,6 +336,22 @@ class BinanceFuturesBroker:
                 return False
             raise ExecutionError(f"Không hủy được legacy order {stored_id}: {exc}") from exc
 
+    async def _cancel_algo_client_id(self, client_algo_id: str) -> bool:
+        """Best-effort cancellation when a create request was accepted but its response was lost."""
+        if not client_algo_id:
+            return True
+        try:
+            await self.binance.signed(
+                "DELETE", "/fapi/v1/algoOrder", clientAlgoId=client_algo_id
+            )
+            return True
+        except DataError as exc:
+            if _is_order_not_found(exc):
+                return False
+            raise ExecutionError(
+                f"Không hủy được Algo theo clientAlgoId {client_algo_id}: {exc}"
+            ) from exc
+
     async def confirm_tp1_fill(self, pos: dict, *, fee_bps: float) -> dict | None:
         """Return TP1 settlement only after Binance confirms actual execution and commissions."""
         self._assert_armed()
@@ -480,14 +496,21 @@ class BinanceFuturesBroker:
         tp1_order_id = None
         warnings: list[str] = []
         entry_identity = client_id or f"{sym}:{time.time_ns()}"
+        sl_client_id = _algo_client_id("sl", entry_identity)
         try:
             sl_resp = await self._place_algo_order(
                 sym, exit_side, "STOP_MARKET", q_stop,
-                client_algo_id=_algo_client_id("sl", entry_identity),
+                client_algo_id=sl_client_id,
                 close_position=True,
             )
             sl_order_id = f"algo:{sl_resp['algoId']}"
         except Exception as exc:
+            # A response timeout may hide an accepted Algo. Cancel it by client ID before rollback.
+            cleanup_error = None
+            try:
+                await self._cancel_algo_client_id(sl_client_id)
+            except ExecutionError as cancel_exc:
+                cleanup_error = cancel_exc
             # Fail-safe: never leave a naked live position without a protective stop-loss.
             try:
                 await self.binance.signed(
@@ -504,34 +527,48 @@ class BinanceFuturesBroker:
                 raise ExecutionError(
                     f"NGUY HIỂM: Lỗi đặt Algo SL {sym} ({exc}) VÀ đóng khẩn thất bại ({close_exc})"
                 ) from close_exc
+            if cleanup_error is not None:
+                raise ExecutionError(
+                    f"Đã đóng khẩn {sym} sau lỗi SL nhưng không xác minh/hủy được Algo theo client ID: {cleanup_error}"
+                ) from cleanup_error
             raise ExecutionError(
                 f"Không đặt/xác minh được Algo SL trên sàn ({exc}); đã gửi đóng khẩn vị thế {sym}"
             ) from exc
 
+        tp_client_id = _algo_client_id("tp", entry_identity)
         try:
             tp_resp = await self._place_algo_order(
                 sym, exit_side, "TAKE_PROFIT_MARKET", q_target,
-                client_algo_id=_algo_client_id("tp", entry_identity),
+                client_algo_id=tp_client_id,
                 close_position=True,
             )
             tp_order_id = f"algo:{tp_resp['algoId']}"
         except Exception as exc:
+            try:
+                await self._cancel_algo_client_id(tp_client_id)
+            except ExecutionError as cancel_exc:
+                warnings.append(f"Không xác minh/hủy được TP2 Algo theo client ID: {cancel_exc}")
             # The hard stop remains active. Local position monitoring can still execute the target.
             warnings.append(f"Không đặt được TP2 Algo trên sàn; chỉ còn SL native và giám sát local: {exc}")
 
         if q_tp1 is not None:
             tp1_qty = rules.quantize_qty(Decimal(str(exec_qty)) * Decimal("0.5"))
             if tp1_qty >= rules.min_qty and (tp1_qty * q_tp1) >= rules.min_notional:
+                tp1_client_id = _algo_client_id("tp1", entry_identity)
                 try:
                     tp1_resp = await self._place_algo_order(
                         sym, exit_side, "TAKE_PROFIT_MARKET", q_tp1,
-                        client_algo_id=_algo_client_id("tp1", entry_identity),
+                        client_algo_id=tp1_client_id,
                         quantity=tp1_qty,
                         reduce_only=True,
                     )
                     tp1_order_id = f"algo:{tp1_resp['algoId']}"
                 except Exception as exc:
-                    # Do not expose tp1 to Trader: it must never assume a partial fill without an exchange order.
+                    try:
+                        await self._cancel_algo_client_id(tp1_client_id)
+                    except ExecutionError as cancel_exc:
+                        warnings.append(f"Không xác minh/hủy được TP1 Algo theo client ID: {cancel_exc}")
+                    # Do not expose tp1 to Trader: never assume a partial fill without a verified order.
                     q_tp1 = None
                     warnings.append(f"Không đặt được TP1 Algo; tắt TP1 cho vị thế này: {exc}")
             else:
