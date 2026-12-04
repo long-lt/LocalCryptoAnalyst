@@ -95,6 +95,8 @@ def test_binance_futures_broker_lifecycle_and_sl_failsafe():
     calls = []
 
     def make_handler(*, fail_sl=False):
+        algos = {}
+
         def handler(request):
             path = request.url.path
             params = {k: v[0] for k, v in parse_qs(request.url.query.decode("utf-8")).items()}
@@ -110,6 +112,8 @@ def test_binance_futures_broker_lifecycle_and_sl_failsafe():
                         {"filterType": "MIN_NOTIONAL", "notional": "5.0"},
                     ],
                 }]})
+            if path == "/fapi/v1/positionSide/dual":
+                return httpx.Response(200, json={"dualSidePosition": False})
             if path == "/fapi/v1/marginType":
                 return httpx.Response(400, json={"code": -4046, "msg": "No need to change margin type."})
             if path == "/fapi/v1/leverage":
@@ -118,18 +122,25 @@ def test_binance_futures_broker_lifecycle_and_sl_failsafe():
                 otype = params.get("type")
                 if otype == "MARKET" and params.get("reduceOnly") != "true":
                     return httpx.Response(200, json={"orderId": 1001, "avgPrice": "50000.0", "executedQty": "0.010"})
-                if otype == "STOP_MARKET":
-                    if fail_sl:
-                        return httpx.Response(400, json={"code": -2021, "msg": "Order would immediately trigger."})
-                    return httpx.Response(200, json={"orderId": 1002})
-                if otype == "TAKE_PROFIT_MARKET":
-                    return httpx.Response(200, json={"orderId": 1003 if params.get("closePosition") == "true" else 1004})
                 if otype == "MARKET" and params.get("reduceOnly") == "true":
                     return httpx.Response(200, json={"orderId": 1099, "avgPrice": "49990.0", "executedQty": "0.010"})
+            if path == "/fapi/v1/algoOrder" and request.method == "POST":
+                if fail_sl and params["type"] == "STOP_MARKET":
+                    return httpx.Response(400, json={"code": -2021, "msg": "Order would immediately trigger."})
+                algo_id = 1002 + len(algos)
+                algos[str(algo_id)] = {"algoId": algo_id, "clientAlgoId": params["clientAlgoId"], "algoStatus": "NEW"}
+                return httpx.Response(200, json=algos[str(algo_id)])
+            if path == "/fapi/v1/algoOrder" and request.method == "GET":
+                row = algos.get(params.get("algoId"))
+                if row is None:
+                    return httpx.Response(400, json={"code": -2013, "msg": "Order does not exist."})
+                return httpx.Response(200, json=row)
+            if path == "/fapi/v1/algoOrder" and request.method == "DELETE":
+                if params.get("algoId") not in algos:
+                    return httpx.Response(400, json={"code": -2013, "msg": "Order does not exist."})
+                return httpx.Response(200, json={"algoId": int(params["algoId"])})
             if path == "/fapi/v1/order" and request.method == "DELETE":
                 return httpx.Response(200, json={"orderId": int(params["orderId"])})
-            if path == "/fapi/v1/allOpenOrders":
-                return httpx.Response(200, json={"code": 200})
             if path == "/fapi/v2/positionRisk":
                 return httpx.Response(200, json=[{"symbol": "BTCUSDT", "positionAmt": "0.0", "entryPrice": "50000"}])
             if path == "/fapi/v2/balance":
@@ -160,13 +171,13 @@ def test_binance_futures_broker_lifecycle_and_sl_failsafe():
             )
             assert opened["execution_mode"] == "testnet"
             assert opened["exchange_order_id"] == "1001"
-            assert opened["sl_order_id"] == "1002"
-            assert opened["tp_order_id"] == "1003"
-            assert opened["tp1_order_id"] == "1004"
+            assert opened["sl_order_id"] == "algo:1002"
+            assert opened["tp_order_id"] == "algo:1003"
+            assert opened["tp1_order_id"] == "algo:1004"
 
-            moved = await broker.move_stop({"symbol": "BTCUSDT", "direction": "LONG", "sl_order_id": "1002"}, 50000.0)
-            assert moved["sl_order_id"] == "1002"
-            assert any(m == "DELETE" and p == "/fapi/v1/order" for m, p, _ in calls)
+            moved = await broker.move_stop({"symbol": "BTCUSDT", "direction": "LONG", "sl_order_id": "algo:1002"}, 50000.0)
+            assert moved["sl_order_id"] == "algo:1005"
+            assert any(m == "DELETE" and p == "/fapi/v1/algoOrder" and q.get("algoId") == "1002" for m, p, q in calls)
 
             rec = await broker.reconcile([{"id": "p1", "symbol": "BTCUSDT", "entry": 50000.0}])
             assert rec["exchange_closed"] == [{"pos_id": "p1", "symbol": "BTCUSDT", "exit_price": 51500.0}]

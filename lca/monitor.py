@@ -244,6 +244,9 @@ def build_broker(http: httpx.AsyncClient, market_client: Binance, settings: Sett
         exec_client,
         mode=settings.execution_mode,
         live_trading_armed=settings.live_trading_armed,
+        # Live entries stay blocked until the execution layer has passed testnet verification.
+        # Closing and protecting existing positions remains available in every mode.
+        entries_enabled=settings.execution_mode == "testnet" and settings.allow_testnet_entries,
     )
 
 

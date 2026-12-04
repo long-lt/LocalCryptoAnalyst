@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 import hashlib
 from math import isfinite
+import re
 import time
 from typing import Literal
 
@@ -13,6 +14,24 @@ from .binance import DataError, normalize_symbol
 
 class ExecutionError(DataError):
     pass
+
+
+class ExecutionUnknown(ExecutionError):
+    """An entry may exist on the exchange; the caller must reconcile before doing anything else."""
+
+
+INTENT_MISSING_GRACE_MS = 60_000
+
+
+def entry_client_id(identity: str) -> str:
+    return f"lca_{identity[:20]}"
+
+
+def _definitely_rejected(exc: Exception) -> bool:
+    """True only when Binance answered with an explicit 4xx rejection of this request."""
+    match = re.search(r"HTTP 4\d\d \((-\d+):", str(exc))
+    # -1006/-1007: execution status unknown. -4116: this client ID was already used.
+    return bool(match) and match.group(1) not in ("-1006", "-1007", "-4116")
 
 
 def _d(value, default: str = "0") -> Decimal:
@@ -204,12 +223,14 @@ class PaperBroker:
 class BinanceFuturesBroker:
     """Real Binance USD-M Futures execution adapter (Testnet or Mainnet Live)."""
 
-    def __init__(self, binance, *, mode: Literal["testnet", "live"], live_trading_armed: bool = False):
+    def __init__(self, binance, *, mode: Literal["testnet", "live"], live_trading_armed: bool = False,
+                 entries_enabled: bool = True):
         if mode not in ("testnet", "live"):
             raise ValueError("BinanceFuturesBroker chỉ hỗ trợ mode 'testnet' hoặc 'live'")
         self.binance = binance
         self.mode = mode
         self.live_trading_armed = bool(live_trading_armed)
+        self.entries_enabled = bool(entries_enabled)
 
     def _assert_armed(self) -> None:
         if self.mode == "live" and not self.live_trading_armed:
@@ -375,6 +396,7 @@ class BinanceFuturesBroker:
         else:
             # Backward compatibility: older bot versions stored a plain conditional orderId.
             actual_order_id = stored_tp1_id
+            algo_id = stored_tp1_id
             algo = {}
         try:
             order = await self.binance.signed(
@@ -444,6 +466,79 @@ class BinanceFuturesBroker:
             "exchange_order_id": actual_order_id,
         }
 
+    async def _lookup_order(self, symbol: str, client_order_id: str) -> dict:
+        return await self.binance.signed(
+            "GET", "/fapi/v1/order", symbol=symbol, origClientOrderId=client_order_id
+        )
+
+    async def _submit_entry(self, symbol: str, side: str, quantity: Decimal, client_order_id: str) -> dict:
+        """Send the MARKET entry exactly once; resolve unclear outcomes by client order ID."""
+        try:
+            order = await self.binance.signed(
+                "POST", "/fapi/v1/order", symbol=symbol, side=side, type="MARKET",
+                quantity=_fmt_dec(quantity), newClientOrderId=client_order_id,
+                newOrderRespType="RESULT",
+            )
+            if (_d(order.get("executedQty")) > 0
+                    and order.get("status") not in ("NEW", "PARTIALLY_FILLED")):
+                return order
+            submit_error: Exception = ExecutionError("phản hồi chưa xác nhận khớp lệnh")
+        except DataError as exc:
+            if _definitely_rejected(exc):
+                raise ExecutionError(f"Binance từ chối lệnh MARKET {symbol}: {exc}") from exc
+            submit_error = exc
+        try:
+            order = await self._lookup_order(symbol, client_order_id)
+        except DataError as exc:
+            raise ExecutionUnknown(
+                f"Chưa rõ lệnh MARKET {symbol} ({client_order_id}) đã tới sàn hay chưa: {submit_error}"
+            ) from exc
+        if order.get("status") in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+            if _d(order.get("executedQty")) > 0:
+                return order
+            raise ExecutionError(f"Lệnh MARKET {symbol} không khớp được khối lượng")
+        raise ExecutionUnknown(f"Lệnh MARKET {symbol} ({client_order_id}) chưa kết thúc trên sàn")
+
+    async def recover_entry(self, intent: dict, *, now_ms: int) -> str:
+        """Resolve an entry that has no local position. Never re-sends an entry.
+
+        Returns "empty" (nothing filled), "flat" (filled, already gone), "flattened"
+        (filled and closed here), "pending" (ask again later) or "manual".
+        """
+        self._assert_armed()
+        symbol = normalize_symbol(intent["symbol"])
+        try:
+            order = await self._lookup_order(symbol, intent["client_order_id"])
+        except DataError as exc:
+            if not _is_order_not_found(exc) or now_ms - intent["created_at"] < INTENT_MISSING_GRACE_MS:
+                return "pending"
+            order = None
+        if order is not None and order.get("status") not in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
+            return "pending"
+        filled = _d((order or {}).get("executedQty"))
+        rows = await self.binance.signed("GET", "/fapi/v2/positionRisk", symbol=symbol)
+        amount = next((_d(r.get("positionAmt")) for r in rows if r.get("symbol") == symbol), Decimal("0"))
+        if filled <= 0:
+            if order is None and amount != 0:
+                return "manual"
+            return "empty"
+        sign = 1 if intent["direction"] == "LONG" else -1
+        outcome = "flat"
+        if amount != 0:
+            if amount != sign * filled:
+                return "manual"
+            await self._assert_one_way_mode()
+            closed = await self.binance.signed(
+                "POST", "/fapi/v1/order", symbol=symbol, side="SELL" if sign > 0 else "BUY",
+                type="MARKET", quantity=_fmt_dec(filled), reduceOnly="true", newOrderRespType="RESULT",
+            )
+            if _d(closed.get("executedQty")) < filled:
+                return "pending"
+            outcome = "flattened"
+        for prefix in ("sl", "tp", "tp1"):
+            await self._cancel_algo_client_id(_algo_client_id(prefix, intent["analysis_id"]))
+        return outcome
+
     async def open_position(
         self,
         symbol: str,
@@ -460,6 +555,8 @@ class BinanceFuturesBroker:
         client_id: str = "",
     ) -> dict:
         _ = slippage_bps
+        if not self.entries_enabled:
+            raise ExecutionError(f"Lệnh vào mới ở chế độ {self.mode} đang bị chặn")
         self._assert_armed()
         await self._assert_one_way_mode()
         sym = normalize_symbol(symbol)
@@ -475,21 +572,12 @@ class BinanceFuturesBroker:
 
         entry_side = "BUY" if direction == "LONG" else "SELL"
         exit_side = "SELL" if direction == "LONG" else "BUY"
-        cid = f"lca_{client_id[:20]}" if client_id else None
-        order = await self.binance.signed(
-            "POST",
-            "/fapi/v1/order",
-            symbol=sym,
-            side=entry_side,
-            type="MARKET",
-            quantity=_fmt_dec(q_qty),
-            newClientOrderId=cid,
-            newOrderRespType="RESULT",
-        )
+        cid = entry_client_id(client_id or str(time.time_ns()))
+        order = await self._submit_entry(sym, entry_side, q_qty, cid)
         exec_qty = float(order.get("executedQty") or 0.0)
         avg_price = float(order.get("avgPrice") or mark_price)
         if exec_qty <= 0 or avg_price <= 0:
-            raise ExecutionError(f"Lệnh MARKET {sym} không khớp được khối lượng")
+            raise ExecutionUnknown(f"Lệnh MARKET {sym} thiếu giá hoặc khối lượng khớp")
 
         sl_order_id = None
         tp_order_id = None
@@ -524,7 +612,7 @@ class BinanceFuturesBroker:
                     newOrderRespType="RESULT",
                 )
             except Exception as close_exc:
-                raise ExecutionError(
+                raise ExecutionUnknown(
                     f"NGUY HIỂM: Lỗi đặt Algo SL {sym} ({exc}) VÀ đóng khẩn thất bại ({close_exc})"
                 ) from close_exc
             if cleanup_error is not None:
