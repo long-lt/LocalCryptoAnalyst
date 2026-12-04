@@ -1,0 +1,311 @@
+import asyncio
+
+import pytest
+
+from lca.binance import DataError
+from lca.execution import BinanceFuturesBroker, ExecutionError
+
+
+class FakeBinance:
+    def __init__(self):
+        self.calls = []
+        self.algos = {}
+        self.orders = {}
+        self.user_trades = []
+        self.next_algo_id = 100
+        self.next_order_id = 500
+        self.fail_algo_types = set()
+        self.position_amt = 1.0
+
+    def has_credentials(self):
+        return True
+
+    async def symbol_filters(self, symbol):
+        return {
+            "symbol": symbol,
+            "tick_size": "0.1",
+            "step_size": "0.001",
+            "min_qty": "0.001",
+            "max_qty": "100000",
+            "min_notional": "5",
+        }
+
+    async def signed(self, method, route, **params):
+        self.calls.append((method, route, params.copy()))
+        if route in ("/fapi/v1/marginType", "/fapi/v1/leverage"):
+            return {"ok": True}
+
+        if route == "/fapi/v1/order" and method == "POST":
+            order_id = self.next_order_id
+            self.next_order_id += 1
+            if params.get("type") == "MARKET" and not params.get("reduceOnly"):
+                return {
+                    "orderId": order_id,
+                    "executedQty": params.get("quantity", "1"),
+                    "avgPrice": "100",
+                }
+            return {
+                "orderId": order_id,
+                "executedQty": params.get("quantity", "1"),
+                "avgPrice": "111",
+                "status": "FILLED",
+            }
+
+        if route == "/fapi/v1/order" and method == "GET":
+            return self.orders[str(params["orderId"])]
+
+        if route == "/fapi/v1/order" and method == "DELETE":
+            return {"orderId": params["orderId"], "status": "CANCELED"}
+
+        if route == "/fapi/v1/algoOrder" and method == "POST":
+            order_type = params["type"]
+            if order_type in self.fail_algo_types:
+                raise DataError("Binance /fapi/v1/algoOrder: HTTP 400 (-1000: rejected)")
+            algo_id = self.next_algo_id
+            self.next_algo_id += 1
+            row = {
+                "algoId": algo_id,
+                "clientAlgoId": params["clientAlgoId"],
+                "symbol": params["symbol"],
+                "orderType": order_type,
+                "algoStatus": "NEW",
+                "triggerPrice": params["triggerPrice"],
+                "quantity": params.get("quantity"),
+                "closePosition": params.get("closePosition") == "true",
+                "reduceOnly": params.get("reduceOnly") == "true",
+                "actualOrderId": "",
+            }
+            self.algos[str(algo_id)] = row
+            return row.copy()
+
+        if route == "/fapi/v1/algoOrder" and method == "GET":
+            if params.get("algoId") is not None:
+                return self.algos[str(params["algoId"])].copy()
+            for row in self.algos.values():
+                if row["clientAlgoId"] == params.get("clientAlgoId"):
+                    return row.copy()
+            raise DataError("Binance /fapi/v1/algoOrder: HTTP 400 (-2013: Order does not exist)")
+
+        if route == "/fapi/v1/algoOrder" and method == "DELETE":
+            row = self.algos.get(str(params.get("algoId")))
+            if row is None:
+                raise DataError("Binance /fapi/v1/algoOrder: HTTP 400 (-2013: Order does not exist)")
+            row["algoStatus"] = "CANCELED"
+            return {"algoId": row["algoId"], "code": 200}
+
+        if route == "/fapi/v1/userTrades":
+            return self.user_trades
+
+        if route == "/fapi/v2/positionRisk":
+            return [{
+                "symbol": "BTCUSDT",
+                "positionAmt": str(self.position_amt),
+                "entryPrice": "100",
+                "unRealizedProfit": "0",
+            }]
+
+        if route == "/fapi/v2/balance":
+            return [{"asset": "USDT", "balance": "1000", "availableBalance": "800"}]
+
+        raise AssertionError(f"Unexpected Binance call: {method} {route} {params}")
+
+
+def _broker(client=None):
+    return BinanceFuturesBroker(client or FakeBinance(), mode="testnet")
+
+
+def test_live_entry_routes_sl_tp_and_tp1_through_algo_service():
+    client = FakeBinance()
+    broker = _broker(client)
+
+    result = asyncio.run(broker.open_position(
+        "BTCUSDT",
+        "LONG",
+        mark_price=100,
+        quantity=1,
+        leverage=2,
+        stop=90,
+        target=120,
+        tp1=110,
+        client_id="analysis-123",
+    ))
+
+    algo_posts = [
+        params for method, route, params in client.calls
+        if method == "POST" and route == "/fapi/v1/algoOrder"
+    ]
+    assert [row["type"] for row in algo_posts] == [
+        "STOP_MARKET", "TAKE_PROFIT_MARKET", "TAKE_PROFIT_MARKET"
+    ]
+    assert all(row["algoType"] == "CONDITIONAL" for row in algo_posts)
+    assert all(row["workingType"] == "MARK_PRICE" for row in algo_posts)
+    assert all("triggerPrice" in row and "stopPrice" not in row for row in algo_posts)
+    assert algo_posts[0]["closePosition"] == "true"
+    assert algo_posts[1]["closePosition"] == "true"
+    assert algo_posts[2]["reduceOnly"] == "true"
+    assert algo_posts[2]["quantity"] == "0.5"
+
+    plain_order_types = [
+        params.get("type") for method, route, params in client.calls
+        if method == "POST" and route == "/fapi/v1/order"
+    ]
+    assert plain_order_types == ["MARKET"]
+    assert result["sl_order_id"] == "100"
+    assert result["tp_order_id"] == "101"
+    assert result["tp1_order_id"] == "102"
+    assert result["tp1"] == 110.0
+    assert result["warnings"] == []
+
+
+def test_move_stop_places_and_verifies_new_stop_before_canceling_legacy_stop():
+    client = FakeBinance()
+    broker = _broker(client)
+    pos = {
+        "id": "position-1",
+        "symbol": "BTCUSDT",
+        "direction": "LONG",
+        "sl_order_id": "77",  # pre-migration plain orderId
+    }
+
+    result = asyncio.run(broker.move_stop(pos, 101))
+
+    relevant = [
+        (method, route, params)
+        for method, route, params in client.calls
+        if route in ("/fapi/v1/algoOrder", "/fapi/v1/order")
+    ]
+    post_index = next(i for i, item in enumerate(relevant)
+                      if item[0] == "POST" and item[1] == "/fapi/v1/algoOrder")
+    verify_index = next(i for i, item in enumerate(relevant)
+                        if item[0] == "GET" and item[1] == "/fapi/v1/algoOrder")
+    algo_cancel_index = next(i for i, item in enumerate(relevant)
+                             if item[0] == "DELETE" and item[1] == "/fapi/v1/algoOrder")
+    legacy_cancel_index = next(i for i, item in enumerate(relevant)
+                               if item[0] == "DELETE" and item[1] == "/fapi/v1/order")
+    assert post_index < verify_index < algo_cancel_index < legacy_cancel_index
+    assert result["stop"] == 101
+    assert result["sl_order_id"] == "100"
+
+
+def test_failed_replacement_keeps_old_stop_and_does_not_cancel_it():
+    client = FakeBinance()
+    client.fail_algo_types.add("STOP_MARKET")
+    broker = _broker(client)
+
+    with pytest.raises(ExecutionError, match="Không tạo được Algo STOP_MARKET"):
+        asyncio.run(broker.move_stop({
+            "id": "position-1",
+            "symbol": "BTCUSDT",
+            "direction": "LONG",
+            "sl_order_id": "77",
+        }, 101))
+
+    assert not any(method == "DELETE" for method, _, _ in client.calls)
+    assert not any(route == "/fapi/v1/order" and params.get("orderId") == "77"
+                   for _, route, params in client.calls)
+
+
+def test_tp1_is_booked_only_after_actual_order_and_user_trade_are_visible():
+    client = FakeBinance()
+    client.algos["900"] = {
+        "algoId": 900,
+        "symbol": "BTCUSDT",
+        "algoStatus": "FINISHED",
+        "actualOrderId": "501",
+        "actualPrice": "111.2",
+    }
+    client.orders["501"] = {
+        "orderId": 501,
+        "status": "FILLED",
+        "executedQty": "0.4",
+        "avgPrice": "111.2",
+    }
+    client.user_trades = [{
+        "orderId": 501,
+        "qty": "0.4",
+        "commission": "0.002",
+        "commissionAsset": "USDT",
+    }]
+    broker = _broker(client)
+
+    result = asyncio.run(broker.confirm_tp1_fill({
+        "symbol": "BTCUSDT",
+        "direction": "LONG",
+        "quantity": 1.0,
+        "tp1_order_id": "900",
+    }, fee_bps=5))
+
+    assert result == {
+        "fill_price": 111.2,
+        "closed_qty": 0.4,
+        "exit_fee": 0.002,
+        "exchange_order_id": "501",
+    }
+
+
+def test_pending_tp1_order_does_not_create_a_local_partial_fill():
+    client = FakeBinance()
+    client.algos["901"] = {
+        "algoId": 901,
+        "symbol": "BTCUSDT",
+        "algoStatus": "NEW",
+        "actualOrderId": "",
+    }
+    broker = _broker(client)
+
+    result = asyncio.run(broker.confirm_tp1_fill({
+        "symbol": "BTCUSDT",
+        "direction": "LONG",
+        "quantity": 1.0,
+        "tp1_order_id": "901",
+    }, fee_bps=5))
+
+    assert result is None
+    assert not any(route == "/fapi/v1/userTrades" for _, route, _ in client.calls)
+
+
+def test_close_only_cancels_bot_owned_orders_and_checks_exchange_quantity():
+    client = FakeBinance()
+    broker = _broker(client)
+
+    result = asyncio.run(broker.close_position({
+        "id": "position-1",
+        "symbol": "BTCUSDT",
+        "direction": "LONG",
+        "quantity": 1.0,
+        "sl_order_id": None,
+        "tp_order_id": None,
+        "tp1_order_id": None,
+    }, mark_price=100, reason="MANUAL", fee_bps=5))
+
+    assert result["exit_price"] == 111
+    assert result["warnings"] == []
+    assert not any(route == "/fapi/v1/allOpenOrders" for _, route, _ in client.calls)
+    close_orders = [
+        params for method, route, params in client.calls
+        if method == "POST" and route == "/fapi/v1/order"
+    ]
+    assert len(close_orders) == 1
+    assert close_orders[0]["reduceOnly"] == "true"
+    assert close_orders[0]["quantity"] == "1"
+
+
+def test_close_refuses_to_overwrite_unmanaged_exchange_quantity():
+    client = FakeBinance()
+    client.position_amt = 1.75
+    broker = _broker(client)
+
+    with pytest.raises(ExecutionError, match="lệch vị thế bot"):
+        asyncio.run(broker.close_position({
+            "id": "position-1",
+            "symbol": "BTCUSDT",
+            "direction": "LONG",
+            "quantity": 1.0,
+            "sl_order_id": "88",
+            "tp_order_id": None,
+            "tp1_order_id": None,
+        }, mark_price=100, reason="MANUAL", fee_bps=5))
+
+    assert not any(method == "DELETE" for method, _, _ in client.calls)
+    assert not any(method == "POST" and route == "/fapi/v1/order"
+                   for method, route, _ in client.calls)
