@@ -17,7 +17,10 @@ Bot giao dịch **Binance USDⓈ-M Futures** chạy cục bộ, thuần **determ
 3. **Thực thi lệnh & Quản trị rủi ro (`execution.py`, `risk.py`, `trader.py`, `monitor.py`, `store.py`, `trader_backup.py`)**
    - **Execution Modes (`execution.py`):**
      - `paper` (mặc định): Mô phỏng trượt giá (`PAPER_SLIPPAGE_BPS`), làm tròn tick/lot theo `SymbolRules` của sàn.
-     - `testnet` / `live` (`BinanceFuturesBroker`): Ký HMAC-SHA256 (`Binance.signed()`), thiết lập isolated margin & đòn bẩy, đặt lệnh `MARKET`, gắn native `STOP_MARKET` (tự động emergency rollback `reduceOnly` nếu gắn SL thất bại) và `TAKE_PROFIT_MARKET`, hỗ trợ dời SL về hòa vốn (`move_stop`) và đối chiếu vị thế sàn (`POST /api/trader/reconcile`).
+     - `testnet` / `live` (`BinanceFuturesBroker`): Ký HMAC-SHA256 (`Binance.signed()`), thiết lập isolated margin & đòn bẩy, đặt lệnh vào `MARKET`, và đặt SL/TP/TP1 conditional qua Binance Algo Service (`POST /fapi/v1/algoOrder`). Lệnh mới được đọc lại để xác minh trạng thái `NEW`; TP1 chỉ được ghi nhận sau khi đối soát Algo order, actual order và `userTrades` để lấy khối lượng/giá/phí khớp thực tế.
+     - Khi dời SL, bot đặt và xác minh SL mới trước, sau đó mới hủy SL cũ. Nếu hủy SL cũ chưa xác nhận được, bot giữ SL mới đang hoạt động và phát cảnh báo thay vì làm mất lớp bảo vệ.
+     - Khi đóng vị thế, bot chỉ hủy các order ID thuộc vị thế do bot quản lý; không hủy toàn bộ lệnh thủ công khác trên cùng symbol. Vị thế lệch khối lượng/chiều so với Binance bị từ chối tự đóng để tránh can thiệp nhầm vị thế ngoài bot.
+     - Các vị thế được tạo trước khi chuyển sang Algo Service vẫn có thể hủy order ID cũ thông qua fallback legacy `DELETE /fapi/v1/order`.
    - **Fail-closed mặc định:** `EXECUTION_MODE=paper` và `LIVE_TRADING_ARMED=false`. Muốn đặt lệnh thật phải cấu hình API key, bật `EXECUTION_MODE=live` và chủ động xác nhận `LIVE_TRADING_ARMED=true`.
    - **Risk Guard & Kill Switch (`risk.py`):** Kiểm tra giới hạn lỗ ngày, chuỗi thua, exposure, số vị thế mở và **Gate 0 Emergency Kill Switch** (`POST /api/trader/kill-switch`) để đóng vị thế và khóa mở lệnh khẩn cấp.
 
@@ -43,6 +46,19 @@ Chạy bằng `python -m research.tsfm_bench.decision_replay --symbols BTCUSDT E
 | `BNBUSDT` | 100 | 32.0% | `-0.236R` | `-16.71%` | `20.86%` | `0.781` | `-0.364R` / `-24.58%` | `+0.024R` / `+2.54%` (`n=34`) |
 
 > **Cảnh báo vận hành:** Biên lợi nhuận hiện tại vẫn mỏng khi chịu ma sát gấp đôi (`2x Friction`) và âm trên toàn lịch sử `BNBUSDT`. Chỉ nên chạy `paper` hoặc `testnet` để theo dõi dài hạn trước khi cân nhắc mở `live`.
+
+## Binance USDⓈ-M Conditional / Algo Orders
+
+Các lệnh conditional `STOP_MARKET`, `TAKE_PROFIT_MARKET`, `STOP`, `TAKE_PROFIT` và `TRAILING_STOP_MARKET` được gửi qua Algo Service, không gửi qua `POST /fapi/v1/order`.
+
+- Tạo lệnh: `POST /fapi/v1/algoOrder` với `algoType=CONDITIONAL` và `triggerPrice`.
+- Truy vấn lệnh: `GET /fapi/v1/algoOrder` bằng `algoId` hoặc `clientAlgoId`.
+- Danh sách lệnh đang mở: `GET /fapi/v1/openAlgoOrders`.
+- Hủy lệnh: `DELETE /fapi/v1/algoOrder` bằng `algoId` hoặc `clientAlgoId`.
+
+Mỗi conditional order được cấp `clientAlgoId` xác định. Nếu request tạo lệnh gặp lỗi kết nối, adapter truy vấn lại theo `clientAlgoId` trước khi cân nhắc gửi lại để giảm nguy cơ tạo lệnh trùng. TP1 live không được suy ra từ Mark Price đơn thuần: bot cần xác minh conditional order đã chuyển thành order thực, đọc khối lượng đã khớp và phí từ `userTrades`.
+
+Tài liệu tham chiếu: [Binance USDⓈ-M Futures Trade REST API](https://developers.binance.com/en/docs/derivatives/usds-margined-futures/trade/rest-api).
 
 ## Cài đặt & Khởi chạy
 
