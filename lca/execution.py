@@ -613,38 +613,41 @@ class BinanceFuturesBroker:
             )
 
         amt = abs(raw_amt)
-        if amt > 0:
-            rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(sym))
-            expected_qty = float(pos["quantity"])
-            tolerance = max(float(rules.step_size), expected_qty * 1e-6)
-            if abs(amt - expected_qty) > tolerance:
-                raise ExecutionError(
-                    f"Khối lượng Binance {amt:g} {sym} lệch vị thế bot {expected_qty:g}; "
-                    "không tự đóng để tránh tác động vị thế ngoài bot"
-                )
-
-        # Cancel only order IDs owned by this bot. Never wipe unrelated manual orders on the symbol.
-        for key in ("sl_order_id", "tp_order_id", "tp1_order_id"):
-            order_id = pos.get(key)
-            if not order_id:
-                continue
-            try:
-                await self._cancel_algo_or_legacy_order(sym, str(order_id))
-            except ExecutionError as exc:
-                cleanup_warnings.append(str(exc))
-
         if amt <= 0:
+            # The exchange may already have closed the position. Clean up only this bot's known order IDs.
+            for key in ("sl_order_id", "tp_order_id", "tp1_order_id"):
+                order_id = pos.get(key)
+                if not order_id:
+                    continue
+                try:
+                    await self._cancel_algo_or_legacy_order(sym, str(order_id))
+                except ExecutionError as exc:
+                    cleanup_warnings.append(str(exc))
             trades = await self.binance.signed("GET", "/fapi/v1/userTrades", symbol=sym, limit=5)
             last_trade = trades[-1] if isinstance(trades, list) and trades else None
             exit_price = float(last_trade["price"]) if last_trade else float(mark_price)
             exit_fee = abs(float(last_trade.get("commission") or 0.0)) if last_trade else (
                 exit_price * float(pos["quantity"]) * (float(fee_bps) / 10_000.0)
             )
-            return {"exit_price": exit_price, "exit_fee": exit_fee, "exchange_order_id": None,
-                    "warnings": cleanup_warnings}
+            return {
+                "exit_price": exit_price,
+                "exit_fee": exit_fee,
+                "exchange_order_id": None,
+                "warnings": cleanup_warnings,
+            }
+
+        rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(sym))
+        expected_qty = float(pos["quantity"])
+        tolerance = max(float(rules.step_size), expected_qty * 1e-6)
+        if abs(amt - expected_qty) > tolerance:
+            raise ExecutionError(
+                f"Khối lượng Binance {amt:g} {sym} lệch vị thế bot {expected_qty:g}; "
+                "không tự đóng để tránh tác động vị thế ngoài bot"
+            )
 
         q_qty = rules.quantize_qty(amt)
         exit_side = "SELL" if pos["direction"] == "LONG" else "BUY"
+        # Keep exchange protection in place until the reduce-only market exit is fully confirmed.
         order = await self.binance.signed(
             "POST",
             "/fapi/v1/order",
@@ -655,8 +658,27 @@ class BinanceFuturesBroker:
             reduceOnly="true",
             newOrderRespType="RESULT",
         )
-        exit_price = float(order.get("avgPrice") or mark_price)
-        exec_qty = float(order.get("executedQty") or amt)
+        exit_price = float(order.get("avgPrice") or 0.0)
+        exec_qty = float(order.get("executedQty") or 0.0)
+        if exec_qty <= 0 or exit_price <= 0:
+            raise ExecutionError(
+                f"Lệnh đóng {sym} chưa có khớp lệnh xác nhận; giữ nguyên SL/TP bảo vệ"
+            )
+        if abs(exec_qty - float(q_qty)) > tolerance:
+            raise ExecutionError(
+                f"Lệnh đóng {sym} chỉ khớp {exec_qty:g}/{float(q_qty):g}; "
+                "vị thế chưa được đánh dấu đóng và SL/TP vẫn được giữ"
+            )
+
+        for key in ("sl_order_id", "tp_order_id", "tp1_order_id"):
+            order_id = pos.get(key)
+            if not order_id:
+                continue
+            try:
+                await self._cancel_algo_or_legacy_order(sym, str(order_id))
+            except ExecutionError as exc:
+                cleanup_warnings.append(str(exc))
+
         exit_fee = exit_price * exec_qty * (float(fee_bps) / 10_000.0)
         return {
             "exit_price": exit_price,
