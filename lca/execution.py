@@ -279,10 +279,15 @@ class BinanceFuturesBroker:
         algo_id = str(created["algoId"])
         try:
             verified = await self.binance.signed("GET", "/fapi/v1/algoOrder", algoId=int(algo_id))
-        except DataError as exc:
-            raise ExecutionError(
-                f"Algo {algo_id} đã được gửi nhưng chưa xác minh được trạng thái trên sàn: {exc}"
-            ) from exc
+        except DataError as first_error:
+            try:
+                verified = await self.binance.signed(
+                    "GET", "/fapi/v1/algoOrder", clientAlgoId=client_algo_id
+                )
+            except DataError as exc:
+                raise ExecutionError(
+                    f"Algo {algo_id} đã được gửi nhưng chưa xác minh được trạng thái trên sàn: {exc}"
+                ) from first_error
         if not isinstance(verified, dict) or str(verified.get("algoId")) != algo_id:
             raise ExecutionError(f"Không xác minh được Algo {algo_id} trên sàn")
         if verified.get("algoStatus") != "NEW":
