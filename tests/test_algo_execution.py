@@ -16,6 +16,7 @@ class FakeBinance:
         self.next_order_id = 500
         self.fail_algo_types = set()
         self.position_amt = 1.0
+        self.dual_side = False
 
     def has_credentials(self):
         return True
@@ -32,6 +33,9 @@ class FakeBinance:
 
     async def signed(self, method, route, **params):
         self.calls.append((method, route, params.copy()))
+        if route == "/fapi/v1/positionSide/dual" and method == "GET":
+            return {"dualSidePosition": self.dual_side}
+
         if route in ("/fapi/v1/marginType", "/fapi/v1/leverage"):
             return {"ok": True}
 
@@ -309,3 +313,27 @@ def test_close_refuses_to_overwrite_unmanaged_exchange_quantity():
     assert not any(method == "DELETE" for method, _, _ in client.calls)
     assert not any(method == "POST" and route == "/fapi/v1/order"
                    for method, route, _ in client.calls)
+
+
+
+def test_live_entry_fails_closed_when_account_is_in_hedge_mode():
+    client = FakeBinance()
+    client.dual_side = True
+    broker = _broker(client)
+
+    with pytest.raises(ExecutionError, match="chỉ hỗ trợ Binance One-way Mode"):
+        asyncio.run(broker.open_position(
+            "BTCUSDT",
+            "LONG",
+            mark_price=100,
+            quantity=1,
+            leverage=2,
+            stop=90,
+            target=120,
+            tp1=110,
+            client_id="analysis-hedge",
+        ))
+
+    assert not any(method == "POST" and route in (
+        "/fapi/v1/order", "/fapi/v1/algoOrder"
+    ) for method, route, _ in client.calls)
