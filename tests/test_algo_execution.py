@@ -199,7 +199,7 @@ def test_failed_replacement_keeps_old_stop_and_does_not_cancel_it():
     client.fail_algo_types.add("STOP_MARKET")
     broker = _broker(client)
 
-    with pytest.raises(ExecutionError, match="Không tạo được Algo STOP_MARKET"):
+    with pytest.raises(ExecutionError, match="Không tạo hoặc truy vấn được Algo STOP_MARKET"):
         asyncio.run(broker.move_stop({
             "id": "position-1",
             "symbol": "BTCUSDT",
