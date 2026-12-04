@@ -22,7 +22,8 @@ Bot giao dịch **Binance USDⓈ-M Futures** chạy cục bộ, thuần **determ
      - Khi đóng vị thế, bot chỉ hủy các order ID thuộc vị thế do bot quản lý; không hủy toàn bộ lệnh thủ công khác trên cùng symbol. Vị thế lệch khối lượng/chiều so với Binance bị từ chối tự đóng để tránh can thiệp nhầm vị thế ngoài bot.
      - Adapter yêu cầu Binance One-way Mode trước khi vào lệnh, dời SL hoặc đóng lệnh; Hedge Mode hiện bị chặn rõ ràng vì chiến lược chưa truyền `positionSide` cho từng leg.
      - Các vị thế được tạo trước khi chuyển sang Algo Service vẫn có thể hủy order ID cũ thông qua fallback legacy `DELETE /fapi/v1/order`.
-   - **Fail-closed mặc định:** `EXECUTION_MODE=paper` và `LIVE_TRADING_ARMED=false`. Muốn đặt lệnh thật phải cấu hình API key, bật `EXECUTION_MODE=live` và chủ động xác nhận `LIVE_TRADING_ARMED=true`.
+   - **Fail-closed mặc định:** `EXECUTION_MODE=paper` và `LIVE_TRADING_ARMED=false`. **Lệnh vào mới ở `live` hiện bị chặn hoàn toàn**; `testnet` chỉ mở khi đặt `ALLOW_TESTNET_ENTRIES=true`. Đóng lệnh và quản lý SL của vị thế đang mở vẫn hoạt động.
+   - **Ý định lệnh:** ở `testnet`/`live`, bot ghi vào DB trước khi gửi lệnh `MARKET`, tra theo `clientOrderId` khi mất phản hồi và không gửi lại. Lệnh khớp mà không có vị thế local được đóng `reduceOnly`; nếu khối lượng trên sàn không khớp, mã đó bị chặn để kiểm tra thủ công.
    - **Risk Guard & Kill Switch (`risk.py`):** Kiểm tra giới hạn lỗ ngày, chuỗi thua, exposure, số vị thế mở và **Gate 0 Emergency Kill Switch** (`POST /api/trader/kill-switch`) để đóng vị thế và khóa mở lệnh khẩn cấp.
 
 4. **Strategy Replay Backtester (`backtest.py`)**
@@ -77,7 +78,8 @@ Mở trình duyệt tại `http://127.0.0.1:8000/`.
 
 - `LCA_DB`: đường dẫn SQLite (mặc định `data/analyst.sqlite3`)
 - `EXECUTION_MODE`: `paper` (mặc định) | `testnet` | `live`
-- `LIVE_TRADING_ARMED`: `false` (mặc định; chỉ đặt `true` khi chủ động giao dịch tiền thật)
+- `LIVE_TRADING_ARMED`: `false` (mặc định; cần `true` để đóng/quản lý vị thế `live`)
+- `ALLOW_TESTNET_ENTRIES`: `false` (mặc định; đặt `true` để cho phép lệnh vào mới trên `testnet`)
 - `WATCHLIST_SYMBOLS`: danh sách mã theo dõi, mặc định `BTCUSDT,ETHUSDT,BNBUSDT`
 - `MIN_RR`, `TRADING_STYLE`, `DETERMINISTIC_STRICT`, `FUTURES_OI_MARK_FILTER`, `AUTO_MANAGE_OPEN_POSITIONS`
 - `PAPER_SLIPPAGE_BPS`: độ trượt giá giả lập cho chế độ `paper` (mặc định `2.0`)
@@ -122,4 +124,4 @@ lca/
 for f in lca/web/*.js; do node --check "$f"; done
 ```
 
-Bộ kiểm thử hiện tại xác nhận **127 passed** (`pytest`) và toàn bộ 6 tệp JS trong `lca/web/` đều hợp lệ cú pháp (`node --check`).
+Bộ kiểm thử hiện tại xác nhận **144 passed** (`pytest`) và toàn bộ 6 tệp JS trong `lca/web/` đều hợp lệ cú pháp (`node --check`).

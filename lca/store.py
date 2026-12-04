@@ -110,6 +110,11 @@ class Store:
                 ON trader_positions(status, opened_at DESC);
                 CREATE INDEX IF NOT EXISTS trader_positions_closed_at
                 ON trader_positions(status, closed_at);
+                CREATE TABLE IF NOT EXISTS order_intents (
+                    analysis_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
+                    client_order_id TEXT NOT NULL, status TEXT NOT NULL, note TEXT,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS entry_checks (
                     analysis_id TEXT PRIMARY KEY, reason TEXT NOT NULL, terminal INTEGER NOT NULL
                 );
@@ -539,14 +544,64 @@ class Store:
             """, (day_start,)).fetchone()
             return dict(row)
 
+    @staticmethod
+    def _entry_conflict(db, analysis_id, symbol, confirmation_at):
+        return db.execute("""
+            SELECT 1 FROM trader_positions
+            WHERE analysis_id=? OR (symbol=? AND (status='OPEN' OR confirmation_at=?))
+        """, (analysis_id, symbol, confirmation_at)).fetchone() is not None
+
+    def has_entry_conflict(self, analysis_id, symbol, confirmation_at):
+        with self.connection() as db:
+            return self._entry_conflict(db, analysis_id, symbol, confirmation_at)
+
+    def reserve_intent(self, analysis_id, symbol, direction, client_order_id, confirmation_at):
+        """Durably record an entry before it is sent. False means it must not be sent."""
+        now = time.time_ns() // 1_000_000
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._entry_conflict(db, analysis_id, symbol, confirmation_at) or db.execute(
+                "SELECT 1 FROM order_intents WHERE analysis_id=? OR (symbol=? AND status='PENDING')",
+                (analysis_id, symbol),
+            ).fetchone():
+                return False
+            db.execute(
+                "INSERT INTO order_intents VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?)",
+                (analysis_id, symbol, direction, client_order_id, now, now),
+            )
+        return True
+
+    def finish_intent(self, analysis_id, status, note=None):
+        with self.connection() as db:
+            db.execute(
+                "UPDATE order_intents SET status=?, note=?, updated_at=? WHERE analysis_id=?",
+                (status, note, time.time_ns() // 1_000_000, analysis_id),
+            )
+
+    def release_intent(self, analysis_id):
+        """Forget an intent only when nothing was sent to the exchange."""
+        with self.connection() as db:
+            db.execute("DELETE FROM order_intents WHERE analysis_id=? AND status='PENDING'", (analysis_id,))
+
+    def pending_intents(self):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM order_intents WHERE status='PENDING' ORDER BY created_at"
+            )]
+
+    def update_position_stop(self, pos_id, *, stop, sl_order_id, risk_amount):
+        with self.connection() as db:
+            db.execute("""
+                UPDATE trader_positions SET stop=?, sl_order_id=COALESCE(?, sl_order_id), risk_amount=?
+                WHERE id=? AND status='OPEN'
+            """, (float(stop), sl_order_id, float(risk_amount), pos_id))
+        return self.get_position(pos_id)
+
     def create_position(self, pos, *, risk_pct, fee_bps, force):
         pos_id = uuid4().hex
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("""
-                SELECT 1 FROM trader_positions
-                WHERE analysis_id=? OR (symbol=? AND (status='OPEN' OR confirmation_at=?))
-            """, (pos["analysis_id"], pos["symbol"], pos["confirmation_at"])).fetchone():
+            if self._entry_conflict(db, pos["analysis_id"], pos["symbol"], pos["confirmation_at"]):
                 return None
             debit = pos["margin"] + pos["entry_fee"]
             updated = db.execute("""
