@@ -571,8 +571,9 @@ class Trader:
         entry_fee_part = float(pos["entry_fee"]) * (closed_qty / qty)
         tp1_realized_pnl = cash_return - closed_margin - entry_fee_part
 
-        # Keep the old stop in the ledger unless the replacement has been verified on Binance.
-        new_stop = old_stop
+        # Paper has no venue order, so breakeven applies at once. Testnet/live keep the old stop
+        # in the ledger unless the replacement has been verified on Binance.
+        new_stop = float(pos["entry"]) if self.broker.mode == "paper" else old_stop
         new_sl_order_id = None
         move_warnings = []
         if self.broker.mode != "paper":

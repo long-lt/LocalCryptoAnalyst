@@ -122,4 +122,4 @@ lca/
 for f in lca/web/*.js; do node --check "$f"; done
 ```
 
-Bộ kiểm thử hiện tại xác nhận **117 passed** (`pytest`) và toàn bộ 6 tệp JS trong `lca/web/` đều hợp lệ cú pháp (`node --check`).
+Bộ kiểm thử hiện tại xác nhận **127 passed** (`pytest`) và toàn bộ 6 tệp JS trong `lca/web/` đều hợp lệ cú pháp (`node --check`).
