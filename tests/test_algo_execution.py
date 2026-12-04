@@ -17,6 +17,7 @@ class FakeBinance:
         self.fail_algo_types = set()
         self.position_amt = 1.0
         self.dual_side = False
+        self.fail_reduce_market = False
 
     def has_credentials(self):
         return True
@@ -42,6 +43,8 @@ class FakeBinance:
         if route == "/fapi/v1/order" and method == "POST":
             order_id = self.next_order_id
             self.next_order_id += 1
+            if params.get("type") == "MARKET" and params.get("reduceOnly") and self.fail_reduce_market:
+                raise DataError("Binance /fapi/v1/order: HTTP 503 (simulated close outage)")
             if params.get("type") == "MARKET" and not params.get("reduceOnly"):
                 return {
                     "orderId": order_id,
@@ -337,3 +340,33 @@ def test_live_entry_fails_closed_when_account_is_in_hedge_mode():
     assert not any(method == "POST" and route in (
         "/fapi/v1/order", "/fapi/v1/algoOrder"
     ) for method, route, _ in client.calls)
+
+
+
+def test_failed_market_exit_keeps_the_exchange_stop_active():
+    client = FakeBinance()
+    client.fail_reduce_market = True
+    client.algos["700"] = {
+        "algoId": 700,
+        "clientAlgoId": "lca_sl_existing",
+        "symbol": "BTCUSDT",
+        "orderType": "STOP_MARKET",
+        "algoStatus": "NEW",
+        "actualOrderId": "",
+    }
+    broker = _broker(client)
+
+    with pytest.raises(DataError, match="simulated close outage"):
+        asyncio.run(broker.close_position({
+            "id": "position-1",
+            "symbol": "BTCUSDT",
+            "direction": "LONG",
+            "quantity": 1.0,
+            "sl_order_id": "700",
+            "tp_order_id": None,
+            "tp1_order_id": None,
+        }, mark_price=100, reason="MANUAL", fee_bps=5))
+
+    assert client.algos["700"]["algoStatus"] == "NEW"
+    assert not any(method == "DELETE" and route == "/fapi/v1/algoOrder"
+                   for method, route, _ in client.calls)
