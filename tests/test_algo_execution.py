@@ -157,9 +157,9 @@ def test_live_entry_routes_sl_tp_and_tp1_through_algo_service():
         if method == "POST" and route == "/fapi/v1/order"
     ]
     assert plain_order_types == ["MARKET"]
-    assert result["sl_order_id"] == "100"
-    assert result["tp_order_id"] == "101"
-    assert result["tp1_order_id"] == "102"
+    assert result["sl_order_id"] == "algo:100"
+    assert result["tp_order_id"] == "algo:101"
+    assert result["tp1_order_id"] == "algo:102"
     assert result["tp1"] == 110.0
     assert result["warnings"] == []
 
@@ -185,13 +185,12 @@ def test_move_stop_places_and_verifies_new_stop_before_canceling_legacy_stop():
                       if item[0] == "POST" and item[1] == "/fapi/v1/algoOrder")
     verify_index = next(i for i, item in enumerate(relevant)
                         if item[0] == "GET" and item[1] == "/fapi/v1/algoOrder")
-    algo_cancel_index = next(i for i, item in enumerate(relevant)
-                             if item[0] == "DELETE" and item[1] == "/fapi/v1/algoOrder")
     legacy_cancel_index = next(i for i, item in enumerate(relevant)
                                if item[0] == "DELETE" and item[1] == "/fapi/v1/order")
-    assert post_index < verify_index < algo_cancel_index < legacy_cancel_index
+    assert post_index < verify_index < legacy_cancel_index
+    assert not any(item[0] == "DELETE" and item[1] == "/fapi/v1/algoOrder" for item in relevant)
     assert result["stop"] == 101
-    assert result["sl_order_id"] == "100"
+    assert result["sl_order_id"] == "algo:100"
 
 
 def test_failed_replacement_keeps_old_stop_and_does_not_cancel_it():
@@ -239,7 +238,7 @@ def test_tp1_is_booked_only_after_actual_order_and_user_trade_are_visible():
         "symbol": "BTCUSDT",
         "direction": "LONG",
         "quantity": 1.0,
-        "tp1_order_id": "900",
+        "tp1_order_id": "algo:900",
     }, fee_bps=5))
 
     assert result == {
@@ -264,7 +263,7 @@ def test_pending_tp1_order_does_not_create_a_local_partial_fill():
         "symbol": "BTCUSDT",
         "direction": "LONG",
         "quantity": 1.0,
-        "tp1_order_id": "901",
+        "tp1_order_id": "algo:901",
     }, fee_bps=5))
 
     assert result is None
@@ -362,7 +361,7 @@ def test_failed_market_exit_keeps_the_exchange_stop_active():
             "symbol": "BTCUSDT",
             "direction": "LONG",
             "quantity": 1.0,
-            "sl_order_id": "700",
+            "sl_order_id": "algo:700",
             "tp_order_id": None,
             "tp1_order_id": None,
         }, mark_price=100, reason="MANUAL", fee_bps=5))
