@@ -381,42 +381,96 @@ class Trader:
         quality = signal_quality({**payload, "symbol": symbol, "id": analysis_id})
         strategy = decision.get("plan_id") or decision.get("trigger_kind") or "deterministic"
 
-        pos = self.store.create_position({
-            "analysis_id": analysis_id,
-            "symbol": symbol,
-            "direction": direction,
-            "entry": fill_entry,
-            "stop": fill_stop,
-            "target": fill_target,
-            "quantity": fill_qty,
-            "margin": margin,
-            "leverage": leverage,
-            "entry_fee": entry_fee,
-            "opened_at": opened_at,
-            "confirmation_at": candle.end + 1,
-            "confirmation_close": candle.close,
-            "risk_reward": rr,
-            "mark_event_at": mark_event_at,
-            "risk_pct": risk_pct,
-            "risk_amount": actual_risk_amount,
-            "risk_profile": risk_profile,
-            "planned_entry": planned_entry,
-            "planned_rr": planned_rr,
-            "tp1": fill_tp1,
-            "initial_quantity": fill_qty,
-            "initial_stop": fill_stop,
-            "initial_margin": margin,
-            "initial_risk_amount": actual_risk_amount,
-            "strategy": strategy,
-            "confidence_score": quality["score"],
-            "confidence_label": quality["label"],
-            "execution_mode": exec_res.get("execution_mode", self.broker.mode),
-            "exchange_order_id": exec_res.get("exchange_order_id"),
-            "sl_order_id": exec_res.get("sl_order_id"),
-            "tp_order_id": exec_res.get("tp_order_id"),
-            "tp1_order_id": exec_res.get("tp1_order_id"),
-        }, risk_pct=risk_pct, fee_bps=account["fee_bps"], force=force)
+        persist_error = None
+        try:
+            pos = self.store.create_position({
+                "analysis_id": analysis_id,
+                "symbol": symbol,
+                "direction": direction,
+                "entry": fill_entry,
+                "stop": fill_stop,
+                "target": fill_target,
+                "quantity": fill_qty,
+                "margin": margin,
+                "leverage": leverage,
+                "entry_fee": entry_fee,
+                "opened_at": opened_at,
+                "confirmation_at": candle.end + 1,
+                "confirmation_close": candle.close,
+                "risk_reward": rr,
+                "mark_event_at": mark_event_at,
+                "risk_pct": risk_pct,
+                "risk_amount": actual_risk_amount,
+                "risk_profile": risk_profile,
+                "planned_entry": planned_entry,
+                "planned_rr": planned_rr,
+                "tp1": fill_tp1,
+                "initial_quantity": fill_qty,
+                "initial_stop": fill_stop,
+                "initial_margin": margin,
+                "initial_risk_amount": actual_risk_amount,
+                "strategy": strategy,
+                "confidence_score": quality["score"],
+                "confidence_label": quality["label"],
+                "execution_mode": exec_res.get("execution_mode", self.broker.mode),
+                "exchange_order_id": exec_res.get("exchange_order_id"),
+                "sl_order_id": exec_res.get("sl_order_id"),
+                "tp_order_id": exec_res.get("tp_order_id"),
+                "tp1_order_id": exec_res.get("tp1_order_id"),
+            }, risk_pct=risk_pct, fee_bps=account["fee_bps"], force=force)
+        except Exception as exc:
+            persist_error = exc
+            pos = None
+
+        if pos is None and self.broker.mode != "paper":
+            # The exchange fill already exists. Never silently lose ownership because SQLite
+            # rejected/failed the insert: attempt a reduce-only rollback using this exact fill.
+            orphan = {
+                "id": analysis_id,
+                "symbol": symbol,
+                "direction": direction,
+                "quantity": fill_qty,
+                "sl_order_id": exec_res.get("sl_order_id"),
+                "tp_order_id": exec_res.get("tp_order_id"),
+                "tp1_order_id": exec_res.get("tp1_order_id"),
+            }
+            try:
+                rollback = await self.broker.close_position(
+                    orphan,
+                    mark_price=fill_entry,
+                    reason="UNPERSISTED_ENTRY",
+                    fee_bps=account["fee_bps"],
+                )
+            except Exception as close_exc:
+                detail = (
+                    f"NGUY HIỂM: MARKET entry {analysis_id} đã khớp nhưng không lưu được vị thế "
+                    f"vào SQLite và rollback thất bại: {close_exc}. Các lệnh Algo bảo vệ phải được giữ "
+                    "nguyên và tài khoản cần được đối soát thủ công."
+                )
+                try:
+                    self.store.add_log(symbol, "RISK", detail, level="ERROR")
+                except Exception:
+                    pass
+                raise EntryBlocked(detail, terminal=True) from close_exc
+
+            detail = (
+                f"Entry {analysis_id} đã khớp nhưng SQLite không nhận vị thế; "
+                f"đã gửi đóng khẩn theo khối lượng {fill_qty:g} tại {rollback.get('exit_price', fill_entry):g}"
+            )
+            if persist_error is not None:
+                detail += f" · Lỗi lưu: {type(persist_error).__name__}"
+            try:
+                self.store.add_log(symbol, "RISK", detail, level="ERROR")
+            except Exception:
+                pass
+            raise EntryBlocked(detail, terminal=True)
+
         if pos is None:
+            if persist_error is not None:
+                raise EntryBlocked(
+                    f"Không lưu được vị thế Paper vào SQLite: {type(persist_error).__name__}",
+                    terminal=True,
+                ) from persist_error
             return None
         self.invalidate_cache()
         for warning in exec_res.get("warnings") or ():
