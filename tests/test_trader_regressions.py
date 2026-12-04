@@ -289,3 +289,58 @@ def test_confirmation_reason_is_saved_with_original_signal(tmp_path):
         check = client.get("/api/history/" + ident).json()["execution"]
         assert check["terminal"] and "đóng 99.2" in check["reason"] and "≥ 99.3" in check["reason"]
         assert client.get("/api/trader").json()["recent_signals"][0]["execution"] == check
+
+
+
+def test_live_entry_is_rolled_back_when_sqlite_rejects_position(tmp_path):
+    store = Store(tmp_path / "orphan.db")
+    signal_id = store.save("analysis", "BTCUSDT", {
+        "regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0},
+        "snapshot": {"timeframes": {"15m": {"indicators": {"close": 100.0, "atr14": 1.0}}}},
+        "decision": _trade_signal(),
+    })
+    binance = _TradeBinance(prices=(100.0,))
+    closes = []
+
+    class Broker:
+        mode = "testnet"
+
+        async def open_position(self, *args, **kwargs):
+            return {
+                "execution_mode": "testnet",
+                "fill_price": 100.0,
+                "quantity": 7.5,
+                "margin": 250.0,
+                "entry_fee": 0.375,
+                "stop": 98.0,
+                "target": 106.0,
+                "tp1": None,
+                "sl_order_id": "algo:101",
+                "tp_order_id": "algo:102",
+                "tp1_order_id": None,
+            }
+
+        async def close_position(self, pos, **kwargs):
+            closes.append((pos, kwargs))
+            return {
+                "exit_price": 99.9,
+                "exit_fee": 0.375,
+                "exchange_order_id": "close-1",
+                "warnings": [],
+            }
+
+    # Simulate a duplicate/failed persistence result after the venue entry was already filled.
+    store.create_position = lambda *args, **kwargs: None
+    trader = Trader(binance, store, live_quotes=binance, broker=Broker())
+
+    with pytest.raises(EntryBlocked, match="Entry .* đã khớp nhưng SQLite không nhận vị thế"):
+        asyncio.run(trader.open_from_analysis(signal_id, force=True))
+
+    assert len(closes) == 1
+    orphan, close_args = closes[0]
+    assert orphan["symbol"] == "BTCUSDT"
+    assert orphan["direction"] == "LONG"
+    assert orphan["quantity"] == pytest.approx(7.5)
+    assert orphan["sl_order_id"] == "algo:101"
+    assert close_args["reason"] == "UNPERSISTED_ENTRY"
+    assert store.list_positions(status="OPEN") == []
