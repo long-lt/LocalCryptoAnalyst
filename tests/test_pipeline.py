@@ -4,127 +4,97 @@ from types import SimpleNamespace
 
 import pytest
 
-from lca.agents import AgentError, Review, Summary, Thesis
 from lca.binance import DataError
 from lca.config import Settings
-from lca.decision import decide
 from lca.pipeline import Pipeline
-from lca.skills import Skills
 from lca.store import Store
 
-THESIS = Thesis(direction="LONG", plan_id="long-breakout", thesis="Phá vỡ vùng",
-                supporting_evidence=["15m.indicators", "4h.structure"], counter_thesis="Vẫn đi ngang",
-                activation="Nến đóng trên cản", invalidation="Thủng hỗ trợ", confidence="HIGH")
 
-
-def verdict(value, blocks=None):
-    return Review(verdict=value, blocking_issues=blocks or [], non_blocking_issues=[],
-                  counter_thesis="Volume còn thấp", corrections=[])
+def _candles(count=140, *, start=100.0, step=0.35, swing=0.25, interval_ms=3_600_000):
+    rows = []
+    price = start
+    for i in range(count):
+        delta = step + (((i % 5) - 2) * swing * 0.25)
+        o = price
+        c = max(1.0, price + delta)
+        h = max(o, c) + abs(swing)
+        l = max(0.5, min(o, c) - abs(swing))
+        rows.append({
+            "start": i * interval_ms,
+            "end": (i + 1) * interval_ms - 1,
+            "open": o,
+            "high": h,
+            "low": l,
+            "close": c,
+            "volume": 1200.0 + (i % 7) * 50.0,
+            "taker_buy": 660.0 + (i % 5) * 20.0,
+        })
+        price = c
+    return rows
 
 
 def sample():
-    micro = {"last_closed_at": 0, "indicators": {"close": 101, "support": 98, "resistance": 102},
-             "structure": {"swing_highs": [], "swing_lows": []}}
-    macro = deepcopy(micro)
-    macro["indicators"].update(resistance=120, support=84)
-    return {"symbol": "BTCUSDT", "as_of": 10,
-            "timeframes": {"15m": micro, "4h": macro}, "futures": {"issues": {}}}
+    c1h = _candles(140, start=100.0, step=0.35, swing=0.3, interval_ms=3_600_000)
+    c15 = _candles(140, start=140.0, step=0.1, swing=0.2, interval_ms=900_000)
+    close = c15[-1]["close"]
+    as_of = 140 * 900_000
+    f15 = {
+        "last_closed_at": as_of,
+        "indicators": {
+            "close": close, "ema20": close - 0.5, "ema50": close - 1.2, "ema200": close - 3.0,
+            "trend": "BULLISH", "rsi14": 52.0, "macd_histogram": 0.15, "atr14": 0.4,
+            "volume_ratio": 1.35, "support": close - 1.6, "resistance": close + 1.8,
+        },
+        "structure": {"bias": "UPTREND", "swing_highs": [{"price": close + 2.5, "time": as_of - 900_000}],
+                      "swing_lows": [{"price": close - 2.0, "time": as_of - 1_800_000}], "events": []},
+        "candles": c15,
+    }
+    f1h = {
+        "last_closed_at": as_of,
+        "indicators": {
+            "close": close, "ema20": close - 1.0, "ema50": close - 2.5, "ema200": close - 6.0,
+            "trend": "BULLISH", "rsi14": 57.0, "macd_histogram": 0.2, "atr14": 0.9,
+            "volume_ratio": 1.2, "support": close - 3.0, "resistance": close + 5.0,
+        },
+        "structure": {"bias": "UPTREND", "swing_highs": [{"price": close + 5.0, "time": as_of - 3_600_000}],
+                      "swing_lows": [{"price": close - 3.0, "time": as_of - 7_200_000}], "events": []},
+        "candles": c1h,
+    }
+    f4h = deepcopy(f1h)
+    f4h["indicators"]["resistance"] = close + 9.0
+    f1d = deepcopy(f1h)
+    f1d["indicators"]["resistance"] = close + 15.0
+    return {
+        "symbol": "BTCUSDT",
+        "as_of": as_of,
+        "timeframes": {"1d": f1d, "4h": f4h, "1h": f1h, "15m": f15},
+        "futures": {"issues": {}},
+    }
 
 
-def test_review_and_evidence_cannot_be_bypassed():
-    plan = {"long-breakout": {"direction": "LONG", "entry": 101}}
-    result = decide(THESIS, verdict("REJECT"), plan, set(THESIS.supporting_evidence))
-    assert result["direction"] == "NO TRADE" and result["entry"] is None
-    assert decide(THESIS, verdict("ACCEPT", ["evidence missing"]), plan,
-                  set(THESIS.supporting_evidence))["direction"] == "NO TRADE"
-    assert decide(THESIS, verdict("ACCEPT"), plan, {"15m.indicators"})["direction"] == "NO TRADE"
-
-
-@pytest.mark.parametrize(("responses", "stale", "failed", "direction", "attempts"), [
-    ([THESIS, verdict("REVISE", ["Volume"]), THESIS, verdict("ACCEPT"), Summary(summary="Tóm tắt")],
-     False, False, "LONG", 2),
-    ([THESIS, verdict("ACCEPT"), Summary(summary="Tóm tắt")], True, False, "NO TRADE", 1),
-    ([THESIS, verdict("REJECT"), Summary(summary="Tóm tắt")], False, False, "NO TRADE", 1),
-    ([THESIS, verdict("ACCEPT"), AgentError("Tóm tắt lỗi")], False, False, "NO TRADE", 1),
-    ([], False, True, "NO TRADE", 0),
+@pytest.mark.parametrize(("stale", "failed", "style", "direction"), [
+    (False, False, "intraday", "LONG"),
+    (True, False, "intraday", "NO TRADE"),
+    (False, False, "retest", "NO TRADE"),
+    (False, True, "intraday", "NO TRADE"),
 ])
-def test_pipeline_records_trace_and_fails_safe(tmp_path, responses, stale, failed, direction, attempts):
+def test_pipeline_records_trace_and_fails_safe(tmp_path, stale, failed, style, direction):
+    mkt = sample()
+
     async def snapshot(*args, **kwargs):
         if failed:
             raise DataError("Dữ liệu 4h đã cũ")
-        return sample()
+        return mkt
 
     async def clock():
-        return 2_000_000 if stale else 40
-
-    replies = iter(responses)
-
-    async def chat(settings, schema, instructions, payload):
-        reply = next(replies)
-        if isinstance(reply, Exception):
-            raise reply
-        assert isinstance(reply, schema)
-        return reply
+        return mkt["as_of"] + (2_000_000 if stale else 40)
 
     store = Store(tmp_path / "test.sqlite3")
-    pipeline = Pipeline(SimpleNamespace(snapshot=snapshot, client=SimpleNamespace(clock=clock)),
-                        SimpleNamespace(chat=chat), Skills(tmp_path / "skills", store), store)
-    result = asyncio.run(pipeline.analyze("btcusdt", Settings()))
+    pipeline = Pipeline(SimpleNamespace(snapshot=snapshot, client=SimpleNamespace(clock=clock)), store)
+    result = asyncio.run(pipeline.analyze("btcusdt", Settings(trading_style=style)))
     assert result["decision"]["direction"] == direction
-    assert len(result["attempts"]) == attempts
+    assert result["decision_mode"] == "deterministic"
     assert store.get(result["id"])["payload"]["decision"] == result["decision"]
-    assert bool(result["skill_refs"]) is not failed
     if direction == "LONG":
-        assert result["decision"]["entry"] == 102
-        assert result["decision"]["target"] == 120
-        assert result["decision"]["confidence"] == "MEDIUM"
-
-
-def test_periodic_no_setup_runs_both_roles_with_all_four_frames(tmp_path):
-    market = sample()
-    frames = market["timeframes"]
-    frames["1h"] = deepcopy(frames["4h"])
-    frames["1d"] = deepcopy(frames["4h"])
-    thesis = THESIS.model_copy(update={"direction": "NO TRADE", "plan_id": None})
-    calls = []
-
-    async def snapshot(*args, **kwargs):
-        return market
-
-    async def chat(settings, schema, instructions, payload):
-        calls.append(schema)
-        assert not payload["plans"]
-        assert set(payload["frames"]) == {"1d", "4h", "1h", "15m"}
-        assert all(len(row) == len(payload["frame_columns"]) for row in payload["frames"].values())
-        return thesis if schema is Thesis else verdict("ACCEPT")
-
-    store = Store(tmp_path / "monitor.db")
-    pipeline = Pipeline(SimpleNamespace(snapshot=snapshot), SimpleNamespace(chat=chat),
-                        Skills(tmp_path / "skills", store), store)
-    result = asyncio.run(pipeline.analyze("BTCUSDT", Settings(min_rr=10, monitor_skip_no_setup=False), periodic=True))
-    assert calls == [Thesis, Review]
-    assert result["decision"]["direction"] == "NO TRADE"
-    assert store.get(result["id"])["payload"]["snapshot"] == market
-
-
-def test_periodic_skips_ai_when_no_setup_by_default(tmp_path):
-    market = sample()
-    frames = market["timeframes"]
-    frames["1h"] = deepcopy(frames["4h"])
-    frames["1d"] = deepcopy(frames["4h"])
-    calls = []
-
-    async def snapshot(*args, **kwargs):
-        return market
-
-    async def chat(settings, schema, instructions, payload):
-        calls.append(schema)
-        raise AssertionError("Ollama should be skipped when monitor_skip_no_setup=True and no plans")
-
-    store = Store(tmp_path / "monitor-skip.db")
-    pipeline = Pipeline(SimpleNamespace(snapshot=snapshot), SimpleNamespace(chat=chat),
-                        Skills(tmp_path / "skills", store), store)
-    result = asyncio.run(pipeline.analyze("BTCUSDT", Settings(min_rr=10), periodic=True))
-    assert calls == []
-    assert result["decision"]["direction"] == "NO TRADE"
-    assert any(step["id"] == "ai_skip" for step in result["trace"])
+        assert result["decision"]["plan_id"] == "long-pullback"
+        assert result["decision"]["risk_reward"] >= 1.5

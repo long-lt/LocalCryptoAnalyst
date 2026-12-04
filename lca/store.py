@@ -34,6 +34,8 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS record_history
                 ON records(kind, created_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS record_symbol_history
+                ON records(kind, symbol, created_at DESC, id DESC);
                 CREATE TABLE IF NOT EXISTS agent_turns (
                     id INTEGER PRIMARY KEY, session TEXT NOT NULL, symbol TEXT NOT NULL, source TEXT NOT NULL,
                     model TEXT NOT NULL, provider TEXT NOT NULL, role TEXT NOT NULL, started_at INTEGER NOT NULL,
@@ -57,6 +59,18 @@ class Store:
                 CREATE TABLE IF NOT EXISTS telegram_state (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
                     last_update_id INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS telegram_notification_tracker (
+                    tracker_key TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    expires_at INTEGER,
+                    sent_at INTEGER NOT NULL,
+                    suppressed_count INTEGER NOT NULL DEFAULT 0,
+                    last_seen_at INTEGER NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS trader_account (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -134,7 +148,21 @@ class Store:
                                    ("risk_reward", "REAL"), ("mark_event_at", "INTEGER"),
                                    ("funding_net", "REAL NOT NULL DEFAULT 0"), ("funding_checked_at", "INTEGER"),
                                    ("funding_fallbacks", "INTEGER NOT NULL DEFAULT 0"),
-                                   ("risk_pct", "REAL"), ("risk_amount", "REAL"), ("risk_profile", "TEXT")):
+                                   ("risk_pct", "REAL"), ("risk_amount", "REAL"), ("risk_profile", "TEXT"),
+                                   ("planned_entry", "REAL"), ("planned_rr", "REAL"), ("tp1", "REAL"),
+                                   ("tp1_hit", "INTEGER NOT NULL DEFAULT 0"), ("tp1_hit_at", "INTEGER"),
+                                   ("tp1_price", "REAL"), ("tp1_closed_qty", "REAL"),
+                                   ("tp1_exit_fee", "REAL NOT NULL DEFAULT 0.0"),
+                                   ("tp1_realized_pnl", "REAL NOT NULL DEFAULT 0.0"),
+                                   ("tp1_cash_return", "REAL NOT NULL DEFAULT 0.0"),
+                                   ("initial_quantity", "REAL"), ("initial_stop", "REAL"),
+                                   ("initial_margin", "REAL"), ("initial_risk_amount", "REAL"),
+                                   ("strategy", "TEXT"), ("confidence_score", "INTEGER"),
+                                   ("confidence_label", "TEXT"),
+                                   ("close_analysis_id", "TEXT"), ("close_note", "TEXT"),
+                                   ("execution_mode", "TEXT NOT NULL DEFAULT 'paper'"),
+                                   ("exchange_order_id", "TEXT"), ("sl_order_id", "TEXT"),
+                                   ("tp_order_id", "TEXT"), ("tp1_order_id", "TEXT")):
                 if name not in position_columns:
                     db.execute(f"ALTER TABLE trader_positions ADD COLUMN {name} {sql_type}")
             if "funding_checked_at" not in position_columns:
@@ -144,6 +172,10 @@ class Store:
                 ("risk_profile", "TEXT NOT NULL DEFAULT 'balanced'"),
                 ("max_risk_pct", "REAL NOT NULL DEFAULT 1.5"),
                 ("max_leverage", "REAL NOT NULL DEFAULT 3.0"),
+                ("kill_switch", "INTEGER NOT NULL DEFAULT 0"),
+                ("kill_switch_reason", "TEXT"),
+                ("kill_switch_at", "INTEGER"),
+                ("slippage_bps", "REAL NOT NULL DEFAULT 2.0"),
             ):
                 if name not in account_columns:
                     db.execute(f"ALTER TABLE trader_account ADD COLUMN {name} {sql_def}")
@@ -255,6 +287,53 @@ class Store:
         with self.connection() as db:
             db.execute("INSERT OR REPLACE INTO telegram_state VALUES (1, ?)", (int(update_id),))
 
+    def get_notification_tracker(self, tracker_key: str) -> dict | None:
+        with self.connection() as db:
+            row = db.execute(
+                "SELECT * FROM telegram_notification_tracker WHERE tracker_key=?",
+                (tracker_key,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def upsert_notification_tracker(
+        self,
+        tracker_key: str,
+        *,
+        symbol: str,
+        channel: str,
+        event_type: str,
+        fingerprint: str,
+        source_id: str,
+        expires_at: int | None = None,
+        sent_at: int | None = None,
+    ) -> None:
+        now = int(sent_at if sent_at is not None else time.time_ns() // 1_000_000)
+        with self.connection() as db:
+            db.execute("""
+                INSERT OR REPLACE INTO telegram_notification_tracker (
+                    tracker_key, symbol, channel, event_type, fingerprint,
+                    source_id, expires_at, sent_at, suppressed_count, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """, (
+                tracker_key, symbol, channel, event_type, fingerprint,
+                source_id, expires_at, now, now,
+            ))
+
+    def bump_notification_suppressed(self, tracker_key: str, seen_at: int | None = None) -> None:
+        now = int(seen_at if seen_at is not None else time.time_ns() // 1_000_000)
+        with self.connection() as db:
+            db.execute(
+                "UPDATE telegram_notification_tracker SET suppressed_count = suppressed_count + 1, last_seen_at = ? WHERE tracker_key = ?",
+                (now, tracker_key),
+            )
+
+    def list_notification_trackers(self) -> list[dict]:
+        with self.connection() as db:
+            return [
+                dict(row)
+                for row in db.execute("SELECT * FROM telegram_notification_tracker ORDER BY last_seen_at DESC")
+            ]
+
     def upsert_subscriber(self, chat_id, chat_type="private", username="", display_name="", active=True):
         now = time.time_ns() // 1_000_000
         chat_id = str(chat_id)
@@ -342,14 +421,16 @@ class Store:
         with self.connection() as db:
             row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
             if row:
-                return {**dict(row), "auto_trade": bool(row["auto_trade"])}
+                data = dict(row)
+                return {**data, "auto_trade": bool(data["auto_trade"]), "kill_switch": bool(data.get("kill_switch", 0))}
             now = time.time_ns() // 1_000_000
             db.execute("""
                 INSERT OR IGNORE INTO trader_account (id, initial_capital, cash, risk_pct, leverage, fee_bps, auto_trade, updated_at)
                 VALUES (1, 1000.0, 1000.0, 1.0, 1.0, 5.0, 1, ?)
             """, (now,))
             row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
-            return {**dict(row), "auto_trade": bool(row["auto_trade"])}
+            data = dict(row)
+            return {**data, "auto_trade": bool(data["auto_trade"]), "kill_switch": bool(data.get("kill_switch", 0))}
 
     def trader_backup(self):
         self.trader_account()
@@ -357,6 +438,7 @@ class Store:
             db.execute("BEGIN")
             account = dict(db.execute("SELECT * FROM trader_account WHERE id=1").fetchone())
             account["auto_trade"] = bool(account["auto_trade"])
+            account["kill_switch"] = bool(account.get("kill_switch", 0))
             positions = db.execute("SELECT * FROM trader_positions ORDER BY opened_at, id").fetchall()
             return TraderBackup(
                 format="local-crypto-analyst-trader",
@@ -400,7 +482,7 @@ class Store:
                   str(risk_profile), float(max_risk_pct), float(max_leverage)))
         return self.trader_account()
 
-    def configure_trader_account(self, capital, auto_trade, reset, profile, max_risk, max_leverage):
+    def configure_trader_account(self, capital, auto_trade, reset, profile, max_risk, max_leverage, slippage_bps=None):
         self.trader_account()
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -413,10 +495,30 @@ class Store:
             db.execute("""
                 UPDATE trader_account SET initial_capital=?, cash=?, auto_trade=?,
                     risk_profile=COALESCE(?, risk_profile), max_risk_pct=COALESCE(?, max_risk_pct),
-                    max_leverage=COALESCE(?, max_leverage), updated_at=? WHERE id=1
-            """, (capital, cash, auto_trade, profile, max_risk, max_leverage, time.time_ns() // 1_000_000))
+                    max_leverage=COALESCE(?, max_leverage), slippage_bps=COALESCE(?, slippage_bps), updated_at=? WHERE id=1
+            """, (capital, cash, auto_trade, profile, max_risk, max_leverage, slippage_bps, time.time_ns() // 1_000_000))
             row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
-            return {**dict(row), "auto_trade": bool(row["auto_trade"])}
+            data = dict(row)
+            return {**data, "auto_trade": bool(data["auto_trade"]), "kill_switch": bool(data.get("kill_switch", 0))}
+
+    def set_kill_switch(self, active: bool, reason: str | None = None):
+        self.trader_account()
+        now = time.time_ns() // 1_000_000
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if active:
+                db.execute(
+                    "UPDATE trader_account SET kill_switch=1, kill_switch_reason=?, kill_switch_at=?, auto_trade=0, updated_at=? WHERE id=1",
+                    (reason or "Manual Kill Switch", now, now),
+                )
+            else:
+                db.execute(
+                    "UPDATE trader_account SET kill_switch=0, kill_switch_reason=NULL, kill_switch_at=NULL, updated_at=? WHERE id=1",
+                    (now,),
+                )
+            row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
+            data = dict(row)
+            return {**data, "auto_trade": bool(data["auto_trade"]), "kill_switch": bool(data.get("kill_switch", 0))}
 
     def closed_stats(self, now_ms):
         day_start = now_ms - now_ms % 86_400_000
@@ -449,7 +551,7 @@ class Store:
             debit = pos["margin"] + pos["entry_fee"]
             updated = db.execute("""
                 UPDATE trader_account SET cash=cash-?, risk_pct=?, leverage=?, updated_at=?
-                WHERE id=1 AND cash >= ? AND fee_bps=? AND (auto_trade=1 OR ?)
+                WHERE id=1 AND cash >= ? AND fee_bps=? AND (auto_trade=1 OR ?) AND COALESCE(kill_switch, 0)=0
             """, (debit, risk_pct, pos["leverage"], pos["opened_at"], debit, fee_bps, force))
             if not updated.rowcount:
                 return None
@@ -458,15 +560,73 @@ class Store:
                     id, analysis_id, symbol, direction, status, entry, stop, target,
                     quantity, margin, leverage, entry_fee, opened_at, confirmation_at,
                     confirmation_close, risk_reward, mark_event_at,
-                    risk_pct, risk_amount, risk_profile
-                ) VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    risk_pct, risk_amount, risk_profile,
+                    planned_entry, planned_rr, tp1,
+                    initial_quantity, initial_stop, initial_margin, initial_risk_amount,
+                    strategy, confidence_score, confidence_label,
+                    execution_mode, exchange_order_id, sl_order_id, tp_order_id, tp1_order_id
+                ) VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 pos_id, pos["analysis_id"], pos["symbol"], pos["direction"],
                 pos["entry"], pos["stop"], pos["target"], pos["quantity"],
                 pos["margin"], pos["leverage"], pos["entry_fee"], pos["opened_at"],
                 pos["confirmation_at"], pos["confirmation_close"], pos["risk_reward"], pos["mark_event_at"],
                 pos.get("risk_pct", risk_pct), pos.get("risk_amount"), pos.get("risk_profile"),
+                pos.get("planned_entry", pos["entry"]), pos.get("planned_rr"), pos.get("tp1"),
+                pos.get("initial_quantity", pos["quantity"]), pos.get("initial_stop", pos["stop"]),
+                pos.get("initial_margin", pos["margin"]), pos.get("initial_risk_amount", pos.get("risk_amount")),
+                pos.get("strategy"), pos.get("confidence_score"), pos.get("confidence_label"),
+                pos.get("execution_mode", "paper"), pos.get("exchange_order_id"),
+                pos.get("sl_order_id"), pos.get("tp_order_id"), pos.get("tp1_order_id"),
             ))
+        return self.get_position(pos_id)
+
+    def update_position_orders(self, pos_id: str, *, sl_order_id=None, tp_order_id=None, tp1_order_id=None):
+        with self.connection() as db:
+            db.execute("""
+                UPDATE trader_positions
+                SET sl_order_id=COALESCE(?, sl_order_id),
+                    tp_order_id=COALESCE(?, tp_order_id),
+                    tp1_order_id=COALESCE(?, tp1_order_id)
+                WHERE id=?
+            """, (sl_order_id, tp_order_id, tp1_order_id, pos_id))
+        return self.get_position(pos_id)
+
+    def apply_tp1_partial_close(
+        self,
+        pos_id,
+        *,
+        tp1_price,
+        closed_qty,
+        remaining_qty,
+        remaining_margin,
+        new_stop,
+        remaining_risk_amount,
+        tp1_exit_fee,
+        tp1_realized_pnl,
+        cash_return,
+        hit_at,
+    ):
+        with self.connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            updated = db.execute("""
+                UPDATE trader_positions
+                SET quantity=?, margin=?, stop=?, risk_amount=?,
+                    tp1_hit=1, tp1_hit_at=?, tp1_price=?, tp1_closed_qty=?,
+                    tp1_exit_fee=?, tp1_realized_pnl=?, tp1_cash_return=?
+                WHERE id=? AND status='OPEN' AND tp1_hit=0
+            """, (
+                float(remaining_qty), float(remaining_margin), float(new_stop),
+                float(remaining_risk_amount), int(hit_at), float(tp1_price),
+                float(closed_qty), float(tp1_exit_fee), float(tp1_realized_pnl),
+                float(cash_return), pos_id,
+            ))
+            if not updated.rowcount:
+                return None
+            db.execute(
+                "UPDATE trader_account SET cash=cash+?, updated_at=? WHERE id=1",
+                (float(cash_return), int(hit_at)),
+            )
         return self.get_position(pos_id)
 
     def get_position(self, pos_id):
@@ -489,14 +649,19 @@ class Store:
                 ).fetchall()
         return [dict(row) for row in rows]
 
-    def close_position(self, pos_id, exit_price, exit_fee, realized_pnl, close_reason, cash_return):
+    def close_position(
+        self, pos_id, exit_price, exit_fee, realized_pnl, close_reason, cash_return,
+        *, close_analysis_id=None, close_note=None,
+    ):
         now = time.time_ns() // 1_000_000
         with self.connection() as db:
             updated = db.execute("""
                 UPDATE trader_positions
-                SET status='CLOSED', exit_price=?, exit_fee=?, realized_pnl=?+funding_net, close_reason=?, closed_at=?
+                SET status='CLOSED', exit_price=?, exit_fee=?, realized_pnl=?+funding_net,
+                    close_reason=?, closed_at=?, close_analysis_id=?, close_note=?
                 WHERE id=? AND status='OPEN'
-            """, (float(exit_price), float(exit_fee), float(realized_pnl), close_reason, now, pos_id))
+            """, (float(exit_price), float(exit_fee), float(realized_pnl), close_reason, now,
+                  close_analysis_id, close_note, pos_id))
             if not updated.rowcount:
                 return None
             db.execute("UPDATE trader_account SET cash=cash+?, updated_at=? WHERE id=1", (cash_return, now))
@@ -544,11 +709,61 @@ class Store:
                     "entry": d["entry"],
                     "stop": d["stop"],
                     "target": d["target"],
+                    "tp1": d.get("tp1"),
+                    "tp2": d.get("tp2", d.get("target")),
                     "risk_reward": d.get("risk_reward"),
                     "confidence": d.get("confidence"),
                     "entry_condition": d.get("entry_condition"),
                     "confirmation_at": d.get("confirmation_at"),
                     "expires_at": d.get("expires_at"),
+                })
+        return output
+
+    def latest_analysis(self, symbol: str):
+        sym = (symbol or "").strip().upper()
+        with self.connection() as db:
+            row = db.execute("""
+                SELECT id, symbol, created_at, decision, payload
+                FROM records
+                WHERE kind='analysis' AND symbol=?
+                ORDER BY created_at DESC, rowid DESC LIMIT 1
+            """, (sym,)).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row["id"],
+            "symbol": row["symbol"],
+            "created_at": row["created_at"],
+            "decision": row["decision"],
+            "payload": _unpack(row["payload"]),
+        }
+
+    def recent_symbol_signals(self, symbol: str, limit: int = 10):
+        sym = (symbol or "").strip().upper()
+        with self.connection() as db:
+            rows = db.execute("""
+                SELECT id, symbol, created_at, payload
+                FROM records
+                WHERE kind='analysis' AND symbol=?
+                  AND COALESCE(decision, CASE WHEN typeof(payload)='text' THEN json_extract(payload, '$.decision.direction') END) IN ('LONG', 'SHORT')
+                ORDER BY created_at DESC, rowid DESC LIMIT ?
+            """, (sym, limit)).fetchall()
+        output = []
+        for row in rows:
+            payload = _unpack(row["payload"])
+            d = payload.get("decision") or {}
+            if d.get("direction") in ("LONG", "SHORT") and d.get("entry") and d.get("stop") and d.get("target"):
+                output.append({
+                    "id": row["id"],
+                    "symbol": row["symbol"],
+                    "created_at": row["created_at"],
+                    "direction": d["direction"],
+                    "entry": d["entry"],
+                    "stop": d["stop"],
+                    "target": d["target"],
+                    "confirmation_at": d.get("confirmation_at"),
+                    "expires_at": d.get("expires_at"),
+                    "trigger_kind": d.get("trigger_kind"),
                 })
         return output
 

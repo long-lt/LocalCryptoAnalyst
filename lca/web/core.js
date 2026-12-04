@@ -50,7 +50,7 @@ const signedDec = (value, digits = 2, suffix = "", eps = 0.0001) => {
 
 let snapshot;
 let timeframe = "15m";
-let ranking;
+let appWatchlist = ["BTCUSDT", "ETHUSDT", "BNBUSDT"];
 let historyPage = 0;
 let comparison = [];
 let marketRequest = 0;
@@ -69,20 +69,34 @@ let traderInitialLoaded = false;
 let chartHoverIndex = -1;
 let chartMeta = null;
 
-/* Live Monitor state */
-const lmSymbols = new Map();
-let lmStats = {};
-let lmSortKey = "quote_volume";
-let lmSortDesc = true;
-let lmSocket = null;
-let lmReconnectTimer = null;
-let lmStatsTimer = null;
-let lmRenderPending = false;
-let lmActive = false;
-let lmLastUpdate = 0;
-
 /* Active background jobs tracking */
 const activeJobWatchers = new Map();
+
+function syncWatchlistSelectors(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  appWatchlist = list;
+  for (const id of ["market-symbol", "method-symbol"]) {
+    const sel = $(id);
+    if (!sel) continue;
+    const prev = sel.value;
+    const next = list.map((s) => {
+      const opt = document.createElement("option");
+      opt.value = s;
+      opt.textContent = s;
+      return opt;
+    });
+    sel.replaceChildren(...next);
+    sel.value = list.includes(prev) ? prev : list[0];
+  }
+  const datalist = $("analysis-symbol-list");
+  if (datalist) {
+    datalist.replaceChildren(...list.map((s) => {
+      const opt = document.createElement("option");
+      opt.value = s;
+      return opt;
+    }));
+  }
+}
 
 function clearBacktestObservers() {
   for (const observer of backtestObservers) observer.disconnect();
@@ -172,6 +186,7 @@ function status(id, message, error = false, retryFn = null) {
 
 function task(formId, statusId, pending, action) {
   const form = $(formId);
+  if (!form) return;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const submit = form.querySelector("button:not([type]), button[type=submit]");
@@ -249,7 +264,6 @@ const trend = (value) => trendLabels[value] || value;
 const trendCls = (value) => value === "BULLISH" || value === "UPTREND" ? "positive"
   : value === "BEARISH" || value === "DOWNTREND" ? "negative" : "";
 const dirBadgeCls = (dir) => dir === "LONG" ? "done" : dir === "SHORT" ? "error" : "blocked";
-const verdictBadgeCls = (v) => v === "ACCEPT" ? "done" : v === "REJECT" ? "error" : "blocked";
 const notification = (value) => ({
   sent: "Đã gửi qua Telegram.", failed: "Gửi Telegram thất bại.",
   disabled: "Telegram chưa được cấu hình.", filtered: "Không gửi vì đang lọc NO TRADE.",

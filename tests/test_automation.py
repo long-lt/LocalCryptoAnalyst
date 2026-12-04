@@ -12,7 +12,8 @@ import httpx
 
 def test_background_cycle_sends_final_results_without_dashboard_and_has_one_owner(tmp_path):
     async def exercise():
-        settings = Settings(db=tmp_path / "wallet.db", telegram_token="1:test", telegram_chat_id="42")
+        settings = Settings(db=tmp_path / "wallet.db", telegram_token="1:test", telegram_chat_id="42",
+                            telegram_notify_no_trade=True)
         store = Store(settings.db)
         sent = []
         def upstream(request):
@@ -22,8 +23,14 @@ def test_background_cycle_sends_final_results_without_dashboard_and_has_one_owne
             sent.append(json.loads(request.content)["text"])
             return httpx.Response(200, json={"ok": True})
 
+        reason_tag = ["Chưa có tín hiệu"]
+
         async def analyze(symbol, settings, **kwargs):
-            data = {"symbol": symbol, "decision": {"direction": "NO TRADE"}, "attempts": []}
+            data = {
+                "symbol": symbol,
+                "decision": {"direction": "NO TRADE", "unresolved_issues": [reason_tag[0]]},
+                "attempts": [],
+            }
             return {**data, "id": store.save("analysis", symbol, data)}
 
         market = SimpleNamespace(client=AsyncMock(), futures_archive=None, universe=AsyncMock(return_value=ANALYSIS_SYMBOLS))
@@ -38,6 +45,11 @@ def test_background_cycle_sends_final_results_without_dashboard_and_has_one_owne
                     while not status.get("last_wallet_check") or "last_cycle" not in status or not standby:
                         await asyncio.sleep(.01)
                 assert status["last_cycle"]["signals"] == len(ANALYSIS_SYMBOLS)
+                assert status["interval_seconds"] == 120
+                assert 119_000 <= status["next_cycle_at"] - status["last_cycle_started"] <= 121_000
+                assert all(row["direction"] == "NO TRADE" and row["telegram"] == "sent"
+                           for row in status["results"])
+                assert len(status["results"]) == len(ANALYSIS_SYMBOLS)
                 assert standby["state"] == "standby"
                 assert len(sent) == 3 and all("NO TRADE" in msg for msg in sent)
                 trader.sync_positions.assert_awaited()
@@ -47,7 +59,21 @@ def test_background_cycle_sends_final_results_without_dashboard_and_has_one_owne
                 second.cancel()
                 await asyncio.gather(owner, second, return_exceptions=True)
             assert status["state"] == "stopped"
-            await run_automation(*args, {}, once=True)
+
+            # Second identical cycle immediately after -> deduplicated (no duplicate Telegram spam)
+            dup_status = {}
+            await run_automation(*args, dup_status, once=True)
+            assert dup_status["last_cycle"]["signals"] == 0
+            assert dup_status["last_cycle"]["deduplicated"] == len(ANALYSIS_SYMBOLS)
+            assert all(row["telegram"] == "deduplicated" for row in dup_status["results"])
+            assert len(sent) == 3
+
+            # Once the analysis info changes, notifications resume immediately
+            reason_tag[0] = "Xu hướng khung lớn chuyển biến"
+            changed_status = {}
+            await run_automation(*args, changed_status, once=True)
+            assert changed_status["last_cycle"]["signals"] == len(ANALYSIS_SYMBOLS)
+            assert changed_status["last_cycle"]["deduplicated"] == 0
             assert len(sent) == 6
     asyncio.run(exercise())
 
@@ -56,8 +82,8 @@ def test_app_lifespan_starts_and_stops_worker_without_browser(tmp_path, monkeypa
     from fastapi.testclient import TestClient
     from lca import api
 
-    async def monitor(symbols, store, market, pipeline, telegram, settings, trader, status):
-        assert tuple(symbols) == ANALYSIS_SYMBOLS and settings.db == tmp_path / "app.db"
+    async def monitor(symbols, store, market, pipeline, telegram, settings, trader, status, *, live_quotes=None):
+        assert symbols is None and tuple(settings.watchlist()) == ANALYSIS_SYMBOLS and settings.db == tmp_path / "app.db"
         assert trader.store is store and pipeline.store is store
         status["state"] = "running"
         try:
@@ -70,8 +96,7 @@ def test_app_lifespan_starts_and_stops_worker_without_browser(tmp_path, monkeypa
 
     monkeypatch.setattr(api, "run_automation", monitor)
     monkeypatch.setattr(api.LiveQuotes, "run", quiet_quotes)
-    monkeypatch.setattr(api.LiveMonitor, "start", lambda self: None)
-    app = api.create_app(Settings(db=tmp_path / "app.db", live_log_dir=tmp_path / "logs"))
+    app = api.create_app(Settings(db=tmp_path / "app.db"))
     with TestClient(app) as client:
         assert client.get("/api/automation").json()["state"] == "running"
     assert app.state.automation["state"] == "stopped"
@@ -83,7 +108,8 @@ def test_trade_notifications_follow_actual_paper_fills(tmp_path):
     from test_modules import _TradeBinance, _trade_signal
 
     async def exercise():
-        settings = Settings(db=tmp_path / "wallet.db", telegram_token="1:test", telegram_chat_id="42")
+        settings = Settings(db=tmp_path / "wallet.db", telegram_token="1:test", telegram_chat_id="42",
+                            telegram_notify_no_trade=True)
         store = Store(settings.db)
         analysis_id = store.save("analysis", "BTCUSDT", {
             "regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0},
@@ -100,10 +126,10 @@ def test_trade_notifications_follow_actual_paper_fills(tmp_path):
         async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as http:
             trader = Trader(quotes, store, Telegram(http, store), live_quotes=quotes)
             opened = await trader.open_from_analysis(analysis_id, settings)
-            assert opened["status"] == "OPEN" and "PAPER" in delivered[0]
+            assert opened["status"] == "OPEN" and "PAPER TRADE OPENED" in delivered[0]
             _, closed = await trader.sync_positions(settings)
             assert closed[0]["close_reason"] == "TP"
-            assert len(delivered) == 2 and "Lãi/Lỗ ròng" in delivered[1]
+            assert len(delivered) == 2 and "PAPER TRADE CLOSED" in delivered[1] and "Net PnL" in delivered[1]
             receipts = [store.get(row["id"])["payload"] for row in store.history("alert", 5)]
             assert all(r["status"] == "sent" and r["channel"] == "trader" for r in receipts)
     asyncio.run(exercise())

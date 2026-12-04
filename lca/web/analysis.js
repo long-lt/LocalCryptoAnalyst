@@ -1,5 +1,5 @@
 "use strict";
-// Decision card, AI pipeline trace, scanner, backtest, history and skills.
+// Decision card, deterministic pipeline trace, Strategy Replay backtest & history.
 
 function priceLadder(result, expired) {
   const d = result.decision;
@@ -70,6 +70,8 @@ function decisionCard(result) {
   );
   if (expired) titleWrap.append(el("span", "Đã hết hạn", "badge blocked lg"));
   if (d.confidence) titleWrap.append(el("span", `Độ tin cậy: ${d.confidence}`, "badge"));
+  titleWrap.append(el("span", "Deterministic", "badge done"));
+  if (result.regime?.regime) titleWrap.append(el("span", result.regime.regime, "badge"));
   head.append(titleWrap, el("span", time(result.snapshot?.as_of ?? result.started_at), "step-meta"));
   box.append(head);
 
@@ -111,7 +113,7 @@ function decisionCard(result) {
   return box;
 }
 
-const stepKindLabels = {data: "Dữ liệu", skill: "Skill", agent: "AI", gate: "Gate"};
+const stepKindLabels = {data: "Dữ liệu", filter: "Lọc", gate: "Gate"};
 const stepStatusLabels = {running: "Đang chạy…", done: "Hoàn tất", blocked: "Đứng ngoài", error: "Lỗi"};
 
 function fallbackTrace(result) {
@@ -120,28 +122,6 @@ function fallbackTrace(result) {
     const close = result.snapshot.timeframes?.["15m"]?.indicators?.close;
     steps.push({id: "market", title: "Thu thập dữ liệu Binance (1D, 4H, 1H, 15m & Futures)", kind: "data",
       status: "done", summary: `Đã xác minh 4 khung thời gian · Giá đóng 15m: ${num(close)}`});
-  }
-  for (const skill of result.skill_refs || []) {
-    steps.push({id: "skill:" + skill.name, title: `Skill · ${skill.title || skill.name}`, kind: "skill", status: "done",
-      summary: `Đã nạp Skill ${skill.name} v${skill.version || "?"}`,
-      details: {name: skill.name, version: skill.version, tags: skill.tags, sha256: (skill.sha256 || "").slice(0, 12)}});
-  }
-  (result.attempts || []).forEach((att, idx) => {
-    const n = idx + 1;
-    if (att.analyst) {
-      steps.push({id: `analyst:${n}`, title: `Analyst · Lượt ${n} (${result.model || "Ollama"})`, kind: "agent",
-        status: "done", summary: `Đề xuất ${att.analyst.direction} (${att.analyst.confidence}) · ${att.analyst.thesis}`,
-        details: {plan_id: att.analyst.plan_id, supporting_evidence: att.analyst.supporting_evidence}});
-    }
-    if (att.reviewer) {
-      steps.push({id: `reviewer:${n}`, title: `Reviewer · Phản biện lượt ${n}`, kind: "agent",
-        status: att.reviewer.verdict === "ACCEPT" ? "done" : "blocked",
-        summary: `Phán quyết ${att.reviewer.verdict} · ${att.reviewer.counter_thesis}`,
-        details: {blocking_issues: att.reviewer.blocking_issues, non_blocking_issues: att.reviewer.non_blocking_issues}});
-    }
-  });
-  if (result.summary) {
-    steps.push({id: "summary", title: "Synthesizer · Tóm tắt quyết định", kind: "agent", status: "done", summary: result.summary});
   }
   const d = result.decision;
   if (d) {
@@ -157,6 +137,7 @@ function pipelineList(steps) {
   const wrap = el("div", null, "pipeline");
   steps.forEach((step, idx) => {
     const box = el("div", null, "step");
+    box.dataset.state = step.status;
     const head = el("div", null, "step-head");
     const title = el("div", null, "step-title");
     title.append(
@@ -170,18 +151,6 @@ function pipelineList(steps) {
     head.append(title, meta);
     box.append(head);
     if (step.summary) box.append(el("p", step.summary, "step-body"));
-    if (step.details?.tags?.length || step.details?.version) {
-      const tags = el("div", null, "step-tags");
-      if (step.details.version) tags.append(el("span", `v${step.details.version}`, "badge"));
-      if (step.details.sha256) tags.append(el("span", `#${step.details.sha256}`, "badge"));
-      for (const tag of step.details.tags || []) tags.append(el("span", tag, "badge"));
-      box.append(tags);
-    }
-    if (step.details?.sections && Object.keys(step.details.sections).length) {
-      box.append(detail("Nội dung Skill đã nạp cho AI", step.details.sections));
-    } else if (step.details?.supporting_evidence?.length) {
-      box.append(el("p", "Bằng chứng: " + step.details.supporting_evidence.join(" · "), "step-meta"));
-    }
     wrap.append(box);
   });
   return wrap;
@@ -191,51 +160,162 @@ function pipelineCard(steps, expanded = false) {
   if (expanded) return card("Tiến trình Pipeline", pipelineList(steps));
   const wrap = el("details");
   wrap.append(el("summary", `Xem chi tiết Pipeline (${steps.length} bước)`), pipelineList(steps));
-  return card("Luồng xử lý AI & Skill", wrap);
+  return card("Luồng xử lý Deterministic", wrap);
+}
+
+const methodTitles = {
+  trend: "Xu hướng đa khung",
+  momentum: "Động lượng và khối lượng",
+  structure: "Cấu trúc giá",
+  regime: "Trạng thái thị trường",
+  futures: "Dữ liệu Futures",
+  plans: "Lập và lọc kịch bản",
+  decision: "Quyết định cuối cùng",
+};
+const methodLabels = {
+  waiting: "Đang chờ", running: "Đang chạy", done: "Có kết quả",
+  unavailable: "Thiếu dữ liệu", skipped: "Bỏ qua", error: "Lỗi", offline: "Mất kết nối",
+};
+
+function methodStates(trace) {
+  return Object.fromEntries((trace || []).filter(item => item.kind === "method")
+    .map(item => [item.id.slice(7), {state: item.status, output: item.summary}]));
+}
+
+function setMethodState(item, state) {
+  if (item.dataset.state === state) return;
+  item.dataset.state = state;
+  let badge = item.querySelector(".method-state");
+  if (!badge) {
+    badge = el("span", "", "method-state");
+    item.querySelector("h3").append(badge);
+  }
+  badge.textContent = methodLabels[state];
+}
+
+function liveMethods(host, states, fallback = "waiting") {
+  let list = host.querySelector(".live-methods");
+  if (!list) {
+    list = el("ol", null, "method-list live-methods");
+    for (const [key, title] of Object.entries(methodTitles)) {
+      const item = el("li");
+      item.dataset.method = key;
+      item.append(el("h3", title), el("div", "", "method-output"));
+      list.append(item);
+    }
+    host.replaceChildren(list);
+  }
+  for (const item of list.children) {
+    const progress = states[item.dataset.method];
+    setMethodState(item, progress?.state || fallback);
+    const output = item.querySelector(".method-output");
+    if (output.textContent !== (progress?.output || "")) output.textContent = progress?.output || "";
+  }
+}
+
+function manualMethodProgress(steps) {
+  liveMethods($("analysis-out"), methodStates(steps));
+}
+
+function analysisMethods(result) {
+  const frames = result.snapshot?.timeframes;
+  const decision = result.decision || {};
+  const steps = el("ol", null, "method-list");
+  const states = methodStates(result.trace);
+  function step(key, purpose, output) {
+    const item = el("li");
+    item.dataset.method = key;
+    item.append(el("h3", methodTitles[key]), el("p", purpose, "panel-note"), el("div", output, "method-output"));
+    const fallback = key === "decision" ? (decision.direction ? "done" : "skipped") : (!frames ? "skipped" : "done");
+    setMethodState(item, states[key]?.state || (Object.keys(states).length ? "skipped" : fallback));
+    steps.append(item);
+    return item;
+  }
+  if (frames) {
+    const micro = frames["15m"] || {};
+    const indicators = micro.indicators || {};
+    const structure = micro.structure || {};
+    const event = structure.events?.at(-1);
+    const futures = result.snapshot.futures || {};
+    const metrics = result.regime?.metrics || {};
+    const frameRows = ["1d", "4h", "1h", "15m"].filter(tf => frames[tf]).map(tf => {
+      const i = frames[tf].indicators || {};
+      return [tf.toUpperCase(), price(i.ema20), price(i.ema50), price(i.ema200), trend(i.trend) || "—"];
+    });
+    step("trend", "So sánh EMA20, EMA50 và EMA200 trên từng khung để xác định hướng giá.", "")
+      .append(table(["Khung", "EMA20", "EMA50", "EMA200", "Xu hướng"], frameRows));
+    step("momentum", "RSI 15m giúp lọc Pullback mua đuổi hoặc bán đuổi. MACD và khối lượng bổ sung bối cảnh.",
+      `RSI14 ${dec(indicators.rsi14, 1)} · MACD histogram ${num(indicators.macd_histogram)} · Khối lượng / trung bình 20 nến ${dec(indicators.volume_ratio)}×`);
+    step("structure", "Dùng đỉnh, đáy và vùng hỗ trợ, kháng cự để xác định mức giá cho kịch bản vào lệnh.",
+      `15m · Hỗ trợ ${price(indicators.support)} · Kháng cự ${price(indicators.resistance)} · Cấu trúc ${trend(structure.bias) || "—"} · Sự kiện gần nhất: ${event ? event.kind + " tại " + price(event.price) : "chưa ghi nhận"}`);
+    step("regime", "ADX đo sức mạnh xu hướng. ATR và độ rộng Bollinger giúp nhận diện biến động để lọc kịch bản và điều chỉnh rủi ro.",
+      `ADX 1H ${dec(metrics.adx_1h)} · ATR 1H / giá ${num(metrics.atr_pct_1h)}% · Phân vị độ rộng Bollinger ${num(metrics.bb_percentile_1h)} · ${result.regime?.regime || "Chưa xác định"} · Hệ số rủi ro ${num(result.regime?.risk_multiplier)}×`);
+    step("futures", "Kiểm tra phí funding và quan sát thay đổi vị thế mở, lực mua chủ động cùng độ lệch sổ lệnh.",
+      `Funding ${pct(futures.funding?.rate, 4)} · OI 15m ${pct(futures.oi_context?.oi_change)} · Mua chủ động ${pct(futures.taker?.buy_share, 1)} · Lệch sổ lệnh ${pct(futures.order_book?.imbalance, 1)}`);
+    const plans = Object.entries(result.plans || {});
+    const shortlist = step("plans", "Đối chiếu Pullback, Retest hoặc Breakout với trạng thái thị trường và tỷ lệ lợi nhuận/rủi ro.",
+      `R/R cấu hình ≥ ${num(result.policy?.min_rr)} · ${plans.length} kịch bản sau lọc trạng thái và phong cách.`);
+    if (plans.length) shortlist.append(table(["Kịch bản", "Vào", "SL", "TP", "R/R"], plans.map(([name, p]) =>
+      [name, price(p.entry), price(p.stop), price(p.target), dec(p.risk_reward)])));
+  } else {
+    for (const key of Object.keys(methodTitles).slice(0, -1)) step(key, "", states[key]?.output || "");
+  }
+  const reasons = decision.unresolved_issues?.join(" · ");
+  const end = step("decision", "Bộ quy tắc Deterministic kiểm tra kế hoạch đủ điều kiện.",
+    reasons || decision.plan_id || result.summary || "Chưa có giải thích.");
+  end.querySelector("h3").append(" ", el("span", decision.direction || "Chưa có", "badge " + dirBadgeCls(decision.direction)));
+  if (decision.selector_notes?.length) end.append(el("p", decision.selector_notes.join(" · "), "panel-note"));
+  return steps;
+}
+
+const methodRecords = new Map();
+let methodRequest = 0;
+let displayedMethodId = "";
+let pendingMethodKey = "";
+async function showMethods(symbol, id) {
+  const key = symbol + "/" + (id || "latest");
+  if (pendingMethodKey === key) return;
+  pendingMethodKey = key;
+  const request = ++methodRequest;
+  const host = $("method-results");
+  try {
+    if (!id) {
+      const [latest] = await api("history?kind=analysis&limit=1&symbol=" + encodeURIComponent(symbol));
+      id = latest?.id;
+    }
+    if (request !== methodRequest) return;
+    if (!id) {
+      $("method-record").textContent = symbol + " · Chưa có bản phân tích.";
+      host.replaceChildren();
+      displayedMethodId = "";
+      return;
+    }
+    if (displayedMethodId === id) return;
+    host.replaceChildren();
+    $("method-record").textContent = symbol + " · Đang tải kết quả…";
+    const record = await api("history/" + encodeURIComponent(id));
+    if (request !== methodRequest) return;
+    host.replaceChildren(analysisMethods(record.payload));
+    displayedMethodId = id;
+    methodRecords.set(symbol, id);
+    $("method-record").textContent = symbol + " · Bản phân tích hoàn tất lúc " + time(record.created_at);
+  } catch (error) {
+    if (request !== methodRequest) return;
+    displayedMethodId = "";
+    host.replaceChildren();
+    $("method-record").textContent = symbol + " · " + error.message;
+  } finally {
+    if (request === methodRequest) pendingMethodKey = "";
+  }
 }
 
 function analysisResult(result) {
-  const last = result.attempts.at(-1);
-  const a = last?.analyst;
-  const r = last?.reviewer;
   const steps = result.trace?.length ? result.trace : fallbackTrace(result);
-  const nodes = [decisionCard(result)];
+  const nodes = [decisionCard(result), card("Các phương pháp phân tích", analysisMethods(result))];
   const execution = executionLabel(result.execution);
-  if (execution) nodes.push(card("Thực thi paper", el("p", execution)));
-  if (a || r) {
-    const pair = el("div", null, "pair");
-    const evidenceNode = a?.supporting_evidence?.length
-      ? (() => {
-          const wrap = el("div", null, "step-tags");
-          for (const item of a.supporting_evidence) wrap.append(el("span", item, "badge"));
-          return wrap;
-        })()
-      : "—";
-    const analystCard = card("Analyst", el("p", a?.thesis || "—"), definitions([
-      ["Đề xuất", a?.direction ? el("span", a.direction, `badge ${dirBadgeCls(a.direction)}`) : "—"],
-      ["Luận điểm đối lập", a?.counter_thesis],
-      ["Kích hoạt", a?.activation],
-      ["Vô hiệu hóa", a?.invalidation],
-      ["Nguồn dữ liệu", evidenceNode],
-    ]));
-
-    const reviewerHead = el("div", null, "decision-title");
-    reviewerHead.append(
-      el("h2", "Reviewer"),
-      r?.verdict ? el("span", r.verdict, `badge ${verdictBadgeCls(r.verdict)}`) : el("span", "—"),
-    );
-    const reviewerCard = el("article");
-    reviewerCard.append(reviewerHead, definitions([
-      ["Vấn đề chặn", r?.blocking_issues?.join(" · ") || "—"],
-      ["Lưu ý", r?.non_blocking_issues?.join(" · ") || "—"],
-      ["Luận điểm đối lập", r?.counter_thesis],
-      ["Điều chỉnh", r?.corrections?.join(" · ") || "—"],
-    ]));
-    pair.append(analystCard, reviewerCard);
-    const discussion = el("details");
-    discussion.append(el("summary", "Xem Analyst và Reviewer"), pair);
-    for (const turn of result.turns || []) discussion.append(renderAgentTurn(turn));
-    nodes.push(discussion);
+  if (execution) nodes.push(card("Thực thi Bot", el("p", execution)));
+  if (result.summary) {
+    nodes.push(card("Tóm tắt quyết định", el("p", result.summary)));
   }
   if (result.snapshot) {
     const frames = Object.entries(result.snapshot.timeframes);
@@ -253,10 +333,9 @@ function analysisResult(result) {
     )));
   }
   nodes.push(pipelineCard(steps, false));
-  const archive = [el("p", `${result.model} · ${result.prompt_version}`)];
-  if (result.summary) archive.push(detail("Tóm tắt của model", result.summary));
+  const archive = [el("p", `${result.model || "Deterministic Core"} · ${result.prompt_version || ""}`)];
   if (result.snapshot) {
-    const f = result.snapshot.futures;
+    const f = result.snapshot.futures || {};
     const frames = Object.entries(result.snapshot.timeframes);
     archive.push(detail("Dữ liệu Futures & Cấu trúc đã dùng", {
       close_15m: result.snapshot.timeframes["15m"]?.indicators?.close,
@@ -268,68 +347,8 @@ function analysisResult(result) {
       structures: Object.fromEntries(frames.map(([tf, frame]) => [tf, frame.structure])),
     }));
   }
-  archive.push(
-    detail("Lượt phân tích và phản biện", result.attempts),
-    detail("Phiên bản Skill và dấu vết dữ liệu", {
-      id: result.id,
-      skill_refs: result.skill_refs,
-      candles: Object.fromEntries(Object.entries(result.snapshot?.timeframes || {}).map(([tf, f]) => [tf, f.candles.length])),
-    }),
-  );
   nodes.push(card("Hồ sơ & Dữ liệu gốc", ...archive));
   return nodes;
-}
-
-function contractExplanation(item) {
-  const rows = Object.entries(item.breakdown || {});
-  if (!rows.length) return item.symbol;
-  const panel = el("details");
-  panel.append(el("summary", item.symbol), table(
-    ["Khung", "EMA20/50", "EMA200", "RSI", "MACD", "Volume", "Trọng số", "Điểm đóng góp"],
-    rows.map(([tf, frame]) => [tf, frame.components.trend, frame.components.ema200,
-      frame.components.rsi, frame.components.macd, frame.components.volume, frame.weight,
-      dec(frame.weighted_points, 1)])),
-    el("p", `Tổng điểm có dấu: ${dec(item.signed_score, 1)}`),
-    detail("Chỉ báo tại thời điểm quét", Object.fromEntries(rows.map(([tf, f]) =>
-      [tf, {closed_at: time(f.closed_at), ...f.indicators}]))));
-  return panel;
-}
-
-function scanResult(result, filter = "") {
-  if (result.filters?.scope === "perpetual") {
-    return [
-      el("p", `${result.ranking.length} hợp đồng đủ bốn khung · ${result.eligible} hợp đồng qua lọc thanh khoản`, "panel-note"),
-      table(["Hợp đồng", "Điểm 0–100", "Thiên hướng", "Volume 24h (USDT)", "Thao tác"],
-        result.ranking.map(item => [
-          contractExplanation(item),
-          dec(item.score, 1),
-          item.bias,
-          dec(item.quote_volume, 0),
-          button("Phân tích AI", () => {
-            $("analysis-symbol").value = item.symbol;
-            location.hash = "#analysis";
-            $("analysis-form").requestSubmit();
-          }),
-        ])),
-      detail("Bộ lọc và dữ liệu bị loại", {filters: result.filters, excluded: result.excluded}),
-    ];
-  }
-  return [
-    el("p", `${result.eligible} cặp qua lọc thanh khoản · ${result.ranking.length} cặp xếp hạng · ${result.excluded.length} cặp thiếu dữ liệu`, "panel-note"),
-    table(
-      [{label: "Hạng", cls: "num"}, "Symbol", {label: "Điểm", cls: "num"}, {label: "Volume 24h", cls: "num"}, "Trạng thái", "Reviewer"],
-      result.ranking.map((item, i) => ({...item, place: i + 1})).filter((item) => !filter || item.signal === filter)
-        .map((item) => [
-          item.place,
-          item.analysis_id ? button(item.symbol, () => openRecord(item.analysis_id)) : item.symbol,
-          dec(item.score, 2),
-          dec(item.quote_volume, 0),
-          el("span", item.signal === "PENDING" ? "Chưa phân tích" : item.signal,
-            `badge ${item.signal === "PENDING" ? "" : dirBadgeCls(item.signal)}`),
-          item.verdict || "—",
-        ])),
-    detail("Bộ lọc và dữ liệu bị loại", {filters: result.filters, excluded: result.excluded}),
-  ];
 }
 
 function backtestResult(result) {
@@ -351,30 +370,36 @@ function backtestResult(result) {
       ["Drawdown", pct(m.max_drawdown, 2), m.max_drawdown ? "negative" : ""],
       ["Tỷ lệ thắng", pct(m.win_rate, 2)],
       ["Profit factor", dec(m.profit_factor, 2)],
+      ["Expectancy (R)", signedDec(m.average_r, 3, "R"), signedCls(m.average_r)],
       ["Sharpe", dec(m.sharpe, 2)],
-      ["R trung bình", dec(m.average_r, 2)],
       ["Số lệnh", m.count],
-      ["Phí · Funding", `${dec(m.fees, 2)} · ${dec(m.funding, 2)}`],
-      ...((result.config?.leverage > 1 || m.liquidations)
-        ? [["Đòn bẩy · Thanh lý", `${dec(result.config?.leverage ?? 1, 1)}x · ${m.liquidations ?? 0}`, m.liquidations ? "negative" : ""]]
-        : []),
+      ["Phí · Funding", `${dec(m.fees, 2)} · ${signedDec(m.funding, 2)}`],
     ]) {
       const box = el("div", null, "metric");
       box.append(el("span", label), el("strong", value, cls || ""));
       kpi.append(box);
     }
-    panels.push(card(title, kpi, plot, detail(`Nhật ký lệnh (${pass.trades?.length || 0})`, pass.trades)));
+    const extra = [];
+    const regimeEntries = Object.entries(m.by_regime || {});
+    if (regimeEntries.length) {
+      extra.push(table(
+        ["Regime", "Lệnh", "Win Rate", "Exp (R)", "Net (USDT)"],
+        regimeEntries.map(([r, v]) => [r, v.count, pct(v.win_rate, 1), signedDec(v.expectancy_r, 3, "R"), signedDec(v.net, 2)]),
+      ));
+    }
+    panels.push(card(title, kpi, plot, ...extra, detail(`Nhật ký lệnh (${pass.trades?.length || 0})`, pass.trades)));
   }
-  if (result.single_target_comparison) {
-    const base = result.single_target_comparison;
-    panels.push(card("So với một mục tiêu " + dec(base.target_r, 1) + "R",
-      table(["Giai đoạn", "Lợi suất nhiều TP", "Lợi suất một TP", "Drawdown nhiều TP", "Drawdown một TP"],
-        [["in_sample", "Trong mẫu"], ["out_of_sample", "Ngoài mẫu"]].map(([key, title]) =>
-          [title, pct(result[key].metrics.total_return), pct(base[key].total_return),
-            pct(result[key].metrics.max_drawdown), pct(base[key].max_drawdown)]))));
-  }
-  panels.push(card("Kiểm tra độ bền", el("p", "Mốc tách mẫu: " + time(result.split_at)),
-    detail("Chi phí gấp đôi và stop rộng hơn", result.robustness), detail("Giả định mô phỏng", result.assumptions)));
+  const df = result.robustness?.double_friction;
+  panels.push(card(
+    "Kiểm tra độ bền (OOS 2x Chi phí)",
+    el("p", `Mốc tách mẫu: ${time(result.split_at)}`),
+    df ? definitions([
+      ["OOS 2x Chi phí · Lợi suất", pct(df.total_return, 2)],
+      ["OOS 2x Chi phí · Expectancy", signedDec(df.average_r, 3, "R")],
+      ["OOS 2x Chi phí · Drawdown", pct(df.max_drawdown, 2)],
+    ]) : null,
+    detail("Giả định mô phỏng", result.assumptions),
+  ));
   return panels;
 }
 
@@ -424,15 +449,28 @@ function recordLink(label, id) {
   return link;
 }
 
+function closeReasonLabel(reason) {
+  return {
+    OPPOSITE_SIGNAL: "Đảo chiều 15m",
+    REGIME_DISLOCATED: "Regime DISLOCATED",
+    KILL_SWITCH: "Kill Switch",
+    EXCHANGE_SYNC: "Đồng bộ sàn",
+    MANUAL: "Thủ công",
+  }[reason] || reason || "—";
+}
+
 function executionLabel(check) {
-  if (check?.status === "CLOSED") return `Đã đóng ${check.close_reason} · Giá thoát ${price(check.exit_price)}`;
+  if (check?.status === "CLOSED") return `Đã đóng ${closeReasonLabel(check.close_reason)} · Giá thoát ${price(check.exit_price)}`;
   if (check?.status === "OPEN") return `Đã khớp tại ${price(check.entry)}`;
-  if (check?.reason) return (check.terminal ? "Đã chặn · " : "Chưa khớp · ") + check.reason;
+  if (check?.reason) {
+    if (check.reason.startsWith("Đã dùng để đóng")) return check.reason;
+    return (check.terminal ? "Đã chặn · " : "Chưa khớp · ") + check.reason;
+  }
   return "";
 }
 
 function openRecord(id, kind = "analysis") {
-  const prefix = {backtest: "backtest-record", alert: "alert-record", scan: "scan-record"}[kind] || "record";
+  const prefix = {backtest: "backtest-record", alert: "alert-record"}[kind] || "record";
   location.hash = prefix + "/" + encodeURIComponent(id);
 }
 
@@ -441,12 +479,12 @@ async function showRecord(id) {
   try {
     const record = await api("history/" + id);
     if (location.hash !== hash) return;
-    const result = {...record.payload, execution: record.execution, turns: record.turns, id};
+    const result = {...record.payload, execution: record.execution, id};
     clearBacktestObservers();
     $("compare").className = "";
     $("compare").replaceChildren(...(
       record.kind === "analysis" ? analysisResult(result) : record.kind === "backtest" ? backtestResult(result) :
-        record.kind === "scan" ? [card("Kết quả scan", ...scanResult(result))] : [card("Thông báo", detail("Bản ghi", result))]
+        [card("Thông báo", detail("Bản ghi", result))]
     ));
     $("compare-title").textContent = `Chi tiết bản ghi ${record.symbol || ""} · ${time(record.created_at)}`;
     $("compare-actions").hidden = false;
@@ -474,50 +512,3 @@ async function compareRecord(id) {
     status("history-status", error.message, true);
   }
 }
-
-const skillForm = $("skill-form");
-function openSkill(skill) {
-  skillForm.elements.name.value = skill.name;
-  skillForm.elements.text.value = skill.text || "";
-  skillForm.elements.enabled.checked = skill.enabled;
-  $("remove-skill").hidden = !skill.editable;
-  status("skill-status", skill.error || (skill.editable ? "" : "Lưu để tạo bản tùy chỉnh local."), !!skill.error);
-}
-
-async function skills() {
-  try {
-    const data = await api("skills");
-    $("skills-list").replaceChildren(...data.map((skill) => {
-      const row = el("div", null, "skill-row");
-      const label = el("div");
-      label.append(el("h3", skill.title || skill.name), el("span", `v${skill.version || "Lỗi"} · ${skill.enabled ? "Đang bật" : "Đã tắt"}`));
-      const actions = el("div", null, "skill-actions");
-      actions.append(
-        button("Mở", () => openSkill(skill)),
-        button(skill.enabled ? "Tắt" : "Bật", async () => {
-          try {
-            await api("skills/" + skill.name, "PATCH", {enabled: !skill.enabled});
-            if (skillForm.elements.name.value === skill.name) skillForm.elements.enabled.checked = !skill.enabled;
-            await skills();
-          } catch (error) {
-            status("skill-status", error.message, true);
-          }
-        }),
-      );
-      row.append(label, actions);
-      return row;
-    }));
-  } catch (error) {
-    status("skill-status", error.message, true, skills);
-  }
-}
-
-function newSkill() {
-  skillForm.reset();
-  skillForm.elements.text.value = "# Tiêu đề\nVersion: 1.0.0\nTags: trend\n\n" +
-    ["Mục tiêu", "Phạm vi", "Phương pháp", "Điều kiện", "Quy trình", "Ví dụ", "Hạn chế", "Tài liệu tham khảo"]
-      .map((label) => "## " + label + "\n\n").join("");
-  $("remove-skill").hidden = true;
-  status("skill-status", "");
-}
-

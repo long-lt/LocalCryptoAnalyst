@@ -82,6 +82,26 @@ def evaluate_circuit_breaker(
     profile_key = (account or {}).get("risk_profile") or "balanced"
     limits = PROFILE_LIMITS.get(profile_key, PROFILE_LIMITS["balanced"])
 
+    if bool((account or {}).get("kill_switch")):
+        return {
+            "allowed": False,
+            "state": "KILL_SWITCH",
+            "kill_switch": True,
+            "reasons": [(account or {}).get("kill_switch_reason") or "Kill Switch đang kích hoạt — chặn toàn bộ lệnh mới"],
+            "valuation_complete": True,
+            "equity": float(_q2(_dec((account or {}).get("cash"), "0"))),
+            "daily_pnl": 0.0,
+            "daily_loss_pct": 0.0,
+            "daily_loss_limit_pct": float(limits["daily_loss_limit_pct"]),
+            "losing_streak": 0,
+            "open_count": len(open_positions),
+            "max_open_positions": MAX_OPEN_POSITIONS,
+            "open_risk_amount": 0.0,
+            "open_risk_pct": 0.0,
+            "max_open_risk_pct": float(limits["max_open_risk_pct"]),
+            "version": RISK_ENGINE_VERSION,
+        }
+
     cash = _dec((account or {}).get("cash"), "0")
     used_margin = sum((_dec(p.get("margin")) for p in open_positions), Decimal("0"))
     unrealized = sum((_dec(p.get("unrealized_pnl")) for p in open_positions), Decimal("0"))
@@ -91,6 +111,7 @@ def evaluate_circuit_breaker(
         return {
             "allowed": False,
             "state": "EMERGENCY_PAUSED",
+            "kill_switch": False,
             "reasons": ["Equity tài khoản không dương"],
             "equity": 0.0,
             "daily_pnl": 0.0,
@@ -154,6 +175,7 @@ def evaluate_circuit_breaker(
     return {
         "allowed": len(reasons) == 0,
         "state": state,
+        "kill_switch": False,
         "reasons": reasons,
         "valuation_complete": not missing_prices,
         "equity": None if missing_prices else float(_q2(equity)),
@@ -219,6 +241,26 @@ def evaluate_trade_intent(
     # Gate 5: Decimal Position Sizing
     profile_key = (account or {}).get("risk_profile") or "balanced"
     limits = PROFILE_LIMITS.get(profile_key, PROFILE_LIMITS["balanced"])
+
+    if bool((account or {}).get("kill_switch")):
+        return {
+            "allowed": False,
+            "state": "KILL_SWITCH",
+            "kill_switch": True,
+            "reasons": [(account or {}).get("kill_switch_reason") or "Kill Switch đang kích hoạt — chặn toàn bộ lệnh mới"],
+            "valuation_complete": True,
+            "equity": float(_q2(_dec((account or {}).get("cash"), "0"))),
+            "daily_pnl": 0.0,
+            "daily_loss_pct": 0.0,
+            "daily_loss_limit_pct": float(limits["daily_loss_limit_pct"]),
+            "losing_streak": 0,
+            "open_count": len(open_positions),
+            "max_open_positions": MAX_OPEN_POSITIONS,
+            "open_risk_amount": 0.0,
+            "open_risk_pct": 0.0,
+            "max_open_risk_pct": float(limits["max_open_risk_pct"]),
+            "version": RISK_ENGINE_VERSION,
+        }
     max_risk_pct = _dec((account or {}).get("max_risk_pct"), str(limits["max_risk_pct"]))
     max_leverage = _dec((account or {}).get("max_leverage"), str(limits["max_leverage"]))
 

@@ -1,7 +1,6 @@
 import pytest
 from pydantic import ValidationError
 
-from lca.agents import resolve_agy_bin
 from lca.config import Settings
 from lca.decision import plans
 from lca.regime import detect_regime
@@ -208,17 +207,6 @@ def test_risk_sizing_decoupled_from_llm_confidence():
     assert low["risk_pct"] == med["risk_pct"] == high["risk_pct"] == 1.5
     assert low["leverage"] == med["leverage"] == high["leverage"] == 3.0
     assert low["quantity"] == med["quantity"] == high["quantity"]
-
-
-def test_agy_bin_validation_blocks_arbitrary_executables():
-    assert Settings(agy_bin="agy").agy_bin == "agy"
-    assert Settings(agy_bin="/opt/homebrew/bin/agy").agy_bin == "/opt/homebrew/bin/agy"
-    assert Settings(agy_bin=r"C:\tools\agy.exe").agy_bin == r"C:\tools\agy.exe"
-
-    for bad in ("/bin/sh", "python3", "/usr/bin/env", "../agy", "agy;id", "agy | cat", "/tmp/agy/", "C:\\tools\\agy\\"):
-        with pytest.raises(ValidationError):
-            Settings(agy_bin=bad)
-        assert resolve_agy_bin(bad) is None
 
 
 def test_regime_c15_fallback_and_absolute_dislocated_ceiling():

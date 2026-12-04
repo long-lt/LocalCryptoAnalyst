@@ -58,7 +58,13 @@ async def _reconcile_position(client, store, pos, cutoff):
            zip([start, *(e[0] for e in events)], [*(e[0] for e in events), end])):
         raise DataError("Thiếu lịch sử funding cho " + pos["symbol"])
     sign = -1 if pos["direction"] == "LONG" else 1
-    delta = sum(sign * pos["quantity"] * (mark or pos["entry"]) * rate for _, rate, mark in events)
+    keys = pos.keys() if hasattr(pos, "keys") else pos
+    tp1_hit_at = pos["tp1_hit_at"] if "tp1_hit_at" in keys else None
+    init_qty = pos["initial_quantity"] if ("initial_quantity" in keys and pos["initial_quantity"]) else pos["quantity"]
+    delta = sum(
+        sign * (init_qty if (tp1_hit_at is not None and at < tp1_hit_at) else pos["quantity"]) * (mark or pos["entry"]) * rate
+        for at, rate, mark in events
+    )
     fallbacks = sum(mark is None for _, _, mark in events)
     with store.connection() as db:
         updated = db.execute("""

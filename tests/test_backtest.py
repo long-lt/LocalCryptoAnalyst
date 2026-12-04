@@ -1,126 +1,160 @@
 import asyncio
 from datetime import datetime, timezone
-from math import sin
 
 import pytest
 
-from lca.backtest import Backtester, BacktestSpec, range_ms, signals, simulate
+from lca.backtest import (
+    BacktestSpec,
+    Backtester,
+    _simulate_plan,
+    build_snapshot_at,
+    metrics,
+    range_ms,
+    simulate_window,
+)
 from lca.binance import DataError, INTERVALS
 from lca.indicators import Candle
 
-STEP = INTERVALS["1h"]
+STEP_15M = INTERVALS["15m"]
+STEP_1H = INTERVALS["1h"]
+STEP_4H = INTERVALS["4h"]
+STEP_1D = INTERVALS["1d"]
 
 
-def create_candles(n):
+def _make_trend_candles(step: int, count: int, start_ms: int = 0) -> list[Candle]:
     candles = []
-    for i in range(n):
-        close = 100 + 10 * sin(i / 12)
-        candles.append(Candle(i * STEP, (i + 1) * STEP - 1, close,
-                              close + 1, close - 1, close, 200, 100))
+    price = 100.0
+    for i in range(count):
+        s = start_ms + i * step
+        o = price
+        c = price + (0.04 if i % 4 != 3 else -0.02)
+        h = max(o, c) + 0.15
+        l = min(o, c) - 0.15
+        candles.append(Candle(s, s + step - 1, o, h, l, c, 500.0, 280.0))
+        price = c
     return candles
 
 
-def spec(**changes):
-    return BacktestSpec(start=datetime(2024, 1, 1, tzinfo=timezone.utc),
-                        end=datetime(2024, 2, 1, tzinfo=timezone.utc), **changes)
-
-
-def test_signals_do_not_change_with_future_candles():
-    candles = create_candles(800)
-    full = signals(candles)
-    prefix = signals(candles[:550])
-    assert prefix and prefix == {i: value for i, value in full.items() if i < 550}
-
-
-def test_simulation_charges_friction_and_executes_after_signal():
-    candles = create_candles(800)
-    result = simulate(candles, spec(), [], 100, 800)
-    costly = simulate(candles, spec(), [], 100, 800, friction=2)
-    trades = result["trades"]
-    assert trades and result["metrics"]["sides"]["SHORT"]["count"]
-    assert all(t["signal_at"] == t["entry_at"] <= t["exit_at"] and t["fees"] > 0 for t in trades)
-    assert costly["metrics"]["fees"] > result["metrics"]["fees"]
-    assert result["metrics"]["total_return"] == pytest.approx(sum(t["net"] for t in trades) / 10_000)
-    assert len(result["equity_curve"]) == 701
+def _spec(**changes) -> BacktestSpec:
+    return BacktestSpec(
+        symbol="BTCUSDT",
+        interval="4h",
+        start=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        end=datetime(2026, 2, 1, tzinfo=timezone.utc),
+        **changes,
+    )
 
 
 def test_range_must_match_utc_candle_open():
-    broken = spec().model_copy(update={"start": datetime(2024, 1, 1)})
+    broken = _spec().model_copy(update={"start": datetime(2026, 1, 1)})
     with pytest.raises(DataError, match="múi giờ"):
         range_ms(broken)
 
 
-def test_funding_jitter_preserves_source_and_alignment():
+def test_build_snapshot_at_is_strictly_causal():
+    candles_by_tf = {
+        "15m": _make_trend_candles(STEP_15M, 400),
+        "1h": _make_trend_candles(STEP_1H, 300),
+        "4h": _make_trend_candles(STEP_4H, 260),
+        "1d": _make_trend_candles(STEP_1D, 220),
+    }
+    close_times = {tf: [c.end for c in cs] for tf, cs in candles_by_tf.items()}
+    eval_ts = 210 * STEP_1D
+    snap_base = build_snapshot_at("BTCUSDT", candles_by_tf, close_times, eval_ts)
+    assert snap_base is not None
+
+    # Mutating candles AFTER eval_ts must NOT alter snapshot_at(eval_ts)
+    mutated = {tf: list(cs) for tf, cs in candles_by_tf.items()}
+    for tf in mutated:
+        mutated[tf] = [
+            Candle(c.start, c.end, 9999.0, 9999.0, 9999.0, 9999.0, 1.0, 1.0) if c.end >= eval_ts else c
+            for c in mutated[tf]
+        ]
+    close_mut = {tf: [c.end for c in cs] for tf, cs in mutated.items()}
+    snap_after = build_snapshot_at("BTCUSDT", mutated, close_mut, eval_ts)
+    assert snap_after["timeframes"]["15m"]["indicators"] == snap_base["timeframes"]["15m"]["indicators"]
+    assert snap_after["timeframes"]["4h"]["indicators"] == snap_base["timeframes"]["4h"]["indicators"]
+
+
+def test_simulate_plan_tp1_breakeven_and_conservative_sl_first():
+    ready_at = 1_800_000
+    # Bar 0 confirms LONG breakout (close 102 > 101)
+    # Bar 1 hits TP1 (104), does NOT hit SL (98) -> closes 50% at 104, moves SL to fill (102)
+    # Bar 2 hits SL at 102 -> remaining 50% exits breakeven -> total profit > 0
+    bars = [
+        Candle(ready_at - STEP_15M, ready_at - 1, 100.0, 102.5, 99.5, 102.0, 100.0, 60.0),
+        Candle(ready_at, ready_at + STEP_15M - 1, 102.0, 104.5, 101.0, 103.5, 100.0, 60.0),
+        Candle(ready_at + STEP_15M, ready_at + 2 * STEP_15M - 1, 103.0, 103.5, 101.5, 102.0, 100.0, 60.0),
+    ]
+    closes = [b.end for b in bars]
+    plan = {
+        "direction": "LONG",
+        "trigger_kind": "breakout",
+        "entry": 101.0,
+        "stop": 98.0,
+        "tp1": 104.0,
+        "target": 108.0,
+        "confirmation_at": ready_at,
+        "expires_at": ready_at + STEP_15M,
+        "risk_multiplier": 1.0,
+    }
+    res = _simulate_plan(
+        bars, closes, plan, "TRENDING_UP", [],
+        spec=_spec(fee_bps=0.0, slippage_bps=0.0, enable_tp1_be=True),
+    )
+    assert res is not None
+    assert res["tp1_hit"] is True
+    assert res["reason"] == "breakeven"
+    assert res["net_return"] > 0
+
+    # Same bar hits BOTH SL and TP -> conservative SL triggers first
+    ambiguous = [
+        bars[0],
+        Candle(ready_at, ready_at + STEP_15M - 1, 102.0, 110.0, 97.0, 109.0, 100.0, 60.0),
+    ]
+    res_sl = _simulate_plan(
+        ambiguous, [b.end for b in ambiguous], plan, "TRENDING_UP", [],
+        spec=_spec(fee_bps=0.0, slippage_bps=0.0, enable_tp1_be=True),
+    )
+    assert res_sl["reason"] == "stop_loss"
+    assert res_sl["net_return"] < 0
+
+
+def test_backtester_evaluate_splits_in_sample_oos_and_double_friction():
+    candles_by_tf = {
+        "15m": _make_trend_candles(STEP_15M, 2600),
+        "1h": _make_trend_candles(STEP_1H, 700),
+        "4h": _make_trend_candles(STEP_4H, 300),
+        "1d": _make_trend_candles(STEP_1D, 230),
+    }
+    close_times = {tf: [c.end for c in cs] for tf, cs in candles_by_tf.items()}
+    eval_times = [c.end + 1 for c in candles_by_tf["4h"][205:-6]]
+    split_idx = int(len(eval_times) * 0.7)
+    report = Backtester.evaluate(candles_by_tf, close_times, eval_times, [], _spec(), split_idx)
+    assert set(report) == {"in_sample", "out_of_sample", "robustness"}
+    assert "double_friction" in report["robustness"]
+    assert report["in_sample"]["equity_curve"]
+    assert report["out_of_sample"]["equity_curve"]
+
+
+def test_backtest_funding_pagination_parses_events():
     class Client:
         async def get(self, route, **params):
-            return [{"fundingTime": 8 * STEP + 7, "fundingRate": "0.0001", "markPrice": "100"},
-                    {"fundingTime": 16 * STEP + 1, "fundingRate": "0.0002", "markPrice": "101"}]
+            assert route == "/fapi/v1/fundingRate"
+            return [
+                {"fundingTime": 8 * STEP_1H, "fundingRate": "0.0001"},
+                {"fundingTime": 16 * STEP_1H, "fundingRate": "-0.0002"},
+            ]
 
     handler = Backtester(Client(), None)
-    funding = asyncio.run(handler.funding("BTCUSDT", 0, 20 * STEP, STEP))
-    assert funding[0]["time"] == 8 * STEP
-    assert funding[0]["source_time"] == 8 * STEP + 7
-    with pytest.raises(DataError, match="trong kỳ nến"):
-        asyncio.run(handler.funding("BTCUSDT", 0, 20 * STEP, 5 * STEP))
+    events = asyncio.run(handler.funding("BTCUSDT", 0, 20 * STEP_1H))
+    assert events == [
+        {"time": 8 * STEP_1H, "rate": 0.0001},
+        {"time": 16 * STEP_1H, "rate": -0.0002},
+    ]
 
 
-@pytest.mark.parametrize("sign", [1, -1])
-@pytest.mark.parametrize("stop_after_first", [False, True])
-def test_staged_exits_settle_only_remaining_quantity(monkeypatch, sign, stop_after_first):
-    monkeypatch.setattr("lca.backtest.signals", lambda _: {0: (sign, 1)})
-    def bar(i, adverse, favorable):
-        prices = [100, 100 + sign * adverse, 100 + sign * favorable]
-        return Candle(i * STEP, (i + 1) * STEP - 1, 100, max(prices), min(prices), 100, 20, 10)
-    candles = [bar(0, 0, 0), bar(1, 0, 1), bar(2, -1 if stop_after_first else 0, 3)]
-    funding = [{"time": 2 * STEP, "rate": 0.001, "mark": 100}]
-    result = simulate(candles, spec(exit_mode="staged", atr_multiple=1, slippage_bps=0), funding, 0, 3)
-    trade, = result["trades"]
-    qty = trade["quantity"]
-    fills = trade["fills"]
-    expected = [0.33, 0.67] if stop_after_first else [0.33, 0.33, 0.34]
-    assert [f["quantity"] / qty for f in fills] == pytest.approx(expected)
-    assert trade["reason"] == ("stop" if stop_after_first else "target")
-    assert trade["remaining"] == 0
-    assert trade["funding"] == pytest.approx(-sign * qty * 0.67 * 0.1)
-    assert trade["fees"] == pytest.approx(0.0005 * (100 * qty + sum(f["price"] * f["quantity"] for f in fills)))
-    assert result["equity_curve"][-1]["equity"] == pytest.approx(10000 + trade["net"])
-
-
-def test_one_target_control_matches_original_mode():
-    candles = create_candles(800)
-    report = Backtester.evaluate(candles, spec(exit_mode="staged"), [], 100, 550)
-    control = simulate(candles, spec(), [], 550, 800)
-    assert report["single_target_comparison"]["out_of_sample"] == control["metrics"]
-
-
-@pytest.mark.parametrize("sign", [1, -1])
-def test_leverage_liquidation_triggers_before_wider_stop(monkeypatch, sign):
-    # ATR=5, atr_multiple=2 -> stop distance = 10 (10% away).
-    # At 15x leverage with 0.5% MMR, liquidation is ~6.17% away -> closer than stop.
-    monkeypatch.setattr("lca.backtest.signals", lambda _: {0: (sign, 5.0)})
-    def bar(i, adverse, favorable):
-        prices = [100.0, 100.0 + sign * adverse, 100.0 + sign * favorable]
-        return Candle(i * STEP, (i + 1) * STEP - 1, 100.0, max(prices), min(prices), 100.0, 20.0, 10.0)
-    candles = [bar(0, 0, 0), bar(1, -12, 1)]
-    result = simulate(candles, spec(leverage=15.0, maintenance_margin_rate=0.005, slippage_bps=0), [], 0, 2)
-    trade, = result["trades"]
-    expected_liq = 100.0 * (1 - sign * (1 / 15.0 - 0.005))
-    assert trade["reason"] == "liquidation"
-    assert trade["liquidation_price"] == pytest.approx(expected_liq)
-    assert trade["exit"] == pytest.approx(expected_liq)
-    assert result["metrics"]["liquidations"] == 1
-
-
-@pytest.mark.parametrize("sign", [1, -1])
-def test_tighter_stop_triggers_before_liquidation(monkeypatch, sign):
-    # ATR=1, atr_multiple=2 -> stop distance = 2 (2% away).
-    # At 5x leverage with 0.5% MMR, liquidation is 19.5% away -> stop triggers first.
-    monkeypatch.setattr("lca.backtest.signals", lambda _: {0: (sign, 1.0)})
-    def bar(i, adverse, favorable):
-        prices = [100.0, 100.0 + sign * adverse, 100.0 + sign * favorable]
-        return Candle(i * STEP, (i + 1) * STEP - 1, 100.0, max(prices), min(prices), 100.0, 20.0, 10.0)
-    candles = [bar(0, 0, 0), bar(1, -25, 1)]
-    result = simulate(candles, spec(leverage=5.0, maintenance_margin_rate=0.005, slippage_bps=0), [], 0, 2)
-    trade, = result["trades"]
-    assert trade["reason"] == "stop"
-    assert result["metrics"]["liquidations"] == 0
+def test_metrics_clamps_drawdown_on_negative_equity():
+    curve = [{"at": 0, "equity": 1000.0}, {"at": 1, "equity": 1200.0}, {"at": 2, "equity": -300.0}]
+    m = metrics([], curve, STEP_4H, 1000.0)
+    assert m["max_drawdown"] == 1.0

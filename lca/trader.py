@@ -1,5 +1,4 @@
 import asyncio
-from html import escape
 from math import isfinite
 import time
 from typing import Literal
@@ -7,13 +6,15 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .binance import ANALYSIS_SYMBOLS, INTERVALS, DataError
-from .decision import MIN_AUTO_TRADE_RR, checked_fill_rr, evaluate_confirmation_candle
+from .decision import MIN_AUTO_TRADE_RR, checked_fill_rr, evaluate_confirmation_candle, signal_quality
+from .execution import ExecutionError, PaperBroker
 from .indicators import normalize
 from .live import STALE_MS
-from .notifications import _fmt_price
 from .risk import evaluate_circuit_breaker, evaluate_trade_intent
 
 ENTRY_INTERVAL_MS = INTERVALS["15m"]
+DISLOCATED_MAX_AGE_MS = 2 * ENTRY_INTERVAL_MS
+TP1_CLOSE_RATIO = 0.5
 RISK_PROFILES = {
     "safe": {"label": "An toàn", "max_risk_pct": 0.75, "max_leverage": 2.0, "scale": 0.75},
     "balanced": {"label": "Cân bằng", "max_risk_pct": 1.5, "max_leverage": 3.0, "scale": 1.0},
@@ -35,6 +36,7 @@ class TraderConfigRequest(BaseModel):
     risk_profile: Literal["safe", "balanced", "aggressive"] | None = None
     max_risk_pct: float | None = Field(default=None, ge=0.25, le=5.0)
     max_leverage: float | None = Field(default=None, ge=1.0, le=10.0)
+    slippage_bps: float | None = Field(default=None, ge=0.0, le=50.0)
 
 
 def decide_sizing(payload: dict, decision: dict, account: dict | None = None) -> tuple[float, float]:
@@ -45,12 +47,14 @@ def decide_sizing(payload: dict, decision: dict, account: dict | None = None) ->
 
 
 class Trader:
-    def __init__(self, binance, store, telegram=None, *, live_quotes):
+    def __init__(self, binance, store, telegram=None, *, live_quotes, broker=None):
         self.binance = binance
         self.store = store
         self.telegram = telegram
         self.live_quotes = live_quotes
+        self.broker = broker if broker is not None else PaperBroker(binance, slippage_bps=0.0)
         self._entry_checks = {}
+        self._exit_checks = {}
         self._exec_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._cached_state = None
@@ -67,7 +71,10 @@ class Trader:
                 req.initial_capital, req.auto_trade, req.reset_wallet, req.risk_profile,
                 req.max_risk_pct or defaults.get("max_risk_pct"),
                 req.max_leverage or defaults.get("max_leverage"),
+                slippage_bps=req.slippage_bps,
             )
+            if req.slippage_bps is not None and getattr(self.broker, "mode", "paper") == "paper":
+                self.broker.default_slippage_bps = float(updated["slippage_bps"])
             self.invalidate_cache()
             profile_def = RISK_PROFILES[updated["risk_profile"]]
             self.store.add_log(
@@ -84,16 +91,107 @@ class Trader:
                     f"💵 Vốn thiết lập: <code>{updated['initial_capital']:,.2f} USDT</code>\n"
                     f"💳 Vốn khả dụng: <code>{updated['cash']:,.2f} USDT</code>\n"
                     f"🛡 Rủi ro: <code>{profile_def['label']}</code> (≤<code>{updated['max_risk_pct']:g}%</code>/lệnh · ≤<code>{updated['max_leverage']:g}x</code>)\n"
-                    f"🤖 Tự động vào lệnh theo AI: {auto_text}"
+                    f"🤖 Tự động vào lệnh: {auto_text}"
                     f"</blockquote>"
                 )
                 await self.telegram.publish(settings, "TRADER", f"config-{int(time.time())}", msg, parse_mode="HTML", channel="trader")
             return updated
 
+    async def set_kill_switch(
+        self,
+        active: bool,
+        *,
+        close_positions: bool = True,
+        reason: str = "Manual Kill Switch",
+        settings=None,
+    ):
+        async with self._exec_lock:
+            account = self.store.set_kill_switch(active, reason=reason if active else None)
+            closed_events = []
+            if active and close_positions:
+                open_positions = self.store.list_positions(status="OPEN")
+                for pos in open_positions:
+                    try:
+                        mark = await self.mark_price(pos["symbol"])
+                    except DataError:
+                        mark = float(pos["entry"])
+                    closed = await self._close_position(
+                        pos["id"],
+                        mark,
+                        "KILL_SWITCH",
+                        settings=settings,
+                        trigger_note=reason,
+                    )
+                    closed_events.append(closed)
+            self.invalidate_cache()
+            self.store.add_log(
+                "SYSTEM",
+                "RISK",
+                f"KILL SWITCH {'KÍCH HOẠT' if active else 'ĐÃ TẮT'} · {reason}"
+                + (f" · Đóng {len(closed_events)} vị thế mở" if closed_events else ""),
+                level="WARN" if active else "INFO",
+            )
+            if self.telegram and settings:
+                badge = "🛑 <b>KILL SWITCH KÍCH HOẠT</b>" if active else "✅ <b>KILL SWITCH ĐÃ TẮT</b>"
+                msg = (
+                    f"{badge}\n"
+                    f"<blockquote>"
+                    f"📝 Lý do: <code>{reason}</code>\n"
+                    f"🔒 Auto trade: <code>{'TẮT' if not account['auto_trade'] else 'BẬT'}</code>\n"
+                    f"📉 Vị thế đã đóng khẩn: <code>{len(closed_events)}</code>"
+                    f"</blockquote>"
+                )
+                await self.telegram.publish(settings, "TRADER", f"killswitch-{int(time.time())}", msg, parse_mode="HTML", channel="trader")
+            open_positions = await self.value_open_positions()
+            return await self._build_state(open_positions, closed_now=closed_events)
+
+    async def reconcile_exchange(self, settings=None):
+        async with self._exec_lock:
+            open_positions = self.store.list_positions(status="OPEN")
+            report = await self.broker.reconcile(open_positions)
+            closed_events = []
+            for item in report.get("exchange_closed") or []:
+                pos = self.store.get_position(item["pos_id"])
+                if not pos or pos["status"] != "OPEN":
+                    continue
+                account = self.store.trader_account()
+                fee_rate = account["fee_bps"] / 10_000.0
+                exit_price = float(item["exit_price"])
+                sign = 1 if pos["direction"] == "LONG" else -1
+                gross = sign * (exit_price - pos["entry"]) * pos["quantity"]
+                final_exit_fee = exit_price * pos["quantity"] * fee_rate
+                returned = max(0.0, pos["margin"] + gross - final_exit_fee)
+                tp1_cash_return = float(pos.get("tp1_cash_return") or 0.0)
+                tp1_exit_fee = float(pos.get("tp1_exit_fee") or 0.0)
+                initial_margin = float(pos.get("initial_margin") if pos.get("initial_margin") is not None else pos["margin"])
+                realized = (tp1_cash_return + returned) - initial_margin - pos["entry_fee"]
+                closed = self.store.close_position(
+                    pos["id"], exit_price, tp1_exit_fee + final_exit_fee, realized, "EXCHANGE_SYNC", returned,
+                    close_note="Đồng bộ từ sàn: vị thế đã đóng theo SL/TP gốc",
+                )
+                if closed:
+                    closed_events.append(closed)
+                    self.store.add_log(
+                        pos["symbol"], "TRADER",
+                        f"Đồng bộ sàn: vị thế {pos['direction']} đã đóng @ {exit_price:g} · PnL {closed['realized_pnl']:+.2f} USDT",
+                    )
+                    if self.telegram and settings:
+                        await self.telegram.paper_trade_closed(settings, closed, cash_after=self.store.trader_account()["cash"])
+            if closed_events:
+                self.invalidate_cache()
+            return {**report, "synced_closed": len(closed_events)}
+
     async def mark_price(self, symbol: str) -> float:
         return (await self.live_quotes.mark_quote(symbol))["mark_price"]
 
     async def confirmed_fill(self, record, decision, minimum_rr):
+        return await self._confirmed_signal_fill(record, decision, check_rr=True, minimum_rr=minimum_rr)
+
+    async def _confirm_opposite_exit(self, record, decision):
+        fill, _, _, _, candle, checked_at, _ = await self._confirmed_signal_fill(record, decision, check_rr=False)
+        return fill, candle, checked_at
+
+    async def _confirmed_signal_fill(self, record, decision, *, check_rr=True, minimum_rr=MIN_AUTO_TRADE_RR):
         confirmation = decision.get("confirmation_at")
         expiry = decision.get("expires_at")
         if (type(confirmation) is not int or type(expiry) is not int
@@ -110,9 +208,9 @@ class Trader:
         direction = decision["direction"]
         kind = decision.get("trigger_kind")
         if kind is None:
-            attempts = record["payload"].get("attempts") or []
-            plan_id = (attempts[-1].get("analyst") or {}).get("plan_id") if attempts else None
-            kind = {f"{direction.lower()}-{name}": name for name in ("breakout", "retest", "pullback")}.get(plan_id)
+            kind = decision.get("plan_id")
+            if isinstance(kind, str) and "-" in kind:
+                kind = kind.split("-", 1)[1]
         if kind not in ("breakout", "retest", "pullback"):
             raise EntryBlocked("Tín hiệu thiếu loại kích hoạt đã kiểm chứng", terminal=True)
 
@@ -155,7 +253,6 @@ class Trader:
                 or not max(confirmation, checked_at - STALE_MS) <= observed <= checked_at):
             raise EntryBlocked("Mark price live chưa hợp lệ hoặc đã cũ so với nến xác nhận")
 
-        # Kiểm tra vô hiệu hóa nếu giá live đã chạm SL
         if (fill <= stop if sign > 0 else fill >= stop):
             raise EntryBlocked(f"Giá live {fill:g} đã chạm mức dừng lỗ/vô hiệu hóa {stop:g}", terminal=True)
 
@@ -166,11 +263,13 @@ class Trader:
             if sign * (fill - hold_level) < 0:
                 raise EntryBlocked(f"Đang chờ giá live vào vùng kích hoạt {trigger:g} (hiện {fill:g})")
 
-        try:
-            regime = (record["payload"].get("regime") or {}).get("regime")
-            rr = checked_fill_rr(direction, fill, stop, target, minimum_rr, regime)
-        except ValueError as exc:
-            raise EntryBlocked(str(exc)) from exc
+        rr = None
+        if check_rr:
+            try:
+                regime = (record["payload"].get("regime") or {}).get("regime")
+                rr = checked_fill_rr(direction, fill, stop, target, minimum_rr, regime)
+            except ValueError as exc:
+                raise EntryBlocked(str(exc)) from exc
         return fill, stop, target, rr, candle, checked_at, observed
 
     async def open_from_analysis(self, analysis_id: str, settings=None, force: bool = False):
@@ -189,6 +288,9 @@ class Trader:
         symbol = record["symbol"]
 
         account = self.store.trader_account()
+        if account.get("kill_switch"):
+            reason_ks = account.get("kill_switch_reason") or "đã khóa mở lệnh mới"
+            raise EntryBlocked(f"Kill Switch đang kích hoạt ({reason_ks})", terminal=True)
         if not force and not account["auto_trade"]:
             return None
         open_positions = self.store.list_positions(status="OPEN")
@@ -203,6 +305,8 @@ class Trader:
         minimum_rr = max(MIN_AUTO_TRADE_RR, settings.min_rr) if settings else MIN_AUTO_TRADE_RR
         entry, stop, target, rr, candle, opened_at, mark_event_at = await self.confirmed_fill(record, decision, minimum_rr)
         account = self.store.trader_account()
+        if account.get("kill_switch"):
+            raise EntryBlocked("Kill Switch đang kích hoạt", terminal=True)
         if account["cash"] <= 0:
             raise ValueError("Vốn khả dụng không đủ để mở lệnh mới")
 
@@ -229,19 +333,62 @@ class Trader:
         risk_pct = risk_check["risk_pct"]
         leverage = risk_check["leverage"]
         quantity = risk_check["quantity"]
-        margin = risk_check["margin"]
-        entry_fee = risk_check["entry_fee"]
-        actual_risk_amount = risk_check["risk_amount"]
         risk_profile = account.get("risk_profile") or "balanced"
+        planned_entry = float(decision["entry"])
+        planned_rr = float(decision["risk_reward"]) if decision.get("risk_reward") is not None else None
+
+        sign = 1 if direction == "LONG" else -1
+        raw_tp1 = decision.get("tp1")
+        pos_tp1 = None
+        if isinstance(raw_tp1, (int, float)) and isfinite(raw_tp1) and raw_tp1 > 0:
+            tp1_val = float(raw_tp1)
+            if sign * (tp1_val - entry) > 0 and sign * (target - tp1_val) > 0:
+                pos_tp1 = tp1_val
+            elif sign * (target - entry) > 0:
+                pos_tp1 = round(entry + sign * min(abs(entry - stop), 0.5 * abs(target - entry)), 8)
+
+        try:
+            exec_res = await self.broker.open_position(
+                symbol,
+                direction,
+                mark_price=entry,
+                quantity=quantity,
+                leverage=leverage,
+                stop=stop,
+                target=target,
+                tp1=pos_tp1,
+                fee_bps=account["fee_bps"],
+                client_id=analysis_id,
+            )
+        except ExecutionError as exc:
+            self.store.add_log(symbol, "TRADER", f"Thực thi lệnh {direction} thất bại: {exc}", level="ERROR")
+            raise EntryBlocked(str(exc), terminal=True) from exc
+
+        fill_entry = exec_res["fill_price"]
+        fill_qty = exec_res["quantity"]
+        fill_stop = exec_res["stop"]
+        fill_target = exec_res["target"]
+        fill_tp1 = exec_res["tp1"]
+        margin = exec_res["margin"]
+        entry_fee = exec_res["entry_fee"]
+        actual_risk_amount = round(abs(fill_entry - fill_stop) * fill_qty, 2)
+        try:
+            regime_name = (payload.get("regime") or {}).get("regime")
+            rr = checked_fill_rr(direction, fill_entry, fill_stop, fill_target, minimum_rr, regime_name)
+        except ValueError:
+            pass
+
+        quality = signal_quality({**payload, "symbol": symbol, "id": analysis_id})
+        strategy = decision.get("plan_id") or decision.get("trigger_kind") or "deterministic"
 
         pos = self.store.create_position({
             "analysis_id": analysis_id,
             "symbol": symbol,
             "direction": direction,
-            "entry": entry,
-            "stop": stop,
-            "target": target,
-            "quantity": quantity,
+            "entry": fill_entry,
+            "stop": fill_stop,
+            "target": fill_target,
+            "quantity": fill_qty,
             "margin": margin,
             "leverage": leverage,
             "entry_fee": entry_fee,
@@ -251,8 +398,23 @@ class Trader:
             "risk_reward": rr,
             "mark_event_at": mark_event_at,
             "risk_pct": risk_pct,
-            "risk_amount": round(actual_risk_amount, 2),
+            "risk_amount": actual_risk_amount,
             "risk_profile": risk_profile,
+            "planned_entry": planned_entry,
+            "planned_rr": planned_rr,
+            "tp1": fill_tp1,
+            "initial_quantity": fill_qty,
+            "initial_stop": fill_stop,
+            "initial_margin": margin,
+            "initial_risk_amount": actual_risk_amount,
+            "strategy": strategy,
+            "confidence_score": quality["score"],
+            "confidence_label": quality["label"],
+            "execution_mode": exec_res.get("execution_mode", self.broker.mode),
+            "exchange_order_id": exec_res.get("exchange_order_id"),
+            "sl_order_id": exec_res.get("sl_order_id"),
+            "tp_order_id": exec_res.get("tp_order_id"),
+            "tp1_order_id": exec_res.get("tp1_order_id"),
         }, risk_pct=risk_pct, fee_bps=account["fee_bps"], force=force)
         if pos is None:
             return None
@@ -260,24 +422,12 @@ class Trader:
         profile_label = RISK_PROFILES.get(risk_profile, RISK_PROFILES["balanced"])["label"]
         self.store.add_log(
             symbol, "TRADER",
-            f"Mở lệnh {direction} theo giá live · Nến 15m đóng {candle.close:g} · Entry {entry:g} · "
-            f"SL {stop:g} · TP {target:g} · R/R {rr:.2f} · Rủi ro {risk_pct:g}% ({actual_risk_amount:.2f} USDT · {profile_label}) · "
-            f"Đòn bẩy {leverage:g}x · Ký quỹ {margin:.2f} USDT · Phân tích {analysis_id}",
+            f"[{self.broker.mode.upper()}] Mở {direction} · Nến 15m đóng {candle.close:g} · Entry {fill_entry:g} · "
+            f"SL {fill_stop:g} · TP {fill_target:g} · R/R {rr:.2f} · Rủi ro {risk_pct:g}% ({actual_risk_amount:.2f} USDT · {profile_label}) · "
+            f"Đòn bẩy {leverage:g}x · Ký quỹ {margin:.2f} USDT",
         )
         if self.telegram and settings:
-            badge = "🟢 MUA (LONG)" if direction == "LONG" else "🔴 BÁN (SHORT)"
-            msg = (
-                f"🤖 <b>TRADER ĐÃ VÀO LỆNH (PAPER)</b>\n"
-                f"🪙 <b>{escape(symbol)}</b> — {badge}\n"
-                f"<blockquote>"
-                f"🎯 Entry thực tế: <code>{_fmt_price(entry)}</code> · R/R: <code>{rr:.4f}</code>\n"
-                f"🛑 SL: <code>{_fmt_price(stop)}</code>\n"
-                f"🏆 TP: <code>{_fmt_price(target)}</code>\n"
-                f"🛡 Quản lý vốn: Rủi ro <code>{risk_pct:g}%</code> · Đòn bẩy <code>{leverage:g}x</code>\n"
-                f"📦 Khối lượng: <code>{quantity:.6g}</code> · Ký quỹ: <code>{margin:,.2f} USDT</code>"
-                f"</blockquote>"
-            )
-            await self.telegram.publish(settings, symbol, pos["id"], msg, parse_mode="HTML", channel="trader")
+            await self.telegram.paper_trade_opened(settings, pos, record=record, mark_price=fill_entry)
         return pos
 
     async def process_pending(self, settings, symbols=ANALYSIS_SYMBOLS):
@@ -285,7 +435,8 @@ class Trader:
             await self._process_pending(settings, symbols)
 
     async def _process_pending(self, settings, symbols=ANALYSIS_SYMBOLS):
-        if not self.store.trader_account()["auto_trade"]:
+        account = self.store.trader_account()
+        if not account["auto_trade"] or account.get("kill_switch"):
             self._entry_checks.clear()
             return
         now = time.time_ns() // 1_000_000
@@ -296,7 +447,6 @@ class Trader:
             if (signal["symbol"] in symbols and type(confirmation) is int
                     and type(expiry) is int and confirmation <= now < expiry
                     and confirmation >= ENTRY_INTERVAL_MS and confirmation % ENTRY_INTERVAL_MS == 0):
-                # Tín hiệu chờ nến kế tiếp không che mất tín hiệu vừa đến kỳ xác nhận.
                 cohort.setdefault(signal["symbol"], signal)
         active = {signal["id"] for signal in cohort.values()}
         saved = self.store.executions(list(active))
@@ -319,25 +469,118 @@ class Trader:
                     self.invalidate_cache()
                 self._entry_checks[analysis_id] = (issue, isinstance(exc, EntryBlocked) and exc.terminal)
 
-    async def close_position(self, pos_id: str, exit_price: float | None = None,
-                             reason: str = "MANUAL", settings=None):
-        async with self._exec_lock:
-            return await self._close_position(pos_id, exit_price=exit_price, reason=reason, settings=settings)
+    async def _handle_tp1_hit(self, pos, settings=None):
+        if pos.get("tp1") is None or pos.get("tp1_hit"):
+            return None
+        qty = float(pos["quantity"])
+        closed_qty = round(qty * TP1_CLOSE_RATIO, 8)
+        remaining_qty = round(qty - closed_qty, 8)
+        if closed_qty <= 0 or remaining_qty <= 0:
+            return None
+        account = self.store.trader_account()
+        fee_rate = account["fee_bps"] / 10_000.0
+        tp1_fill = float(pos["tp1"])
+        sign = 1 if pos["direction"] == "LONG" else -1
+        closed_margin = round(float(pos["margin"]) * (closed_qty / qty), 2)
+        remaining_margin = round(float(pos["margin"]) - closed_margin, 2)
+        gross = sign * (tp1_fill - float(pos["entry"])) * closed_qty
+        tp1_exit_fee = tp1_fill * closed_qty * fee_rate
+        cash_return = max(0.0, closed_margin + gross - tp1_exit_fee)
+        entry_fee_part = float(pos["entry_fee"]) * (closed_qty / qty)
+        tp1_realized_pnl = cash_return - closed_margin - entry_fee_part
+        old_stop = float(pos["stop"])
+        new_stop = float(pos["entry"])
+        if self.broker.mode != "paper":
+            try:
+                moved = await self.broker.move_stop(pos, new_stop)
+                new_stop = moved.get("stop", new_stop)
+                if moved.get("sl_order_id"):
+                    self.store.update_position_orders(pos["id"], sl_order_id=moved["sl_order_id"])
+            except ExecutionError as exc:
+                self.store.add_log(pos["symbol"], "TRADER", f"Không dời được SL lên Breakeven trên sàn: {exc}", level="WARN")
+        now_ms = time.time_ns() // 1_000_000
+        mark_at = pos.get("mark_event_at_live")
+        hit_at = int(mark_at) if isinstance(mark_at, int) and mark_at >= int(pos["opened_at"]) else now_ms
+        updated = self.store.apply_tp1_partial_close(
+            pos["id"],
+            tp1_price=tp1_fill,
+            closed_qty=closed_qty,
+            remaining_qty=remaining_qty,
+            remaining_margin=remaining_margin,
+            new_stop=new_stop,
+            remaining_risk_amount=0.0,
+            tp1_exit_fee=tp1_exit_fee,
+            tp1_realized_pnl=tp1_realized_pnl,
+            cash_return=cash_return,
+            hit_at=hit_at,
+        )
+        if updated is None:
+            return None
+        self.invalidate_cache()
+        self.store.add_log(
+            pos["symbol"], "TRADER",
+            f"TP1 HIT {pos['direction']} · Chốt {closed_qty:g} @ {tp1_fill:g} (PnL {tp1_realized_pnl:+.2f} USDT) · "
+            f"Dời SL {old_stop:g} → {new_stop:g} (Breakeven) · Còn {remaining_qty:g}",
+        )
+        if self.telegram and settings:
+            await self.telegram.tp1_hit(
+                settings,
+                updated,
+                closed_qty=closed_qty,
+                tp1_price=tp1_fill,
+                tp1_realized_pnl=tp1_realized_pnl,
+                tp1_exit_fee=tp1_exit_fee,
+                old_stop=old_stop,
+                new_stop=new_stop,
+            )
+        return updated
 
-    async def _close_position(self, pos_id: str, exit_price: float | None = None,
-                              reason: str = "MANUAL", settings=None):
+    async def close_position(
+        self, pos_id: str, exit_price: float | None = None,
+        reason: str = "MANUAL", settings=None,
+        *, trigger_analysis_id: str | None = None, trigger_note: str | None = None,
+    ):
+        async with self._exec_lock:
+            return await self._close_position(
+                pos_id, exit_price=exit_price, reason=reason, settings=settings,
+                trigger_analysis_id=trigger_analysis_id, trigger_note=trigger_note,
+            )
+
+    async def _close_position(
+        self, pos_id: str, exit_price: float | None = None,
+        reason: str = "MANUAL", settings=None,
+        *, trigger_analysis_id: str | None = None, trigger_note: str | None = None,
+    ):
         pos = self.store.get_position(pos_id)
         if not pos or pos["status"] != "OPEN":
             raise ValueError("Không tìm thấy vị thế đang mở")
-        price = exit_price if exit_price is not None else await self.mark_price(pos["symbol"])
         account = self.store.trader_account()
         fee_rate = account["fee_bps"] / 10_000.0
+        ref_price = exit_price if exit_price is not None else await self.mark_price(pos["symbol"])
+        if self.broker.mode != "paper" or exit_price is None:
+            close_res = await self.broker.close_position(
+                pos,
+                mark_price=ref_price,
+                reason=reason,
+                fee_bps=account["fee_bps"],
+            )
+            price = close_res["exit_price"]
+            final_exit_fee = close_res["exit_fee"]
+        else:
+            price = ref_price
+            final_exit_fee = price * pos["quantity"] * fee_rate
         sign = 1 if pos["direction"] == "LONG" else -1
         gross = sign * (price - pos["entry"]) * pos["quantity"]
-        exit_fee = price * pos["quantity"] * fee_rate
-        returned = max(0.0, pos["margin"] + gross - exit_fee)
-        realized = returned - pos["margin"] - pos["entry_fee"]
-        closed = self.store.close_position(pos_id, price, exit_fee, realized, reason, returned)
+        returned = max(0.0, pos["margin"] + gross - final_exit_fee)
+        tp1_cash_return = float(pos.get("tp1_cash_return") or 0.0)
+        tp1_exit_fee = float(pos.get("tp1_exit_fee") or 0.0)
+        initial_margin = float(pos.get("initial_margin") if pos.get("initial_margin") is not None else pos["margin"])
+        total_exit_fee = tp1_exit_fee + final_exit_fee
+        realized = (tp1_cash_return + returned) - initial_margin - pos["entry_fee"]
+        closed = self.store.close_position(
+            pos_id, price, total_exit_fee, realized, reason, returned,
+            close_analysis_id=trigger_analysis_id, close_note=trigger_note,
+        )
         if closed is None:
             raise ValueError("Vị thế đã được đóng")
         realized = closed["realized_pnl"]
@@ -347,24 +590,123 @@ class Trader:
             if pos.get("risk_pct") is not None and pos.get("risk_amount") is not None
             else ""
         )
+        note_info = f" · {trigger_note}" if trigger_note else ""
         self.store.add_log(
             pos["symbol"], "TRADER",
             f"Đóng lệnh {pos['direction']} ({reason}) · Entry {pos['entry']:g} → Exit {price:g} · "
-            f"Đòn bẩy {pos['leverage']:g}x{risk_info} · Lãi/Lỗ: {realized:+.2f} USDT",
-            level="WARN" if reason == "SL" else "INFO",
+            f"Đòn bẩy {pos['leverage']:g}x{risk_info} · Lãi/Lỗ: {realized:+.2f} USDT{note_info}",
+            level="WARN" if reason in ("SL", "REGIME_DISLOCATED", "OPPOSITE_SIGNAL", "KILL_SWITCH") else "INFO",
         )
         if self.telegram and settings:
-            icon = "🏆 CHỐT LỜI (TP)" if reason == "TP" else "🛑 CẮT LỖ (SL)" if reason == "SL" else "⚪ ĐÓNG LỆNH THỦ CÔNG"
-            pnl_icon = "🟢" if realized >= 0 else "🔴"
-            msg = (
-                f"{icon} (PAPER) — <b>{escape(pos['symbol'])} ({pos['direction']})</b>\n"
-                f"<blockquote>"
-                f"🎯 Entry: <code>{_fmt_price(pos['entry'])}</code> → Exit: <code>{_fmt_price(price)}</code>\n"
-                f"{pnl_icon} <b>Lãi/Lỗ ròng:</b> <code>{realized:+,.2f} USDT</code>\n"
-                f"💼 Vốn khả dụng mới: <code>{self.store.trader_account()['cash']:,.2f} USDT</code>"
-                f"</blockquote>"
-            )
-            await self.telegram.publish(settings, pos["symbol"], pos_id, msg, parse_mode="HTML", channel="trader")
+            cash_after = self.store.trader_account()["cash"]
+            await self.telegram.paper_trade_closed(settings, closed, cash_after=cash_after)
+        return closed
+
+    async def _evaluate_position_intervention(self, pos, settings=None):
+        if settings is not None and not getattr(settings, "auto_manage_open_positions", True):
+            return None
+
+        symbol = pos["symbol"]
+        latest = self.store.latest_analysis(symbol)
+        if latest and latest["id"] != pos["analysis_id"]:
+            regime_info = latest["payload"].get("regime") or {}
+            if regime_info.get("regime") == "DISLOCATED":
+                snap_as_of = (latest["payload"].get("snapshot") or {}).get("as_of")
+                has_as_of = type(snap_as_of) is int and snap_as_of > 0
+                analysis_ts = snap_as_of if has_as_of else latest["created_at"]
+                if analysis_ts > pos["opened_at"]:
+                    mark_at = pos.get("mark_event_at_live")
+                    if has_as_of and type(mark_at) is int and mark_at >= analysis_ts - STALE_MS:
+                        ref_now = mark_at
+                    elif has_as_of and self.binance is not None:
+                        try:
+                            ref_now = await self.binance.clock()
+                        except DataError:
+                            ref_now = time.time_ns() // 1_000_000
+                    else:
+                        ref_now = time.time_ns() // 1_000_000
+                    if ref_now - analysis_ts <= DISLOCATED_MAX_AGE_MS:
+                        reasons = "; ".join(regime_info.get("reasons") or ()) or "Regime thị trường chuyển DISLOCATED"
+                        closed = await self._close_position(
+                            pos["id"], pos["mark_price"], "REGIME_DISLOCATED",
+                            settings=settings, trigger_analysis_id=latest["id"], trigger_note=reasons,
+                        )
+                        self._exit_checks = {k: v for k, v in self._exit_checks.items() if k[0] != pos["id"]}
+                        return closed
+
+        if self.binance is None:
+            return None
+
+        signals = self.store.recent_symbol_signals(symbol, limit=10)
+        opp_signals = [
+            sig for sig in signals
+            if sig["id"] != pos["analysis_id"]
+            and sig["direction"] != pos["direction"]
+            and type(sig.get("confirmation_at")) is int
+            and type(sig.get("expires_at")) is int
+            and sig["confirmation_at"] >= ENTRY_INTERVAL_MS
+            and sig["confirmation_at"] % ENTRY_INTERVAL_MS == 0
+            and sig["expires_at"] > sig["confirmation_at"]
+            and sig["confirmation_at"] > pos["opened_at"]
+        ]
+        if not opp_signals:
+            return None
+
+        saved = self.store.executions([sig["id"] for sig in opp_signals])
+        mark_at = pos.get("mark_event_at_live")
+        approx_now = mark_at if type(mark_at) is int else (time.time_ns() // 1_000_000)
+
+        candidate = None
+        for sig in opp_signals:
+            if approx_now < sig["confirmation_at"] - 2_000 or approx_now >= sig["expires_at"] + 5_000:
+                continue
+            if saved.get(sig["id"], {}).get("terminal"):
+                continue
+            if (self._exit_checks.get((pos["id"], sig["id"])) or (None, False))[1]:
+                continue
+            candidate = sig
+            break
+
+        if candidate is None:
+            return None
+
+        record = self.store.get(candidate["id"])
+        if not record:
+            return None
+
+        try:
+            fill, candle, _ = await self._confirm_opposite_exit(record, record["payload"].get("decision") or {})
+        except (EntryBlocked, ValueError, KeyError, TypeError, OverflowError, DataError) as exc:
+            terminal = isinstance(exc, EntryBlocked) and exc.terminal
+            issue = str(exc) if isinstance(exc, ValueError) else "Dữ liệu giá live sai định dạng"
+            key = (pos["id"], candidate["id"])
+            prev = self._exit_checks.get(key)
+            if not prev or prev[0] != issue:
+                if terminal:
+                    self.store.save_entry_check(candidate["id"], issue, True)
+                self.store.add_log(
+                    symbol, "TRADER",
+                    f"Chưa đóng lệnh theo tín hiệu ngược chiều · {issue}",
+                    level="WARN" if terminal else "INFO",
+                )
+                self.invalidate_cache()
+            self._exit_checks[key] = (issue, terminal)
+            return None
+
+        skip_note = f"Đã dùng để đóng vị thế {pos['direction']} ({pos['id'][:8]}) — không tự đảo chiều"
+        for sig in opp_signals:
+            if sig["id"] == candidate["id"] or (
+                sig["direction"] == candidate["direction"]
+                and sig["confirmation_at"] == candidate["confirmation_at"]
+            ):
+                self.store.save_entry_check(sig["id"], skip_note, True)
+
+        note = f"Tín hiệu ngược chiều {candidate['direction']} ({candidate['id'][:8]}) xác nhận nến 15m đóng {candle.close:g}"
+        closed = await self._close_position(
+            pos["id"], fill, "OPPOSITE_SIGNAL",
+            settings=settings, trigger_analysis_id=candidate["id"], trigger_note=note,
+        )
+        self._exit_checks = {k: v for k, v in self._exit_checks.items() if k[0] != pos["id"]}
         return closed
 
     async def value_position(self, pos):
@@ -377,7 +719,13 @@ class Trader:
                     "price_pnl": None, "roe_pct": None}
         sign = 1 if pos["direction"] == "LONG" else -1
         gross = sign * (mark - pos["entry"]) * pos["quantity"]
-        net = gross - pos["entry_fee"]
+        init_qty = pos.get("initial_quantity") or pos["quantity"]
+        rem_entry_fee = (
+            pos["entry_fee"] * (pos["quantity"] / init_qty)
+            if (pos.get("tp1_hit") and init_qty > 0)
+            else pos["entry_fee"]
+        )
+        net = gross - rem_entry_fee
         return {**pos, "mark_price": mark, "mark_event_at_live": event_at, "price_pnl": gross,
                 "unrealized_pnl": net, "roe_pct": net / pos["margin"] * 100 if pos["margin"] else 0.0}
 
@@ -410,7 +758,30 @@ class Trader:
                 closed = await self._close_position(pos["id"], pos["target"], "TP", settings=settings)
                 closed_events.append(closed)
                 continue
+            if pos.get("tp1") is not None and not pos.get("tp1_hit"):
+                hit_tp1 = mark >= pos["tp1"] if sign > 0 else mark <= pos["tp1"]
+                if hit_tp1:
+                    updated = await self._handle_tp1_hit(pos, settings=settings)
+                    if updated is not None:
+                        gross = sign * (mark - updated["entry"]) * updated["quantity"]
+                        init_qty = updated.get("initial_quantity") or updated["quantity"]
+                        rem_entry_fee = updated["entry_fee"] * (updated["quantity"] / init_qty) if init_qty > 0 else updated["entry_fee"]
+                        net = gross - rem_entry_fee
+                        pos = {
+                            **updated,
+                            "mark_price": mark,
+                            "mark_event_at_live": pos.get("mark_event_at_live"),
+                            "price_pnl": gross,
+                            "unrealized_pnl": net,
+                            "roe_pct": net / updated["margin"] * 100 if updated["margin"] else 0.0,
+                        }
+            intervened = await self._evaluate_position_intervention(pos, settings=settings)
+            if intervened is not None:
+                closed_events.append(intervened)
+                continue
             enriched.append(pos)
+        open_ids = {p["id"] for p in enriched}
+        self._exit_checks = {k: v for k, v in self._exit_checks.items() if k[0] in open_ids}
         return enriched, closed_events
 
     async def _build_state(self, open_positions, closed_now=()):
@@ -439,8 +810,10 @@ class Trader:
         circuit_breaker = evaluate_circuit_breaker(account, open_positions, closed_stats=history, now_ms=now)
 
         live_prices = {p["symbol"]: p.get("mark_price") for p in open_positions if p.get("mark_price") is not None}
+        live_health = None
         if hasattr(self.live_quotes, "snapshot"):
             snap = self.live_quotes.snapshot()
+            live_health = snap.get("health")
             for q in snap.get("quotes") or ():
                 if q.get("status") == "live" and q.get("mark_price") is not None:
                     live_prices[q["symbol"]] = float(q["mark_price"])
@@ -460,7 +833,10 @@ class Trader:
             recent_signals.append({**sig, "execution": executions.get(sig["id"]), "mark_price": mark, "live_rr": live_rr})
 
         return {
-            "mode": "paper",
+            "mode": getattr(self.broker, "mode", "paper"),
+            "kill_switch": bool(account.get("kill_switch")),
+            "kill_switch_reason": account.get("kill_switch_reason"),
+            "live_health": live_health,
             "account": account,
             "circuit_breaker": circuit_breaker,
             "live_prices": live_prices,
@@ -493,7 +869,7 @@ class Trader:
             return payload
 
     async def state(self, settings=None, *, execute: bool = False, max_age: float = 0.0):
-        """Return paper trader state. Read-only by default; execution belongs to the background worker."""
+        """Return trader state. Read-only by default; execution belongs to the background worker."""
         if execute:
             async with self._exec_lock:
                 if settings is not None:

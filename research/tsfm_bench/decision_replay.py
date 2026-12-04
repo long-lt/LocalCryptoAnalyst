@@ -9,7 +9,6 @@ look-ahead bias, then compares:
 from __future__ import annotations
 
 import argparse
-import asyncio
 from bisect import bisect_right
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -18,18 +17,19 @@ import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-import time
 
-import httpx
-
-from lca.agents import ANALYST, CRITIC, AgentError, Ollama, Review, Thesis
 from lca.binance import INTERVALS, VENUE
-from lca.config import Settings
-from lca.decision import MIN_AUTO_TRADE_RR, checked_fill_rr, decide, evaluate_confirmation_candle, plans, select_confirmation_candle_index
+from lca.decision import (
+    MIN_AUTO_TRADE_RR,
+    checked_fill_rr,
+    evaluate_confirmation_candle,
+    plans,
+    select_confirmation_candle_index,
+    select_deterministic_plan as select_core_plan,
+)
 from lca.indicators import METHOD_VERSION, indicators, normalize
 from lca.futures_archive import HistoricalFutures
 from lca.market import TIMEFRAMES
-from lca.pipeline import prompt_frame
 from lca.regime import detect_regime, filter_plans_by_regime
 from lca.structure import structure
 
@@ -229,10 +229,22 @@ class _HistoricalSeries:
         }
 
 
-def _select_deterministic_plan(eligible: dict) -> tuple[str, dict] | None:
+def _select_deterministic_plan(
+    eligible: dict,
+    regime_state: dict | None = None,
+    snap: dict | None = None,
+    *,
+    strict_mode: bool = False,
+    futures_oi_mark_filter: bool = False,
+) -> tuple[str, dict] | None:
     if not eligible:
         return None
-    # Match ANALYST prompt preference: pullback first, then highest R/R
+    if regime_state is not None and snap is not None:
+        pid, plan, _, _ = select_core_plan(
+            eligible, regime_state, snap,
+            strict_mode=strict_mode, futures_oi_mark_filter=futures_oi_mark_filter,
+        )
+        return (pid, plan) if pid and plan else None
     ranked = sorted(
         eligible.items(),
         key=lambda kv: (0 if kv[1].get("trigger_kind") == "pullback" else 1, -kv[1]["risk_reward"]),
@@ -271,6 +283,8 @@ def _precompute_setups(
     eval_times: list[int],
     *,
     min_rr: float = 1.5,
+    strict_mode: bool = True,
+    futures_oi_mark_filter: bool = False,
 ) -> list[tuple[int, dict, str, dict]]:
     """Compute (as_of, regime, plan_id, plan) once per timestamp so stress/holdout reuse it."""
     setups: list[tuple[int, dict, str, dict]] = []
@@ -281,7 +295,10 @@ def _precompute_setups(
         regime = detect_regime(snap)
         raw_plans = plans(snap, min_rr, regime["regime"])
         eligible, _ = filter_plans_by_regime(raw_plans, regime, snap, min_rr)
-        chosen = _select_deterministic_plan(eligible)
+        chosen = _select_deterministic_plan(
+            eligible, regime, snap,
+            strict_mode=strict_mode, futures_oi_mark_filter=futures_oi_mark_filter,
+        )
         if chosen is None:
             continue
         plan_id, plan = chosen
@@ -351,6 +368,8 @@ def replay_symbol(
     split_ts: int | None = None,
     friction_mult: float = 1.0,
     include_double_friction: bool = False,
+    strict_mode: bool = True,
+    futures_oi_mark_filter: bool = False,
 ) -> dict:
     series = _HistoricalSeries(data_dir, symbol, archive_db)
     eff_minutes = step_minutes if step_minutes is not None else step_hours * 60
@@ -369,7 +388,10 @@ def replay_symbol(
     if max_evals and len(eval_times) > max_evals:
         eval_times = eval_times[-max_evals:]
 
-    precomputed = _precompute_setups(series, eval_times, min_rr=min_rr)
+    precomputed = _precompute_setups(
+        series, eval_times, min_rr=min_rr,
+        strict_mode=strict_mode, futures_oi_mark_filter=futures_oi_mark_filter,
+    )
     baseline_trades, filtered_trades = _run_eval_window(
         series, eval_times, precomputed=precomputed, forecast_map=forecast_map, min_rr=min_rr, friction_mult=friction_mult,
     )
@@ -422,124 +444,6 @@ def replay_symbol(
     return result
 
 
-async def replay_symbol_with_llm(
-    data_dir: Path,
-    symbol: str,
-    *,
-    archive_db: Path | None = None,
-    model: str = "qwen3.5:4b",
-    min_rr: float = 1.5,
-    step_hours: int = 4,
-    max_setups: int = 10,
-) -> dict:
-    """Compare Python Core vs Python Core + LLM (Analyst -> Critic -> decide()) on identical setups."""
-    series = _HistoricalSeries(data_dir, symbol, archive_db)
-    tf_key = "4h" if step_hours == 4 else "1h"
-    rows = series.raw[tf_key]
-    eval_times = [int(r[6]) + 1 for r in rows[220:-16]]
-
-    # Collect recent candidate setups where Python Core actually has an eligible plan & simulated fill
-    candidate_setups = []
-    next_free = 0
-    for as_of in eval_times:
-        if as_of < next_free:
-            continue
-        snap = series.snapshot_at(as_of)
-        if snap is None:
-            continue
-        regime = detect_regime(snap)
-        raw_plans = plans(snap, min_rr, regime["regime"])
-        eligible, _ = filter_plans_by_regime(raw_plans, regime, snap, min_rr)
-        chosen = _select_deterministic_plan(eligible)
-        if chosen is None:
-            continue
-        sim = series.simulate_plan(chosen[1], min_rr=min_rr)
-        if sim is None:
-            continue
-        next_free = sim["exit_time"]
-        candidate_setups.append((as_of, snap, regime, eligible, chosen, sim))
-
-    selected = candidate_setups[-max_setups:]
-    base_trades = [item[5] for item in selected]
-    llm_trades: list[dict] = []
-    audit_log: list[dict] = []
-
-    cfg = Settings.load().model_copy(
-        update={"ai_provider": "ollama", "ollama_model": model, "ollama_think": False, "ollama_timeout": 180}
-    )
-    async with httpx.AsyncClient(trust_env=False) as http:
-        agent = Ollama(http)
-        for as_of, snap, regime, eligible, chosen, base_sim in selected:
-            t0 = time.monotonic()
-            features = {tf: prompt_frame(data) for tf, data in snap["timeframes"].items()}
-            evidence = {f"{tf}.{group}" for tf in features for group in ("indicators", "structure")}
-            evidence.update(f"futures.{key}" for key in snap["futures"] if key != "data_quality")
-            payload = {
-                "symbol": symbol,
-                "as_of": as_of,
-                "data_quality": "FRESH",
-                "regime": {"regime": regime["regime"], "reasons": regime.get("reasons", [])},
-                "frames": features,
-                "futures": snap["futures"],
-                "skills": [],
-                "evidence_ids": sorted(evidence),
-                "plans": {
-                    pid: {k: v for k, v in p.items() if k not in ("confirmation_at", "expires_at")}
-                    for pid, p in eligible.items()
-                },
-            }
-            thesis = review = None
-            err = None
-            try:
-                thesis = await agent.chat(cfg, Thesis, ANALYST, payload)
-                if thesis.direction != "NO TRADE":
-                    review = await agent.chat(
-                        cfg,
-                        Review,
-                        CRITIC,
-                        {"market": payload, "analyst_thesis": thesis.model_dump()},
-                    )
-            except AgentError as exc:
-                err = str(exc)
-
-            if thesis and thesis.direction == "NO TRADE":
-                final = {"direction": "NO TRADE", "plan_id": None}
-            else:
-                final = decide(thesis, review, eligible, evidence)
-                if final["direction"] != "NO TRADE" and thesis:
-                    final["plan_id"] = thesis.plan_id
-
-            accepted_sim = None
-            if final["direction"] != "NO TRADE" and final.get("plan_id") in eligible:
-                accepted_sim = series.simulate_plan(eligible[final["plan_id"]], min_rr=min_rr)
-                if accepted_sim is not None:
-                    llm_trades.append(accepted_sim)
-
-            elapsed_s = round(time.monotonic() - t0, 1)
-            audit_log.append({
-                "as_of": as_of,
-                "regime": regime["regime"],
-                "base_plan": chosen[0],
-                "base_net_return": base_sim["net_return"],
-                "llm_direction": final["direction"],
-                "llm_plan": final.get("plan_id"),
-                "reviewer_verdict": review.verdict if review else None,
-                "llm_net_return": accepted_sim["net_return"] if accepted_sim else None,
-                "elapsed_s": elapsed_s,
-                "error": err,
-            })
-
-    return {
-        "symbol": symbol,
-        "model": model,
-        "futures_coverage": series.coverage,
-        "setups_evaluated": len(selected),
-        "python_core_same_setups": trading_metrics(base_trades),
-        "python_plus_llm": trading_metrics(llm_trades),
-        "audit": audit_log,
-    }
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Historical Decision Replay on LocalCryptoAnalyst rules.")
     parser.add_argument("--archive-db", type=Path, help="SQLite history for Futures and missing candle files")
@@ -554,44 +458,14 @@ def main() -> None:
     parser.add_argument("--holdout-ratio", type=float, default=None, help="Chronological OOS fraction, e.g. 0.3")
     parser.add_argument("--split-date", default=None, help="Fixed UTC ISO split date for holdout, e.g. 2026-09-01")
     parser.add_argument("--stress-friction", action="store_true", help="Also evaluate with 2x fees and slippage")
-    parser.add_argument("--with-llm", action="store_true", help="Run A/B comparison with real Ollama Analyst -> Critic")
-    parser.add_argument("--llm-model", default="qwen3.5:4b")
-    parser.add_argument("--llm-max-setups", type=int, default=10)
+    parser.add_argument("--strict", dest="strict_mode", action="store_true", default=True, help="Use deterministic strict filters (default: on)")
+    parser.add_argument("--no-strict", dest="strict_mode", action="store_false", help="Disable deterministic strict filters (legacy baseline)")
+    parser.add_argument("--futures-oi-mark-filter", action="store_true", help="Require OI 15m > 0 and aligned mark basis")
     parser.add_argument("--out", default="research/tsfm_bench/results_replay.json")
     args = parser.parse_args()
 
     step_minutes = 15 if args.timeframe == "15m" else (60 if args.timeframe == "1h" else 240)
-    step_hours = 4 if args.timeframe == "4h" else 1
     split_ts = _parse_split_date_ms(args.split_date)
-    if args.with_llm:
-        async def _run_all():
-            rows = []
-            for sym in args.symbols:
-                res = await replay_symbol_with_llm(
-                    Path(args.data_dir),
-                    sym,
-                    archive_db=args.archive_db,
-                    model=args.llm_model,
-                    min_rr=args.min_rr,
-                    step_hours=step_hours,
-                    max_setups=args.llm_max_setups,
-                )
-                b = res["python_core_same_setups"]
-                l = res["python_plus_llm"]
-                print(
-                    f"[LLM Replay {sym} {args.timeframe} ({res['setups_evaluated']} setups)] "
-                    f"Python: n={b['trades']} WR={b['win_rate']*100:.1f}% Net={b['net_pnl_pct']:+.2f}% PF={b['profit_factor']} DD={b['max_drawdown_pct']:.2f}% | "
-                    f"+{args.llm_model}: n={l['trades']} WR={l['win_rate']*100:.1f}% Net={l['net_pnl_pct']:+.2f}% PF={l['profit_factor']} DD={l['max_drawdown_pct']:.2f}%"
-                )
-                rows.append(res)
-            return rows
-
-        llm_rows = asyncio.run(_run_all())
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps({"llm_model": args.llm_model, "results": llm_rows}, indent=2) + "\n", encoding="utf-8")
-        print(f"Saved LLM Historical Decision Replay results to {out_path}")
-        return
 
     forecast_by_symbol: dict[str, dict[int, dict[str, float]]] = {}
     f_path = Path(args.forecast_json)
@@ -620,6 +494,8 @@ def main() -> None:
             holdout_ratio=args.holdout_ratio,
             split_ts=split_ts,
             include_double_friction=args.stress_friction,
+            strict_mode=args.strict_mode,
+            futures_oi_mark_filter=args.futures_oi_mark_filter,
         )
         out_rows.append(res)
         b = res["strategy_baseline"]

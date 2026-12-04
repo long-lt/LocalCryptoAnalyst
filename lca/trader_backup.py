@@ -9,6 +9,7 @@ Positive = Annotated[FiniteFloat, Field(gt=0)]
 Timestamp = Annotated[int, Field(ge=0, le=253402300799999)]
 Identifier = Annotated[str, Field(min_length=1, max_length=128)]
 RiskProfile = Literal["safe", "balanced", "aggressive"]
+ExecutionMode = Literal["paper", "testnet", "live"]
 
 
 class BackupRow(BaseModel):
@@ -27,6 +28,10 @@ class BackupAccount(BackupRow):
     risk_profile: RiskProfile
     max_risk_pct: Positive
     max_leverage: Positive
+    kill_switch: bool = False
+    kill_switch_reason: str | None = None
+    kill_switch_at: Timestamp | None = None
+    slippage_bps: Nonnegative = 2.0
 
 
 class BackupPosition(BackupRow):
@@ -58,6 +63,30 @@ class BackupPosition(BackupRow):
     risk_pct: Nonnegative | None = None
     risk_amount: Nonnegative | None = None
     risk_profile: RiskProfile | None = None
+    planned_entry: Positive | None = None
+    planned_rr: Positive | None = None
+    tp1: Positive | None = None
+    tp1_hit: Annotated[int, Field(ge=0, le=1)] = 0
+    tp1_hit_at: Timestamp | None = None
+    tp1_price: Positive | None = None
+    tp1_closed_qty: Nonnegative | None = None
+    tp1_exit_fee: Nonnegative = 0.0
+    tp1_realized_pnl: FiniteFloat = 0.0
+    tp1_cash_return: Nonnegative = 0.0
+    initial_quantity: Positive | None = None
+    initial_stop: Positive | None = None
+    initial_margin: Nonnegative | None = None
+    initial_risk_amount: Nonnegative | None = None
+    strategy: str | None = None
+    confidence_score: Annotated[int, Field(ge=0, le=100)] | None = None
+    confidence_label: str | None = None
+    close_analysis_id: str | None = None
+    close_note: str | None = None
+    execution_mode: ExecutionMode = "paper"
+    exchange_order_id: str | None = None
+    sl_order_id: str | None = None
+    tp_order_id: str | None = None
+    tp1_order_id: str | None = None
 
 
 class TraderBackup(BackupRow):

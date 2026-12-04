@@ -3,7 +3,7 @@ from math import isfinite
 
 from .binance import INTERVALS
 
-METHOD_VERSION = "decision-1.1.0"
+METHOD_VERSION = "decision-1.2.0"
 
 
 MIN_AUTO_TRADE_RR = 1.5
@@ -67,6 +67,33 @@ def evaluate_confirmation_candle(
     return confirmed, hold_level
 
 
+def _compute_tp1(
+    direction: str,
+    entry: float,
+    stop: float,
+    target: float,
+    levels: dict | None = None,
+) -> float | None:
+    sign = 1 if direction == "LONG" else -1
+    risk = sign * (entry - stop)
+    reward = sign * (target - entry)
+    if not (isfinite(risk) and isfinite(reward) and risk > 0 and reward > 0):
+        return None
+    if levels:
+        candidates = []
+        for val in levels.values():
+            if isinstance(val, (int, float)) and isfinite(val) and val > 0:
+                dist = sign * (val - entry)
+                if 1.0 * risk <= dist <= 0.75 * reward:
+                    candidates.append((dist, float(val)))
+        if candidates:
+            _, best = min(candidates, key=lambda item: item[0])
+            return round(best, 8)
+    if reward > risk:
+        return round(entry + sign * risk, 8)
+    return round(entry + sign * 0.5 * reward, 8)
+
+
 def plans(snapshot, minimum_rr, regime=None):
     minimum_rr = minimum_fill_rr(minimum_rr, regime)
     frames = snapshot["timeframes"]
@@ -120,13 +147,15 @@ def plans(snapshot, minimum_rr, regime=None):
         reward, target_key, target = chosen
         rr = reward / risk
         kind = "retest" if broken else "breakout"
+        tp1 = _compute_tp1(direction, entry, stop, target, levels)
         condition = (
             f"Next 15m candle tests {entry:g} and closes {'above' if sign > 0 else 'below'} it; fill at live mark price if R/R >= {minimum_rr:g}."
             if broken else
             f"Next 15m candle closes {'above' if sign > 0 else 'below'} {entry:g}; fill at live mark price if R/R >= {minimum_rr:g}."
         )
         proposals[f"{direction.lower()}-{kind}"] = {
-            "direction": direction, "entry": entry, "stop": stop, "target": target, "risk_reward": rr,
+            "direction": direction, "entry": entry, "stop": stop, "target": target, "tp1": tp1, "tp2": target,
+            "risk_reward": rr,
             "trigger_kind": kind,
             "entry_condition": condition,
             "invalidation": f"Live price {'<=' if sign > 0 else '>='} {stop:g} or signal expires.",
@@ -197,13 +226,15 @@ def plans(snapshot, minimum_rr, regime=None):
             else:
                 continue
             rr = reward / risk
+            tp1 = _compute_tp1(direction, entry, stop, target, levels)
             tol = round(0.35 * risk, 8)
             hold_level = round(entry - sign * tol, 8)
             condition = (
                 f"Next 15m candle closes {'>=' if sign > 0 else '<='} {hold_level:g} without hitting SL {stop:g}; fill at live mark price if R/R >= {minimum_rr:g}."
             )
             proposals[f"{direction.lower()}-pullback"] = {
-                "direction": direction, "entry": entry, "stop": stop, "target": target, "risk_reward": rr,
+                "direction": direction, "entry": entry, "stop": stop, "target": target, "tp1": tp1, "tp2": target,
+                "risk_reward": rr,
                 "trigger_kind": "pullback",
                 "entry_condition": condition,
                 "invalidation": f"Live price {'<=' if sign > 0 else '>='} {stop:g} or signal expires.",
@@ -217,27 +248,265 @@ def plans(snapshot, minimum_rr, regime=None):
     return proposals
 
 
-def decide(thesis=None, review=None, proposals=None, evidence=None, issues=()):
+def evaluate_futures_filters(
+    plan: dict,
+    market: dict,
+    *,
+    strict_oi_mark: bool = False,
+) -> tuple[bool, list[str], list[str]]:
+    """Evaluate deterministic Futures crowding, OI expansion, and mark-basis alignment."""
+    futures = (market or {}).get("futures") or {}
+    direction = (plan or {}).get("direction")
+    sign = 1 if direction == "LONG" else (-1 if direction == "SHORT" else 0)
+    blocking: list[str] = []
+    notes: list[str] = []
+
+    rate = (futures.get("funding") or {}).get("rate")
+    if isinstance(rate, (int, float)) and isfinite(rate) and sign != 0:
+        if (sign > 0 and rate >= 0.001) or (sign < 0 and rate <= -0.001):
+            blocking.append(f"Futures filter: funding crowding cực đoan ({rate * 100:+.4f}%) cùng chiều {direction}")
+        elif (sign > 0 and rate >= 0.0005) or (sign < 0 and rate <= -0.0005):
+            notes.append(f"Cảnh báo funding cùng chiều cao ({rate * 100:+.4f}%)")
+
+    if strict_oi_mark:
+        oi_change = (futures.get("oi_context") or {}).get("oi_change")
+        if not isinstance(oi_change, (int, float)) or not isfinite(oi_change):
+            blocking.append("Futures filter: thiếu dữ liệu OI 15m")
+        elif oi_change <= 0:
+            blocking.append(f"Futures filter: OI 15m không tăng ({oi_change * 100:+.3f}%)")
+
+        mark_price = (futures.get("funding") or {}).get("mark_price")
+        close_15m = (((market or {}).get("timeframes") or {}).get("15m") or {}).get("indicators", {}).get("close")
+        if (
+            not isinstance(mark_price, (int, float))
+            or not isinstance(close_15m, (int, float))
+            or not isfinite(mark_price)
+            or not isfinite(close_15m)
+            or close_15m <= 0
+        ):
+            blocking.append("Futures filter: thiếu dữ liệu mark price hoặc giá đóng 15m")
+        else:
+            basis = ((mark_price / close_15m) - 1.0) * sign
+            if basis < 0:
+                blocking.append(f"Futures filter: mark basis ngược chiều {direction} ({basis * 10000:+.2f} bps)")
+
+    return len(blocking) == 0, blocking, notes
+
+
+def select_deterministic_plan(
+    proposals: dict | None,
+    regime_state: dict | None,
+    market: dict | None,
+    *,
+    strict_mode: bool = True,
+    futures_oi_mark_filter: bool = False,
+) -> tuple[str | None, dict | None, list[str], list[str]]:
+    """Select the highest-priority deterministic plan after regime, 4H, and Futures gates."""
+    if not proposals:
+        return None, None, [], ["Không có kế hoạch đủ điều kiện R/R"]
+
+    regime = (regime_state or {}).get("regime") or "UNKNOWN"
+    if not (regime_state or {}).get("tradable", False):
+        reasons = list((regime_state or {}).get("reasons") or [f"Regime {regime} chặn mở vị thế mới"])
+        return None, None, [], reasons
+
+    notes: list[str] = []
+    blocking_reasons: list[str] = []
+    if strict_mode and regime == "RANGE":
+        return None, None, notes, ["Deterministic strict: đứng ngoài trong trạng thái RANGE"]
+
+    t4h = ((((market or {}).get("timeframes") or {}).get("4h") or {}).get("indicators") or {}).get("trend")
+    candidates: list[tuple[str, dict]] = []
+    for pid, plan in proposals.items():
+        kind = plan.get("trigger_kind")
+        direction = plan.get("direction")
+        if strict_mode:
+            if kind == "breakout":
+                notes.append(f"Loại {pid}: chế độ strict chặn breakout")
+                continue
+            if (direction == "LONG" and t4h != "BULLISH") or (direction == "SHORT" and t4h != "BEARISH"):
+                notes.append(f"Loại {pid}: thiếu đồng thuận xu hướng 4H ({t4h or '—'})")
+                continue
+        ok_fut, fut_blocks, fut_notes = evaluate_futures_filters(
+            plan, market, strict_oi_mark=futures_oi_mark_filter
+        )
+        notes.extend(fut_notes)
+        if not ok_fut:
+            notes.extend(fut_blocks)
+            blocking_reasons.extend(fut_blocks)
+            continue
+        candidates.append((pid, plan))
+
+    if not candidates:
+        reasons = blocking_reasons or notes or ["Không có kế hoạch đạt bộ lọc Deterministic"]
+        return None, None, notes, list(dict.fromkeys(reasons))
+
+    kind_rank = {"pullback": 0, "retest": 1, "breakout": 2}
+    candidates.sort(
+        key=lambda kv: (kind_rank.get(kv[1].get("trigger_kind"), 3), -float(kv[1].get("risk_reward") or 0.0), kv[0])
+    )
+    best_id, best_plan = candidates[0]
+    return best_id, best_plan, notes, []
+
+
+def decide_deterministic(
+    proposals: dict | None,
+    regime_state: dict | None,
+    market: dict | None,
+    issues=(),
+    *,
+    strict_mode: bool = True,
+    futures_oi_mark_filter: bool = False,
+    forecast: dict | None = None,
+) -> dict:
+    """Produce a locked deterministic trading decision without LLM intervention."""
     unresolved = list(issues)
-    if review:
-        unresolved.extend(review.blocking_issues)
-        if review.verdict != "ACCEPT":
-            unresolved.append(f"Reviewer: {review.verdict}")
-    if not thesis or not review:
-        unresolved.append("Chưa có đủ kết quả Analyst và Reviewer")
-    plan = (proposals or {}).get(thesis.plan_id) if thesis else None
-    if thesis and thesis.direction != "NO TRADE":
-        if not plan or plan["direction"] != thesis.direction:
-            unresolved.append("Không có kế hoạch phù hợp với mức giá đã kiểm chứng")
-        refs = set(thesis.supporting_evidence)
-        allowed = set(evidence or ()) | set((plan or {}).get("evidence") or ())
-        frames = {ref.split(".", 1)[0] for ref in refs & allowed}
-        if (refs - allowed or "15m" not in frames
-                or not frames.intersection({"1d", "4h", "1h"})):
-            unresolved.append("Bằng chứng cần hợp lệ và bao gồm 15m cùng ít nhất một khung lớn hơn")
-    if not thesis or thesis.direction == "NO TRADE" or unresolved:
-        return {"direction": "NO TRADE", "entry": None, "stop": None, "target": None, "risk_reward": None,
-                "entry_condition": None, "invalidation": None, "stop_logic": None, "target_logic": None,
-                "risk": None, "confidence": None, "unresolved_issues": unresolved, "method": METHOD_VERSION}
-    return {**plan, "confidence": "MEDIUM" if thesis.confidence == "HIGH" else thesis.confidence,
-            "unresolved_issues": [], "method": METHOD_VERSION}
+    if unresolved:
+        return {
+            "direction": "NO TRADE", "plan_id": None, "entry": None, "stop": None, "target": None,
+            "tp1": None, "tp2": None,
+            "risk_reward": None, "entry_condition": None, "invalidation": None, "stop_logic": None,
+            "target_logic": None, "risk": None, "confidence": None, "decision_source": "deterministic",
+            "selector_notes": [], "forecast": forecast, "unresolved_issues": unresolved, "method": METHOD_VERSION,
+        }
+
+    plan_id, plan, notes, blocks = select_deterministic_plan(
+        proposals, regime_state, market,
+        strict_mode=strict_mode, futures_oi_mark_filter=futures_oi_mark_filter,
+    )
+    if not plan_id or not plan:
+        return {
+            "direction": "NO TRADE", "plan_id": None, "entry": None, "stop": None, "target": None,
+            "tp1": None, "tp2": None,
+            "risk_reward": None, "entry_condition": None, "invalidation": None, "stop_logic": None,
+            "target_logic": None, "risk": None, "confidence": None, "decision_source": "deterministic",
+            "selector_notes": notes, "forecast": forecast,
+            "unresolved_issues": blocks or ["Không có kế hoạch phù hợp"],
+            "method": METHOD_VERSION,
+        }
+
+    regime = (regime_state or {}).get("regime") or "UNKNOWN"
+    rr = float(plan.get("risk_reward") or 0.0)
+    confidence = "MEDIUM" if rr >= 2.0 and regime in ("TRENDING_UP", "TRENDING_DOWN") else "LOW"
+    return {
+        **plan,
+        "tp1": plan.get("tp1"),
+        "tp2": plan.get("tp2", plan.get("target")),
+        "plan_id": plan_id,
+        "confidence": confidence,
+        "decision_source": "deterministic",
+        "selector_notes": notes,
+        "forecast": forecast,
+        "unresolved_issues": [],
+        "method": METHOD_VERSION,
+    }
+
+
+def deterministic_summary(
+    symbol: str,
+    decision: dict,
+    regime_state: dict | None,
+    market: dict | None,
+    forecast: dict | None = None,
+) -> str:
+    """Build a concise Vietnamese factual summary for deterministic decisions."""
+    regime = (regime_state or {}).get("regime") or "UNKNOWN"
+    frames = (market or {}).get("timeframes") or {}
+    trends = " · ".join(
+        f"{tf.upper()} {frames[tf]['indicators'].get('trend', '—')}"
+        for tf in ("1d", "4h", "1h", "15m") if tf in frames
+    )
+    ewma_txt = (
+        f" · EWMA {forecast['horizon']}×{forecast['timeframe'].upper()} "
+        f"[{forecast['p10_pct']:+.2f}% .. {forecast['p90_pct']:+.2f}%]"
+        if forecast else ""
+    )
+    direction = decision.get("direction", "NO TRADE")
+    if direction == "NO TRADE":
+        reason = "; ".join(decision.get("unresolved_issues") or []) or "Chưa đạt điều kiện vào lệnh"
+        return f"{symbol} [{regime}] đứng ngoài (NO TRADE): {reason}." + (f" ({trends}{ewma_txt})" if trends else "")
+    return (
+        f"{symbol} [{regime}] chọn {decision.get('plan_id') or direction} ({direction}) · "
+        f"Entry {decision['entry']:g} · SL {decision['stop']:g} · TP {decision['target']:g} · "
+        f"R/R {decision['risk_reward']:.2f}" + (f" · {trends}" if trends else "") + ewma_txt
+    )
+
+
+def signal_quality(result: dict) -> dict:
+    """Compute a deterministic Signal Quality score (0..100), classification label, and review status."""
+    decision = (result or {}).get("decision") or {}
+    direction = decision.get("direction")
+    frames = ((result or {}).get("snapshot") or {}).get("timeframes") or {}
+    regime_name = ((result or {}).get("regime") or {}).get("regime")
+    futures = ((result or {}).get("snapshot") or {}).get("futures") or {}
+    attempts = (result or {}).get("attempts") or []
+    mode = (result or {}).get("decision_mode") or decision.get("decision_source") or ""
+
+    total = 0.0
+    if direction in ("LONG", "SHORT"):
+        expected_trend = "BULLISH" if direction == "LONG" else "BEARISH"
+        for tf, full_pts, mixed_pts in (("4h", 20, 8), ("1h", 15, 6), ("1d", 10, 4), ("15m", 5, 2)):
+            trend = ((frames.get(tf) or {}).get("indicators") or {}).get("trend")
+            if trend == expected_trend:
+                total += full_pts
+            elif trend == "MIXED":
+                total += mixed_pts
+
+        rr = float(decision.get("risk_reward") or 0.0)
+        if rr >= 3.0:
+            total += 20
+        elif rr >= 2.5:
+            total += 16
+        elif rr >= 2.0:
+            total += 12
+        elif rr >= 1.5:
+            total += 8
+
+        if (regime_name == "TRENDING_UP" and direction == "LONG") or (
+            regime_name == "TRENDING_DOWN" and direction == "SHORT"
+        ):
+            total += 15
+        elif regime_name in ("HIGH_VOLATILITY", "RANGE"):
+            total += 6
+
+        last_rev = (attempts[-1].get("reviewer") or {}) if attempts else {}
+        if last_rev.get("verdict") == "ACCEPT":
+            total += 6 if last_rev.get("non_blocking_issues") else 10
+        elif mode == "deterministic":
+            total += 8
+
+        funding = futures.get("funding") or {}
+        rate = funding.get("rate")
+        if isinstance(rate, (int, float)) and isfinite(rate) and not funding.get("unusual"):
+            total += 2
+
+        oi_change = (futures.get("oi_context") or {}).get("oi_change")
+        if isinstance(oi_change, (int, float)) and isfinite(oi_change) and oi_change > 0:
+            total += 2
+
+        taker = (futures.get("taker") or {}).get("buy_share")
+        if isinstance(taker, (int, float)) and isfinite(taker):
+            if (direction == "LONG" and taker >= 0.5) or (direction == "SHORT" and taker <= 0.5):
+                total += 1
+
+    score = max(0, min(100, int(round(total))))
+    conf = decision.get("confidence")
+    if conf in ("HIGH", "MEDIUM", "LOW"):
+        label = conf
+    elif score >= 75:
+        label = "HIGH"
+    elif score >= 55:
+        label = "MEDIUM"
+    else:
+        label = "LOW"
+
+    last_rev = (attempts[-1].get("reviewer") or {}) if attempts else {}
+    verdict = last_rev.get("verdict")
+    if verdict:
+        review_status = f"{verdict} (AI Reviewer)"
+    elif mode == "deterministic":
+        review_status = "PASSED (DETERMINISTIC GATE)"
+    else:
+        review_status = "PENDING"
+
+    return {"score": score, "label": label, "review_status": review_status}

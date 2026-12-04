@@ -1,5 +1,5 @@
 "use strict";
-// Paper Trader wallet, positions, WebSocket updates and system logs.
+// Bot Trader wallet, positions, kill switch, WebSocket updates and system logs.
 
 const riskProfileLabels = {safe: "An toàn", balanced: "Cân bằng", aggressive: "Mạo hiểm"};
 const riskProfilePresets = {
@@ -8,6 +8,7 @@ const riskProfilePresets = {
   aggressive: {max_risk_pct: 2.5, max_leverage: 5},
 };
 let lastCompleteValuation = null;
+let currentKillSwitch = false;
 
 function setTraderBadge(ok, label) {
   const badge = $("trader-live-badge");
@@ -20,28 +21,59 @@ function renderTrader(data) {
   traderInitialLoaded = true;
   const s = data.summary;
   const a = data.account;
+  const cb = data.circuit_breaker || {};
+  const mode = (data.mode || "paper").toUpperCase();
+  currentKillSwitch = Boolean(data.kill_switch ?? a.kill_switch);
+
+  const modeBadge = $("trader-mode-badge");
+  if (modeBadge) {
+    modeBadge.textContent = mode;
+    modeBadge.className = `badge ${mode === "LIVE" ? "error" : mode === "TESTNET" ? "blocked" : "done"}`;
+  }
+  const reconcileBtn = $("trader-reconcile");
+  if (reconcileBtn) reconcileBtn.hidden = mode === "PAPER";
+
+  const ksBtn = $("trader-kill-switch");
+  if (ksBtn) {
+    ksBtn.textContent = currentKillSwitch ? "Tắt Kill Switch" : "Kill Switch";
+    ksBtn.className = currentKillSwitch ? "secondary" : "danger";
+  }
+
+  const guard = $("trader-risk-guard");
+  if (guard) {
+    if (cb.state && cb.state !== "ACTIVE") {
+      guard.hidden = false;
+      const reasonText = (cb.reasons || []).join(" · ") || cb.state;
+      guard.textContent = `Risk Guard [${cb.state}]: ${reasonText}`;
+    } else {
+      guard.hidden = true;
+    }
+  }
+
   const form = $("trader-form").elements;
   const profile = a.risk_profile || "balanced";
   const maxRisk = a.max_risk_pct ?? 1.5;
   const maxLev = a.max_leverage ?? 3;
+  const slipBps = a.slippage_bps ?? 2.0;
   if (!$("trader-capital-details")?.open) {
     form.auto_trade.checked = a.auto_trade;
     form.initial_capital.value = a.initial_capital;
     form.risk_profile.value = profile;
     form.max_risk_pct.value = maxRisk;
     form.max_leverage.value = maxLev;
+    if (form.slippage_bps) form.slippage_bps.value = slipBps;
   }
   const capSummary = $("trader-capital-summary");
   if (capSummary) {
-    capSummary.textContent = `Vốn ban đầu: ${dec(a.initial_capital, 2)} USDT · Rủi ro: ${riskProfileLabels[profile] || profile} (≤${dec(maxRisk, 2)}%/lệnh · ≤${dec(maxLev, 1)}x) · Chỉnh sửa`;
+    capSummary.textContent = `Vốn ban đầu: ${dec(a.initial_capital, 2)} USDT · Rủi ro: ${riskProfileLabels[profile] || profile} (≤${dec(maxRisk, 2)}%/lệnh · ≤${dec(maxLev, 1)}x) · Slippage ${dec(slipBps, 1)} bps · Chỉnh sửa`;
   }
-  setTraderBadge(true, a.auto_trade ? "Tự mở lệnh paper" : "Tạm dừng mở lệnh mới");
+  setTraderBadge(!currentKillSwitch && a.auto_trade, currentKillSwitch ? "Kill Switch BẬT" : (a.auto_trade ? "Tự mở lệnh" : "Tạm dừng mở lệnh mới"));
   const syncLabel = $("trader-sync-time");
   if (syncLabel) {
-    syncLabel.textContent = `Live WebSocket · ${new Date().toLocaleTimeString("vi-VN")}`;
+    const lat = data.live_health?.latency_ms;
+    syncLabel.textContent = `Live WS${lat != null ? ` (${dec(lat, 0)}ms)` : ""} · ${new Date().toLocaleTimeString("vi-VN")}`;
   }
 
-  // Reconcile displayed closed PnL sum against summary realized_pnl without misattributing pagination limits to rounding
   let realizedHint = "";
   if (data.closed_positions.length) {
     const displayedSum = data.closed_positions.reduce((acc, p) => acc + Math.round(Number(p.realized_pnl || 0) * 100) / 100, 0);
@@ -112,6 +144,11 @@ function renderTrader(data) {
         ? `${dec(p.risk_pct, 2)}%${p.risk_amount != null ? ` (${dec(p.risk_amount, 2)} USDT)` : ""} · ${dec(p.leverage, 1)}x`
         : `${dec(p.leverage, 1)}x`;
       const markNode = liveMark == null ? "—" : el("strong", price(liveMark));
+      const sltpNode = el("div");
+      sltpNode.append(document.createTextNode(`${price(p.stop)} / ${price(p.target)}`));
+      if (p.tp1_hit) {
+        sltpNode.append(document.createTextNode(" "), el("span", "TP1 BE", "badge done"));
+      }
       const closeBtn = button("Đóng lệnh", async () => {
         const pnlText = p.unrealized_pnl == null ? "—" : `${signedDec(p.unrealized_pnl, 2)} USDT`;
         if (!confirm(`Đóng thủ công vị thế ${p.symbol} (${p.direction})?\nEntry: ${price(p.entry)} · PnL tạm tính: ${pnlText}`)) return;
@@ -131,23 +168,27 @@ function renderTrader(data) {
         el("span", riskText, "badge agent"),
         price(p.entry),
         markNode,
-        `${price(p.stop)} / ${price(p.target)}`,
+        sltpNode,
         `${dec(p.margin, 2)} (${dec(p.quantity, 4)})`,
         signedDec(p.funding_net || 0, 2),
         pnlNode,
         closeBtn,
       ];
-    }), "Chưa có vị thế nào đang mở — AI đang theo dõi thị trường."));
+    }), "Chưa có vị thế nào đang mở — Bot đang theo dõi thị trường."));
 
   const openSymbols = new Set(data.open_positions.map((p) => p.symbol));
+  const openDirections = new Map(data.open_positions.map((p) => [p.symbol, p.direction]));
   const openAnalyses = new Set(data.open_positions.map((p) => p.analysis_id));
   const nowTs = Date.now();
   const buildSignalRow = (sig) => {
     const expired = !sig.expires_at || nowTs >= sig.expires_at;
     const opened = openAnalyses.has(sig.id);
+    const sameSymbolOpen = openSymbols.has(sig.symbol);
+    const isOppositeToOpen = sameSymbolOpen && openDirections.get(sig.symbol) !== sig.direction;
     const stateLabel = executionLabel(sig.execution) || (opened ? "Đang mở lệnh"
       : expired ? "Hết hạn"
-      : openSymbols.has(sig.symbol) ? "Đã có vị thế cùng mã"
+      : isOppositeToOpen ? (nowTs < sig.confirmation_at ? "Chờ xác nhận 15m để đóng lệnh cũ" : "Kiểm tra xác nhận 15m đóng lệnh cũ")
+      : sameSymbolOpen ? "Đã có vị thế cùng mã"
       : nowTs < sig.confirmation_at ? "Chờ nến 15m đóng"
       : "Kiểm tra nến và giá khớp");
     const liveMark = sig.mark_price ?? liveMap[sig.symbol] ?? liveQuotes.get(sig.symbol)?.mark_price;
@@ -211,8 +252,10 @@ function renderTrader(data) {
       {label: "Lãi/Lỗ ròng", cls: "num"},
     ],
     data.closed_positions.map((p) => {
-      const reasonBadge = el("span", p.close_reason || "—",
-        `badge ${p.close_reason === "TP" ? "done" : p.close_reason === "SL" ? "error" : "blocked"}`);
+      const reasonCls = p.close_reason === "TP" ? "done"
+        : (p.close_reason === "SL" || p.close_reason === "REGIME_DISLOCATED" || p.close_reason === "KILL_SWITCH") ? "error" : "blocked";
+      const reasonBadge = el("span", closeReasonLabel(p.close_reason), `badge ${reasonCls}`);
+      if (p.close_note) reasonBadge.title = p.close_note;
       const pnl = el("strong", signedDec(p.realized_pnl, 2), signedCls(p.realized_pnl));
       const riskCol = p.risk_pct != null
         ? `${dec(p.risk_pct, 2)}%${p.risk_amount != null ? ` (${dec(p.risk_amount, 2)})` : ""} · ${dec(p.leverage, 1)}x`
@@ -233,13 +276,13 @@ async function loadTrader() {
     const data = await api("trader");
     renderTrader(data);
     status("trader-status", data.closed_now?.length
-      ? `Hệ thống vừa tự động khớp ${data.closed_now.length} lệnh chạm SL/TP.`
+      ? `Hệ thống vừa tự động đóng ${data.closed_now.length} lệnh.`
       : "");
   } catch (error) {
     setTraderBadge(false, "Mất kết nối");
     if (!traderInitialLoaded) {
       $("trader-open").replaceChildren(el("p", "Không tải được dữ liệu vị thế.", "panel-note"));
-      $("trader-signals").replaceChildren(el("p", "Không tải được tín hiệu AI.", "panel-note"));
+      $("trader-signals").replaceChildren(el("p", "Không tải được tín hiệu Bot.", "panel-note"));
     }
     status("trader-status", error.message, true, loadTrader);
   }
@@ -264,7 +307,8 @@ function closeTraderSocket() {
 
 function connectTraderSocket() {
   closeTraderSocket();
-  if (location.hash !== "#trader") return;
+  const h = location.hash || "#trader";
+  if (h !== "#trader") return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/api/trader/ws`);
   traderSocket = ws;
@@ -273,7 +317,7 @@ function connectTraderSocket() {
       const data = JSON.parse(event.data);
       renderTrader(data);
       if (data.closed_now?.length) {
-        status("trader-status", `Hệ thống vừa tự động khớp ${data.closed_now.length} lệnh chạm SL/TP.`);
+        status("trader-status", `Hệ thống vừa tự động đóng ${data.closed_now.length} lệnh.`);
       }
     } catch (err) {
       status("trader-status", "Lỗi đồng bộ WebSocket Trader: " + (err?.message || "dữ liệu không hợp lệ"), true, loadTrader);
@@ -281,7 +325,7 @@ function connectTraderSocket() {
   };
   ws.onclose = () => {
     if (traderSocket === ws) traderSocket = null;
-    if (location.hash === "#trader") {
+    if ((location.hash || "#trader") === "#trader") {
       setTraderBadge(false, "Đang kết nối lại");
       const syncLabel = $("trader-sync-time");
       if (syncLabel) syncLabel.textContent = "Đang kết nối lại WebSocket…";
@@ -322,7 +366,7 @@ async function loadLogs() {
       }));
       select.value = nextOptions.includes(selected) ? selected : "";
     }
-    const stageClass = {SKILL: "skill", AGENT: "agent", GATE: "gate", TRADER: "done", MONITOR: "", SCAN: "running", DATA: ""};
+    const stageClass = {GATE: "gate", TRADER: "done", MONITOR: "", DATA: "", RISK: "error", FILTER: "agent"};
     const levelClass = {ERROR: "error", WARN: "blocked"};
     $("logs-out").replaceChildren(table(
       ["Thời gian", "Mã", "Giai đoạn", "Mức", {label: "Nội dung", cls: "col-msg"}],
@@ -354,4 +398,3 @@ function syncLogTimer(active) {
     logTimer = setInterval(loadLogs, 5000);
   }
 }
-

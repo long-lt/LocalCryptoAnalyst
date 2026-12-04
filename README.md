@@ -1,161 +1,108 @@
-# Local Crypto Analyst
+# Local Crypto Trading Bot (`v0.5.0`)
 
-Ứng dụng chạy **100% local** để theo dõi thị trường **Binance USDⓈ-M Futures**, phân tích đa khung thời gian (`1D`, `4H`, `1H`, `15m`), lọc chế độ thị trường (Market Regime) bằng động cơ xác định (Python Core) và phản biện quyết định giao dịch (`LONG`, `SHORT`, `NO TRADE`) bằng **Ollama LLM**.
+Bot giao dịch **Binance USDⓈ-M Futures** chạy cục bộ, thuần **deterministic** (không phụ thuộc LLM), tập trung vào tính gọn nhẹ, kỷ luật rủi ro và kiểm chứng thực nghiệm trước khi đưa vào vận hành.
 
-> **Lưu ý:** Ứng dụng chỉ dùng API thị trường công khai của Binance, tích hợp **Paper Trader** mô phỏng nội bộ và cảnh báo Telegram — **không tự động gửi lệnh tiền thật lên sàn**.
+## Tổng quan kiến trúc
 
----
+1. **Dữ liệu, Stream Live & Market Movers (`binance.py`, `live.py`, `market.py`, `futures.py`, `archive.py`, `futures_archive.py`)**
+   - Kết nối trực tiếp Binance USDⓈ-M Futures REST & WebSocket (`@markPrice@1s` dùng CA bundle `certifi`, kèm cơ chế tự động fallback sang REST `/fapi/v1/premiumIndex` khi WS tạm gián đoạn và luôn giữ cả mã đang có vị thế mở trong feed giá live).
+   - Đồng bộ clock offset, lấy `symbol_filters()` (`tickSize`, `stepSize`, `minQty`, `minNotional`) và lưu trữ lịch sử nến/Futures cục bộ bằng SQLite (`archive.py`, `futures_archive.py`).
+   - Tổng hợp bảng xếp hạng toàn thị trường Binance USDT Perpetual qua `GET /api/market/movers` (`Market.movers()`, `build_market_movers()`): **Đang Trend**, **Top Tăng**, **Top Giảm**, **Top Volume**, **Funding**, thống kê độ rộng thị trường (`market_breadth`), thanh biên độ giá 24h và chuyển nhanh biểu đồ / Watchlist.
+   - Watchlist cấu hình động qua `WATCHLIST_SYMBOLS` (mặc định: `BTCUSDT,ETHUSDT,BNBUSDT`, tối đa 12 hợp đồng).
 
-## Điểm nổi bật của kiến trúc hiện tại (v0.4.0)
+2. **Động cơ phân tích 4 khung thời gian (`indicators.py`, `structure.py`, `regime.py`, `decision.py`, `funding.py`, `pipeline.py`)**
+   - Phân tích đồng thời `1d`, `4h`, `1h`, `15m`: EMA 20/50/200, RSI 14, MACD, ATR 14, cấu trúc giá (`BOS`, `CHOCH`, `SWEEP` trong `structure.py`), phân loại `MarketRegime` (`TRENDING_UP`, `TRENDING_DOWN`, `RANGING`, `HIGH_VOLATILITY`), và bộ lọc Futures (`Funding`, `OI`, `Mark/Index`).
+   - Áp dụng cổng R/R tối thiểu (`MIN_RR`), chế độ `DETERMINISTIC_STRICT` và xác nhận nến `15m` trước khi mở lệnh.
 
-1. **Python Core giữ toàn quyền kiểm soát số học & rủi ro:**
-   - Tự tính toàn bộ chỉ báo kỹ thuật (`EMA`, `RSI`, `MACD`, `ATR`, `Support/Resistance`), cấu trúc thị trường (`Swing`, `BOS`, `CHoCH`, `Sweep`), dữ liệu Futures (`Funding`, `OI`, `Taker Buy`, `Order Book`) và lọc chế độ thị trường (`TRENDING_UP`, `TRENDING_DOWN`, `RANGE`, `HIGH_VOLATILITY`, `DISLOCATED`) trong [lca/regime.py](lca/regime.py).
-   - Mọi mức **Entry / SL / TP / R:R** đều do [lca/decision.py](lca/decision.py) tính toán xác định (`breakout`, `retest`, `pullback`) — **LLM tuyệt đối không được tự bịa giá hay vượt qua Decision Gate**.
-   - **Bộ lọc theo chế độ thị trường (Python Core):** chặn hoàn toàn `pullback` trong `RANGE`, chặn `pullback` ngược xu hướng `4H` trong `HIGH_VOLATILITY`, yêu cầu đồng thuận xu hướng `1H` + lọc chống mua/bán đuổi theo `RSI15m`, và đặt SL chống nhiễu `1.5×ATR14(1H)` (R/R ≥ 2.0).
-2. **Hội đồng LLM 3 vai chạy tuần tự (100% Tiếng Anh cho hiệu suất tối đa):**
-   - `Analyst` → `Critic (Reviewer)` → `Synthesizer` dùng prompt `agents-2.0.0-en` trong [lca/agents.py](lca/agents.py) với Pydantic schema nghiêm ngặt (`extra="forbid"`).
-   - Mặc định `ollama_think=False` (`Thinking OFF`) cho tốc độ ổn định và vừa chu kỳ Monitor 4 phút.
-   - Tự động fallback + retry 1 lượt kèm thông báo lỗi Pydantic nếu bản Ollama trả `HTTP 501 (structured output is unavailable)`.
-3. **Siêu gọn nhẹ — không phụ thuộc PyTorch/CUDA:**
-   - Bộ cài chính chỉ gồm 6 thư viện nhẹ (`fastapi`, `uvicorn`, `httpx`, `psutil`, `python-dotenv`, `websockets`).
-   - Nghiên cứu đối chứng Time-Series Foundation Models (`Chronos-2`, `Timestral-209M`) được tách hoàn toàn tại [research/tsfm_bench/](research/tsfm_bench/README.md) và đã chốt **NO-GO** cho vai trò lọc hướng giao dịch ở giai đoạn hiện tại.
+3. **Thực thi lệnh & Quản trị rủi ro (`execution.py`, `risk.py`, `trader.py`, `monitor.py`, `store.py`, `trader_backup.py`)**
+   - **Execution Modes (`execution.py`):**
+     - `paper` (mặc định): Mô phỏng trượt giá (`PAPER_SLIPPAGE_BPS`), làm tròn tick/lot theo `SymbolRules` của sàn.
+     - `testnet` / `live` (`BinanceFuturesBroker`): Ký HMAC-SHA256 (`Binance.signed()`), thiết lập isolated margin & đòn bẩy, đặt lệnh `MARKET`, gắn native `STOP_MARKET` (tự động emergency rollback `reduceOnly` nếu gắn SL thất bại) và `TAKE_PROFIT_MARKET`, hỗ trợ dời SL về hòa vốn (`move_stop`) và đối chiếu vị thế sàn (`POST /api/trader/reconcile`).
+   - **Fail-closed mặc định:** `EXECUTION_MODE=paper` và `LIVE_TRADING_ARMED=false`. Muốn đặt lệnh thật phải cấu hình API key, bật `EXECUTION_MODE=live` và chủ động xác nhận `LIVE_TRADING_ARMED=true`.
+   - **Risk Guard & Kill Switch (`risk.py`):** Kiểm tra giới hạn lỗ ngày, chuỗi thua, exposure, số vị thế mở và **Gate 0 Emergency Kill Switch** (`POST /api/trader/kill-switch`) để đóng vị thế và khóa mở lệnh khẩn cấp.
 
----
+4. **Strategy Replay Backtester (`backtest.py`)**
+   - Mô phỏng nhân quả (`build_snapshot_at` theo từng nến đánh giá `4h` / `1h` kết hợp nến `15m`) dùng đúng logic `regime.py` + `decision.py`, tách partial TP1/BE, thứ tự bảo thủ SL trước TP trong cùng nến, chia `70% In-Sample / 30% Out-of-Sample` và stress-test `2x` phí/trượt giá (`robustness.double_friction`).
 
-## Kết quả mô phỏng lịch sử (Historical Decision Replay · 4H)
+5. **Giao diện Cockpit 5 tab (`lca/web/`)**
+   - `#trader` (mặc định): Bot Trader — Kill Switch, đối chiếu sàn, Risk Guard, vị thế đang mở (định giá realtime + ROE%), lịch sử đóng lệnh, sao lưu/khôi phục ví.
+   - `#market`: Bảng xếp hạng **Xếp hạng thị trường Futures** (5 nhóm: `Đang Trend`, `Top Tăng`, `Top Giảm`, `Top Volume`, `Funding`, tìm kiếm mã, `+ Watchlist`) kết hợp biểu đồ nến đa khung + EMA/S-R + cấu trúc giá + chỉ số Futures.
+   - `#analysis`: Quét tín hiệu deterministic và chi tiết 7 tầng quyết định theo mã (`#history` cho lịch sử tín hiệu).
+   - `#backtest`: Chạy Strategy Replay chuẩn UTC và theo dõi kết quả OOS / stress-test (`#backtest-history`).
+   - `#settings`: Cấu hình bot, trạng thái kết nối, người nhận Telegram (`#users`), log hệ thống (`#logs`) và lịch sử thông báo (`#alert-history`).
 
-Mô phỏng trên dữ liệu lịch sử thật Binance Futures (`data/calibration-2026-12-01`, Python Core chỉ dùng dữ liệu đã đóng, chưa gồm lớp LLM), khớp lệnh bảo thủ trên nến 15m (SL ưu tiên trước TP nếu chạm cùng nến), trừ đủ phí taker 2 chiều (`8 bps`), slippage (`4 bps`) và funding thật. Replay và Paper Trader dùng chung quy tắc xác nhận nến 15m, cùng chuẩn `bias` từ `structure.py`, và cùng sàn R/R tại giá khớp (`1,5` ở điều kiện thường, `1,8` trong `HIGH_VOLATILITY`).
+## Kết quả Replay thực nghiệm (Strict Mode, 211.2 ngày, khung `4h`, 1268 nến)
 
-**Giả định riêng & giới hạn cần lưu ý:**
-- Nếu chưa chạm SL hoặc TP sau 48 nến 15 phút (12 giờ), mô phỏng đóng vị thế ở giá đóng nến cuối có tính trượt giá (`TO`). Paper Trader tiếp tục theo dõi SL/TP cho đến khi vị thế đóng.
-- Kết quả dưới đây là mô phỏng trên tập lịch sử cố định (chưa có chia walk-forward out-of-sample tự động trên toàn bộ bộ luật hiện tại) và **chưa chứng minh lợi ích định lượng của lớp LLM**.
+Chạy bằng `python -m research.tsfm_bench.decision_replay --symbols BTCUSDT ETHUSDT SOLUSDT BNBUSDT --timeframe 4h --max-evals 0 --strict --holdout-ratio 0.3 --stress-friction`:
 
-### Toàn bộ lịch sử có sẵn (1.268 mốc 4H · 211,2 ngày · 553 lệnh)
+| Mã | Base Trades | Win Rate | Base ExpR | Base SizedNet | Max DD | Profit Factor | 2x Friction ExpR / Net | OOS (30%) ExpR / Net |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `BTCUSDT` | 94 | 46.8% | `+0.030R` | `+0.60%` | `12.58%` | `1.273` | `-0.077R` / `-7.28%` | `+0.053R` / `+1.66%` (`n=32`) |
+| `ETHUSDT` | 125 | 42.4% | `+0.028R` | `+0.08%` | `14.95%` | `1.099` | `-0.088R` / `-12.52%` | `+0.161R` / `+7.33%` (`n=41`) |
+| `SOLUSDT` | 89 | 44.9% | `+0.150R` | `+9.63%` | `5.89%` | `1.366` | `+0.068R` / `+2.65%` | `+0.044R` / `+0.32%` (`n=32`) |
+| `BNBUSDT` | 100 | 32.0% | `-0.236R` | `-16.71%` | `20.86%` | `0.781` | `-0.364R` / `-24.58%` | `+0.024R` / `+2.54%` (`n=34`) |
 
-| Symbol | Số lệnh | Win Rate (Wilson CI 95%) | Expectancy (Bootstrap CI 95%) | SizedNet (1% risk) | SizedDD | Profit Factor | Payoff | Thoát lệnh (TP / SL / TO) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **BTCUSDT** | 134 | 39.6% *(31.7–48.0%)* | `-0.155R` *(-0.350..+0.045)* | **-18.54%** | 29.23% | `0.970` | `1.482` | 21 / 64 / 49 |
-| **ETHUSDT** | 155 | 42.6% *(35.1–50.4%)* | `+0.019R` *(-0.185..+0.215)* | **-0.72%** | 15.21% | `1.119` | `1.509` | 24 / 67 / 64 |
-| **SOLUSDT** | 123 | 40.6% *(32.4–49.5%)* | `-0.017R` *(-0.228..+0.196)* | **-4.86%** | 13.49% | `1.117` | `1.630` | 19 / 54 / 50 |
-| **BNBUSDT** | 141 | 34.0% *(26.7–42.2%)* | `-0.195R` *(-0.401..+0.010)* | **-20.43%** | 25.21% | `0.804` | `1.558` | 22 / 77 / 42 |
+> **Cảnh báo vận hành:** Biên lợi nhuận hiện tại vẫn mỏng khi chịu ma sát gấp đôi (`2x Friction`) và âm trên toàn lịch sử `BNBUSDT`. Chỉ nên chạy `paper` hoặc `testnet` để theo dõi dài hạn trước khi cân nhắc mở `live`.
 
-### Cửa sổ gần nhất (200 mốc 4H · 33,2 ngày · 120 lệnh — mẫu nhỏ, CI rộng)
+## Cài đặt & Khởi chạy
 
-| Symbol | Số lệnh | Win Rate (Wilson CI 95%) | Expectancy (Bootstrap CI 95%) | SizedNet (1% risk) | SizedDD | Profit Factor | Payoff | Thoát lệnh (TP / SL / TO) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **BTCUSDT** | 27 | 51.8% *(34.0–69.3%)* | `+0.110R` *(-0.265..+0.481)* | **+2.26%** | 3.68% | `1.735` | `1.611` | 5 / 7 / 15 |
-| **ETHUSDT** | 32 | 62.5% *(45.2–77.1%)* | `+0.272R` *(-0.098..+0.686)* | **+9.06%** | 2.42% | `1.766` | `1.060` | 6 / 8 / 18 |
-| **SOLUSDT** | 30 | 43.3% *(27.4–60.8%)* | `+0.087R` *(-0.333..+0.516)* | **+1.93%** | 3.92% | `1.255` | `1.642` | 5 / 11 / 14 |
-| **BNBUSDT** | 31 | 45.2% *(29.2–62.2%)* | `+0.028R` *(-0.403..+0.474)* | **+1.92%** | 4.12% | `1.244` | `1.511` | 7 / 15 / 9 |
-
-*(Chi tiết benchmark TSFM & Replay xem tại [research/tsfm_bench/README.md](research/tsfm_bench/README.md). Chạy lại toàn bộ lịch sử bằng `--max-evals 0`.)*
-
----
-
-## Khuyến nghị cấu hình GPU & Model Ollama
-
-| Phần cứng | Model Ollama khuyến nghị | Cấu hình | Trạng thái & ghi chú |
-| :--- | :--- | :--- | :--- |
-| **RTX 3060 12GB** | `qwen3.5:9b` | `Q4_K_M`, `num_ctx=8192`, `think=OFF` | *Ước lượng — chưa đo thực tế trên Windows.* |
-| **RTX 4060 8GB** | `qwen3.5:4b` | `Q4_K_M`, `num_ctx=8192`, `think=OFF` | *Ước lượng (~4.7–4.9 GiB VRAM) — chưa đo thực tế trên Windows.* |
-| **MacBook Apple Silicon 16GB** | `qwen3.5:4b` (Monitor) / `qwen3.5:9b` (thủ công) | `Q4_K_M`, `think=OFF` | **Đã đo thực tế** trên M3 16GB: p50 `15.3s`/lượt, `4.88 GiB` VRAM. |
-
----
-
-## Cài đặt và Khởi chạy
-
-### Windows 11
-1. Cài [Python 3.12](https://www.python.org/downloads/) và [Ollama](https://ollama.com/download/windows).
-2. Sao chép `.env.example` thành `.env`, sau đó chạy `install.bat`.
-3. Khởi động Ollama và tải model phù hợp (ví dụ `ollama pull qwen3.5:4b` hoặc `ollama pull qwen3.5:9b`).
-4. Chạy `start.bat` (hoặc `start.ps1`), mở dashboard tại [http://127.0.0.1:8000/](http://127.0.0.1:8000/) hoặc Swagger API tại [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
-
-### macOS / Linux
 ```bash
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -e '.[test]'
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
 cp .env.example .env
-.venv/bin/python -m uvicorn lca.api:app --host 127.0.0.1 --port 8000
+uvicorn lca.api:app --host 127.0.0.1 --port 8000
 ```
 
----
+Mở trình duyệt tại `http://127.0.0.1:8000/`.
 
-## Kiểm thử & Benchmark
+### Các biến môi trường chính (`.env`)
 
-```bash
-# Chạy toàn bộ bài kiểm thử
-.venv/bin/python -m pytest -q
+- `LCA_DB`: đường dẫn SQLite (mặc định `data/analyst.sqlite3`)
+- `EXECUTION_MODE`: `paper` (mặc định) | `testnet` | `live`
+- `LIVE_TRADING_ARMED`: `false` (mặc định; chỉ đặt `true` khi chủ động giao dịch tiền thật)
+- `WATCHLIST_SYMBOLS`: danh sách mã theo dõi, mặc định `BTCUSDT,ETHUSDT,BNBUSDT`
+- `MIN_RR`, `TRADING_STYLE`, `DETERMINISTIC_STRICT`, `FUTURES_OI_MARK_FILTER`, `AUTO_MANAGE_OPEN_POSITIONS`
+- `PAPER_SLIPPAGE_BPS`: độ trượt giá giả lập cho chế độ `paper` (mặc định `2.0`)
+- `MONITOR_INTERVAL_SECONDS`: chu kỳ quét nền mặc định `120` giây
+- `BINANCE_API_KEY` / `BINANCE_API_SECRET` (và `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET` cho Testnet)
+- `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_NOTIFY_NO_TRADE`: cấu hình thông báo Telegram
 
-# Benchmark 3 vai LLM (Analyst, Critic, Synthesizer) + đo VRAM thực tế
-.venv/bin/python -m lca.analyst_benchmark --models qwen3.5:4b --think off
-
-# (Tùy chọn) Chạy lại Historical Decision Replay trên dữ liệu lịch sử local
-PYTHONPATH=. .venv/bin/python -m research.tsfm_bench.decision_replay --symbols BTCUSDT ETHUSDT SOLUSDT BNBUSDT --timeframe 4h
-```
-
----
-
-## Funding Paper Trader, kho nến và replay Futures
-
-Monitor tự đối soát funding theo các kỳ Binance có thời điểm sau lúc mở và đến hết lúc đóng vị thế. Funding dương trừ tiền của LONG và cộng tiền cho SHORT. Cột **Funding ròng** hiển thị số USDT đã cộng hoặc trừ. Monitor chờ 5 phút để sàn công bố dữ liệu, nên lãi/lỗ của lệnh vừa đóng có thể cập nhật ở vòng sau. Khi thiếu mark price tại kỳ thanh toán, ứng dụng dùng giá vào lệnh và tăng bộ đếm `funding_fallbacks`. Vị thế đã đóng trước khi nâng cấp giữ nguyên kết quả cũ.
-
-Snapshot thị trường dùng lại nến đã đóng trong SQLite và tải bù các đoạn thiếu của cửa sổ phân tích. Snapshot lưu cả lịch sử funding và OI nhận được. Monitor bổ sung mark price 15 phút. Để kiểm tra hoặc nạp một giai đoạn cụ thể, mở Swagger tại `/docs`. Các mốc thời gian là mili giây UTC.
-
-| Thao tác | API và khoảng thời gian |
-| --- | --- |
-| Kiểm tra khoảng trống | `GET /api/archive/{symbol}/audit` với `interval`, `start`, `end`. Hai đầu là giờ mở nến, tính cả hai đầu. |
-| Tải bù nến đã đóng | `POST /api/archive/{symbol}/repair` với cùng tham số. Kết quả trả số nến và các khoảng vẫn còn thiếu. |
-| Nạp lịch sử Futures | `POST /api/archive/{symbol}/futures/{source}` với `start`, `end`. Nguồn gồm `funding` theo giờ thanh toán, `oi` theo giờ quan sát và `mark` theo giờ đóng nến 15 phút. Số dòng nhận được phụ thuộc lịch sử sàn cung cấp. |
-
-Chạy replay với kho SQLite:
-
-```bash
-.venv/bin/python -m research.tsfm_bench.decision_replay --archive-db data/analyst.sqlite3 --symbols BTCUSDT --timeframe 4h --out /tmp/btc-replay.json
-```
-
-Replay ưu tiên nến trong `--data-dir` cho từng khung và đọc khung còn thiếu từ SQLite. Để dùng toàn bộ nến trong kho, trỏ `--data-dir` tới một thư mục trống. Cần tối thiểu 200 nến đã đóng liên tục ở mỗi khung để đánh giá một snapshot. Replay hợp nhất funding trong tệp và SQLite theo thời điểm, ưu tiên bản ghi SQLite khi trùng. OI dùng số lượng hợp đồng. Mark price phải khớp đúng nến 15 phút. Mỗi báo cáo có `futures_coverage` ghi số snapshot sử dụng được theo nguồn trên tổng số snapshot hợp lệ. Khoảng thiếu lịch sử có thể làm chi phí funding mô phỏng bị đánh giá thấp.
-
----
-
-## Cấu trúc dự án
+## Cấu trúc thư mục `lca/`
 
 ```text
-LocalCryptoAnalyst/
-├── lca/                          # Lõi ứng dụng FastAPI, Indicators, Regime, Decision, Agents, Paper Trader, Web UI
-│   ├── agents.py                 # Ollama / Agy CLI client, Pydantic schemas, prompt agents-2.0.0-en
-│   ├── decision.py               # Sinh kế hoạch xác định (breakout/retest/pullback) & Decision Gate
-│   ├── regime.py                 # Market Regime Engine & Adaptive Strategy Selector
-│   ├── pipeline.py               # Luồng phân tích đa khung & kiểm toán
-│   ├── model_setup.py            # Quét phần cứng, khuyến nghị model Ollama & đo VRAM /api/ps
-│   ├── analyst_benchmark.py      # Bộ benchmark 3 vai LLM (JSON schema, English, Critic anti-sycophancy)
-│   ├── trader.py / monitor.py    # Paper Trader & Monitor nền tự động
-│   └── web/                      # Dashboard giao diện web local
-├── research/tsfm_bench/          # Môi trường nghiên cứu độc lập: Dataset Manifest, EWMA-t, Chronos-2, Timestral, Replay
-├── skills/                       # Thư viện Skill tùy chỉnh (SKILL.md)
-├── tests/                        # Bộ kiểm thử tự động (pytest)
-├── docs/                         # Roadmap, phương pháp và tài liệu hệ thống
-├── LICENSE                       # Giấy phép GNU AGPL-3.0
-└── pyproject.toml                # Cấu hình đóng gói nhẹ
+lca/
+├── __init__.py            # Package metadata & version (0.5.0)
+├── api.py                 # FastAPI app, REST & WebSocket endpoints
+├── archive.py             # SQLite local candle archive
+├── backtest.py            # Strategy Replay backtester (causal 4h/1h + 15m, OOS, 2x friction)
+├── binance.py             # Binance USDⓈ-M Futures client (public + HMAC-SHA256 signed + filters)
+├── config.py              # Settings (Pydantic) & watchlist/execution helpers
+├── decision.py            # Deterministic decision engine & 15m entry confirmation
+├── execution.py           # SymbolRules, PaperBroker, BinanceFuturesBroker
+├── funding.py             # Funding settlement & rate helpers
+├── futures.py             # Funding rate, Open Interest & mark/index context
+├── futures_archive.py     # SQLite local OI & funding archive
+├── indicators.py          # EMA, RSI, MACD, ATR, S/R calculation
+├── live.py                # Binance WebSocket mark-price feed (certifi SSL + REST fallback)
+├── market.py              # Multi-timeframe market snapshot & Market Movers ranking
+├── monitor.py             # Background monitor loop (1s price watch + scheduled scans)
+├── notifications.py       # Telegram formatting & delivery
+├── pipeline.py            # 4-timeframe analysis orchestration
+├── regime.py              # Market regime classification & plan filtering
+├── risk.py                # Position sizing, circuit breaker & Gate 0 Kill Switch
+├── store.py               # SQLite WAL persistence & idempotent migrations
+├── structure.py           # BOS, CHOCH, Liquidity Sweep detection
+├── trader.py              # Paper/Live position lifecycle, TP1/BE & exchange reconciliation
+├── trader_backup.py       # Wallet & trade backup export/restore helpers
+└── web/                   # Cockpit UI 5 tab (HTML/CSS/JS thuần)
 ```
 
----
+## Kiểm thử
 
-## Cấu hình & Sao lưu
+```bash
+.venv/bin/python -m pytest -q
+for f in lca/web/*.js; do node --check "$f"; done
+```
 
-- `.env` chứa cấu hình khởi động; thay đổi trên Dashboard được lưu trong SQLite (`data/analyst.sqlite3`) và ưu tiên hơn `.env`.
-- Để sao lưu an toàn (SQLite dùng chế độ WAL): dừng máy chủ trước rồi sao lưu `data/`, `skills/` và `.env`.
-
----
-
-## Giấy phép (License)
-
-Dự án được phát hành theo giấy phép **GNU Affero General Public License v3.0 (AGPL-3.0)** — xem toàn văn tại [LICENSE](LICENSE).
-
-- **Sử dụng cá nhân / nghiên cứu / mã nguồn mở:** Miễn phí theo đúng điều khoản AGPL-3.0. Bất kỳ tổ chức/cá nhân nào chỉnh sửa và vận hành phần mềm này dưới dạng dịch vụ mạng (web/API/SaaS) **bắt buộc phải công khai toàn bộ mã nguồn sửa đổi** dưới cùng giấy phép AGPL-3.0.
-- **Giấy phép thương mại (Commercial License):** Nếu bạn muốn tích hợp mã nguồn vào sản phẩm đóng hoặc dịch vụ SaaS thương mại mà không công khai mã nguồn theo AGPL-3.0, vui lòng liên hệ trực tiếp chủ sở hữu bản quyền để cấp phép thương mại riêng.
-
----
-
-## Miễn trừ trách nhiệm
-
-Phần mềm này chỉ phục vụ mục đích nghiên cứu định lượng, theo dõi thị trường và mô phỏng (paper trading), **không phải lời khuyên đầu tư tài chính**. Giao dịch hợp đồng tương lai tiền mã hóa có rủi ro mất vốn rất cao; tác giả không chịu trách nhiệm cho bất kỳ tổn thất tài chính nào phát sinh từ việc sử dụng mã nguồn này.
+Bộ kiểm thử hiện tại xác nhận **117 passed** (`pytest`) và toàn bộ 6 tệp JS trong `lca/web/` đều hợp lệ cú pháp (`node --check`).

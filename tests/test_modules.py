@@ -8,16 +8,14 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from lca.agents import Ollama, Review, Thesis
 from lca.backtest import metrics
 from lca.binance import Binance, DataError, INTERVALS
 from lca.config import Settings
-from lca.decision import decide, plans
+from lca.decision import plans
 from lca.futures import futures_snapshot
 from lca.indicators import Candle
 from lca.monitor import run_cycle
 from lca.notifications import Telegram
-from lca.scanner import Scanner
 from lca.store import Store
 from lca.trader import EntryBlocked, Trader, TraderConfigRequest
 
@@ -120,52 +118,6 @@ def test_binance_rate_limit_pauses_subsequent_requests():
     assert calls == 1
 
 
-def test_scanner_filters_volume_ranks_and_records_excluded(tmp_path):
-    store = Store(tmp_path / "scan.sqlite3")
-    universe = {
-        "BTCUSDT": {"symbol": "BTCUSDT", "quoteAsset": "USDT"},
-        "ETHUSDT": {"symbol": "ETHUSDT", "quoteAsset": "USDT"},
-        "BNBUSDT": {"symbol": "BNBUSDT", "quoteAsset": "USDT"},
-        "SOLUSDT": {"symbol": "SOLUSDT", "quoteAsset": "USDT"},
-    }
-    ticker_requests = []
-
-    async def get_tickers(route, *, symbol, **params):
-        ticker_requests.append(symbol)
-        volumes = {"BTCUSDT": "50000000", "ETHUSDT": "30000000",
-                   "BNBUSDT": "1000", "SOLUSDT": "1000000000"}
-        return {"symbol": symbol, "quoteVolume": volumes[symbol]}
-
-    async def fake_snapshot(symbol, universe=None):
-        if symbol == "ETHUSDT":
-            raise DataError("Dữ liệu 15m bị hổng")
-        frame = {
-            "last_closed_at": 900_000,
-            "indicators": {"trend": "BULLISH", "rsi14": 65.0, "close": 105.0,
-                           "resistance": 102.0, "support": 98.0, "volume_ratio": 2.0, "atr14": 1.5},
-            "structure": {"events": [{"kind": "BOS", "time": 900_000}]},
-        }
-        return {
-            "symbol": symbol, "as_of": 900_010,
-            "timeframes": {"15m": frame, "1h": frame, "4h": frame, "1d": frame},
-            "futures": {"taker": {"buy_share": 0.7}, "oi_context": {"oi_change": 0.02},
-                        "funding": {"unusual": False}, "issues": {}},
-        }
-
-    market = SimpleNamespace(
-        universe=lambda: asyncio.sleep(0, result=universe),
-        client=SimpleNamespace(get=get_tickers),
-        snapshot=fake_snapshot,
-    )
-    scanner = Scanner(market, pipeline=None, telegram=None, store=store)
-    result = asyncio.run(scanner.scan(Settings(scan_min_quote_volume=10_000_000, scan_ai_limit=0)))
-    assert ticker_requests == ["BTCUSDT", "ETHUSDT", "BNBUSDT"]
-    assert result["eligible"] == 2
-    assert len(result["ranking"]) == 1 and result["ranking"][0]["symbol"] == "BTCUSDT"
-    assert result["ranking"][0]["breakout"] is True
-    assert result["excluded"] == [{"symbol": "ETHUSDT", "reason": "Dữ liệu 15m bị hổng"}]
-
-
 def test_store_compresses_payload_and_reads_legacy_text(tmp_path):
     db_path = tmp_path / "legacy.sqlite3"
     with sqlite3.connect(db_path) as db:
@@ -203,59 +155,17 @@ def test_backtest_metrics_clamps_drawdown_on_negative_equity():
     assert m["max_drawdown"] == 1.0
 
 
-def test_evidence_schema_enum_and_plan_evidence_acceptance(tmp_path):
-    captured = {}
-
-    def handler(request):
-        captured["body"] = json.loads(request.content)
-        reply = {
-            "direction": "LONG", "plan_id": "long-breakout", "thesis": "Breakout",
-            "supporting_evidence": ["15m.indicators", "1d.structure"],
-            "counter_thesis": "Khung lớn giảm", "activation": "Đóng trên cản",
-            "invalidation": "Thủng hỗ trợ", "confidence": "MEDIUM",
-        }
-        return httpx.Response(200, json={"done": True, "message": {"content": json.dumps(reply)}})
-
-    async def run():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-            return await Ollama(http).chat(
-                Settings(db=tmp_path / "model.sqlite3"), Thesis, "sys",
-                {"evidence_ids": ["15m.indicators", "1d.structure"]},
-            )
-
-    thesis = asyncio.run(run())
-    assert thesis.direction == "LONG"
-    assert captured["body"]["format"]["properties"]["supporting_evidence"]["items"]["enum"] == [
-        "15m.indicators", "1d.structure",
-    ]
-
-    plan_thesis = Thesis(
-        direction="LONG", plan_id="long-breakout", thesis="Breakout",
-        supporting_evidence=["15m.resistance", "1d.swing_highs.2"],
-        counter_thesis="Khung lớn giảm", activation="Đóng trên cản",
-        invalidation="Thủng hỗ trợ", confidence="MEDIUM",
-    )
-    review = Review(verdict="ACCEPT", blocking_issues=[], non_blocking_issues=[],
-                    counter_thesis="Cẩn thận volume", corrections=[])
-    proposals = {"long-breakout": {"direction": "LONG", "entry": 102.0, "stop": 98.0, "target": 120.0,
-                                   "risk_reward": 4.5, "evidence": ["15m.resistance", "15m.support", "1d.swing_highs.2"]}}
-    ok = decide(plan_thesis, review, proposals, {"15m.indicators", "1d.structure"})
-    assert ok["direction"] == "LONG"
-
-    fake_thesis = plan_thesis.model_copy(update={"supporting_evidence": ["15m.resistance", "1d.fake_level"]})
-    blocked = decide(fake_thesis, review, proposals, {"15m.indicators", "1d.structure"})
-    assert blocked["direction"] == "NO TRADE"
-
-
 def test_telegram_format_includes_entry_sl_tp_rr_for_trade_signal(tmp_path):
     store = Store(tmp_path / "tg.sqlite3")
     tg = Telegram(None, store)
     text = tg.format_analysis({
+        "id": "sig-123",
         "symbol": "BTCUSDT",
         "snapshot": {"timeframes": {"15m": {"indicators": {"close": 61500.0}}}},
         "attempts": [{"reviewer": {"verdict": "ACCEPT"}}],
         "decision": {
             "direction": "LONG", "entry": 62000.0, "stop": 61200.0, "target": 64000.0,
+            "tp1": 62800.0, "tp2": 64000.0,
             "risk_reward": 2.5, "confidence": "MEDIUM",
             "stop_logic": "Mức cấu trúc 15m.support", "target_logic": "Mức cấu trúc gần nhất 4h.resistance",
             "risk": {"fraction_of_entry": 0.0129},
@@ -264,10 +174,16 @@ def test_telegram_format_includes_entry_sl_tp_rr_for_trade_signal(tmp_path):
         },
     })
     assert "BTCUSDT | LONG" in text
-    assert "<code>62,000</code>" in text
-    assert "<code>61,200</code>" in text
-    assert "<code>64,000</code>" in text
-    assert "<code>2.50</code>" in text
+    assert "PENDING" in text
+    assert "• Entry: <code>62,000</code>" in text
+    assert "• SL: <code>61,200</code>" in text
+    assert "• TP1: <code>62,800</code>" in text
+    assert "• TP2: <code>64,000</code>" in text
+    assert "<code>2.50R</code>" in text
+    assert "UTC+7" in text
+    assert "Chờ kích hoạt, chưa có vị thế." in text
+    assert "Trade ID" not in text
+    assert "Unrealized PnL" not in text
 
 
 def test_telegram_auto_subscribes_on_start_unsubscribes_on_stop_and_broadcasts(tmp_path):
@@ -401,20 +317,20 @@ def test_trader_opens_from_analysis_and_auto_triggers_tp(tmp_path):
     assert final["account"]["cash"] > 5220.0
 
 
-def test_monitor_only_analyzes_selected_three_symbols(tmp_path):
-    allowed = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
+def test_monitor_only_analyzes_configured_watchlist(tmp_path):
+    allowed = ("BTCUSDT", "ETHUSDT", "SOLUSDT")
     universe = dict.fromkeys((*allowed, *(f"COIN{i:02d}USDT" for i in range(30))))
     analyzed = []
 
     async def analyze(symbol, settings, *, universe, periodic):
         analyzed.append(symbol)
         assert periodic
-        assert settings.ollama_model == "other:8b" and settings.min_rr == 1.5
+        assert settings.min_rr == 1.5
         return {"decision": {"direction": "NO TRADE"}, "plans": {},
-                "snapshot": _snapshot(100), "attempts": [{"reviewer": {"verdict": "ACCEPT"}}]}
+                "snapshot": _snapshot(100), "attempts": []}
 
     market = SimpleNamespace(universe=lambda: asyncio.sleep(0, result=universe))
-    settings = Settings(db=tmp_path / "monitor.db", ollama_model="other:8b", min_rr=1)
+    settings = Settings(db=tmp_path / "monitor.db", watchlist_symbols="BTCUSDT,ETHUSDT,SOLUSDT", min_rr=1)
     result = asyncio.run(run_cycle(None, Store(settings.db), market,
                                    SimpleNamespace(analyze=analyze), None, settings))
     assert analyzed == list(allowed)

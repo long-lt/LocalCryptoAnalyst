@@ -18,3 +18,11 @@
 - Chạy `install.bat`, `start.bat` và bộ test `.venv\Scripts\python.exe -m pytest -q` trên Windows 11.
 - Chạy benchmark thực tế cho `qwen3.5:9b` (RTX 3060 12GB) và `qwen3.5:4b` (RTX 4060 8GB) bằng `python -m lca.analyst_benchmark --models qwen3.5:4b qwen3.5:9b --think off` để đo VRAM thực tế (`nvidia-smi` + `ollama ps`) và kiểm tra hỗ trợ native `format: schema_json` trên Ollama Windows/CUDA.
 - Theo dõi vận hành live **Monitor + Paper Trader** trong 2–4 tuần để đánh giá độ trượt giá và hiệu suất ngoài mẫu thực tế.
+
+## Phase 11 — Trading Bot gọn & thực chiến (`v0.5.0`)
+
+- **Lược bỏ phần dư thừa:** Gỡ bỏ hoàn toàn tầng LLM/Ollama council, skills, calibration, tabular scorer, forecast, các scanner rời rạc, `live_monitor` ghi CSV phình đĩa, cùng endpoint legacy `/api/v1/*` để thu gọn codebase về một Trading Bot deterministic.
+- **Tầng thực thi lệnh (`lca/execution.py`):** Bổ sung `SymbolRules`, `PaperBroker` (slippage + làm tròn tick/lot) và `BinanceFuturesBroker` hỗ trợ `testnet`/`live` với `Binance.signed()` HMAC-SHA256, isolated margin, native `STOP_MARKET` (kèm rollback khẩn cấp nếu gắn SL lỗi) và `TAKE_PROFIT_MARKET`.
+- **An toàn vận hành (`lca/risk.py`, `lca/trader.py`, `lca/store.py`):** Thêm Gate 0 Emergency Kill Switch (`POST /api/trader/kill-switch`), cơ chế đối chiếu vị thế sàn (`POST /api/trader/reconcile`), dời SL hòa vốn trên sàn khi chạm TP1 và fail-closed mặc định (`paper`, `live_trading_armed=false`).
+- **Strategy Replay Backtester (`lca/backtest.py`):** Thay thế backtest EMA crossover cũ bằng Strategy Replay nhân quả dùng đúng `regime.py` + `decision.py` + xác nhận `15m`, đánh giá `70/30` OOS và `2x` friction stress test.
+- **Cockpit 5 tab (`lca/web/`):** Tinh gọn giao diện từ 13 mục xuống còn 5 tab chính (`#trader` mặc định, `#market`, `#analysis`, `#backtest`, `#settings`).

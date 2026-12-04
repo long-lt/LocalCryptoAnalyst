@@ -53,7 +53,7 @@ def test_new_entry_respects_dashboard_risk_state(tmp_path, mark, reason):
 
 
 def api(tmp_path):
-    settings = Settings(db=tmp_path / "wallet.db", live_log_dir=tmp_path / "logs")
+    settings = Settings(db=tmp_path / "wallet.db")
     return TestClient(create_app(settings, transport=httpx.MockTransport(
         lambda request: pytest.fail(f"Unexpected network request: {request.url.path}")
     )))
@@ -86,44 +86,11 @@ def test_trader_websocket_requires_dashboard_origin(tmp_path):
             assert ws.receive_json()["mode"] == "paper"
 
 
-def test_evicted_live_monitor_socket_can_reconnect_with_new_snapshot(tmp_path, monkeypatch):
-    with api(tmp_path) as client:
-        monitor = client.app.state.live_monitor
-        monitor.broadcast_timeout = 0.05
-
-        async def stall_send(message):
-            await asyncio.Event().wait()
-
-        async def broadcast_update():
-            socket, = monitor.clients
-            monkeypatch.setattr(socket, "send_text", stall_send)
-            monitor.update_symbol("BTCUSDT", mark_price=101)
-            monitor.enqueue_broadcast({"type": "mark_batch"})
-
-        with client.websocket_connect("/ws/live-monitor", headers={"origin": "http://testserver"}) as socket:
-            assert socket.receive_json()["symbols"] == []
-            client.portal.call(broadcast_update)
-            with pytest.raises(WebSocketDisconnect) as closed:
-                socket.receive_json()
-            assert closed.value.code == 1013
-
-        with client.websocket_connect("/ws/live-monitor", headers={"origin": "http://testserver"}) as socket:
-            snapshot = socket.receive_json()
-            assert snapshot["type"] == "snapshot"
-            assert snapshot["symbols"] == [{"symbol": "BTCUSDT", "mark_price": 101}]
-
-
-def test_live_monitor_websocket_requires_dashboard_origin_and_app_version_matches_package(tmp_path):
+def test_app_version_matches_package(tmp_path):
     from lca import __version__
 
     with api(tmp_path) as client:
         assert client.app.version == __version__
-        for origin in [None, "null", "http://example.invalid", "https://testserver"]:
-            headers = {"origin": origin} if origin else {}
-            with pytest.raises(WebSocketDisconnect) as denied:
-                with client.websocket_connect("/ws/live-monitor", headers=headers):
-                    pytest.fail("Connection should have been rejected before acceptance")
-            assert denied.value.code == 1008
 
 
 def test_equity_at_unchanged_mark_charges_one_entry_fee(tmp_path):

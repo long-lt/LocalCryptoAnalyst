@@ -1,5 +1,188 @@
 "use strict";
-// Market overview, live mark quotes, multi-timeframe view and canvas chart.
+// Market movers leaderboard, live mark quotes, multi-timeframe view and canvas chart.
+
+let moversData = null;
+let moversTab = "trending";
+let moversQuery = "";
+let moversLoading = false;
+
+const MOVERS_TABS = [
+  ["trending", "Đang Trend"],
+  ["gainers", "Top Tăng"],
+  ["losers", "Top Giảm"],
+  ["volume", "Top Volume"],
+  ["funding", "Funding"],
+];
+
+function fmtCompactUsd(value) {
+  if (value == null || Number.isNaN(Number(value))) return "—";
+  const n = Number(value);
+  const a = Math.abs(n);
+  if (a >= 1e9) return "$" + dec(n / 1e9, 2) + "B";
+  if (a >= 1e6) return "$" + dec(n / 1e6, 2) + "M";
+  if (a >= 1e3) return "$" + dec(n / 1e3, 1) + "K";
+  return "$" + dec(n, 0);
+}
+
+function selectMarketSymbol(symbol) {
+  const select = $("market-symbol");
+  if (select) {
+    const exists = [...select.options].some((opt) => opt.value === symbol);
+    if (!exists) {
+      const opt = document.createElement("option");
+      opt.value = symbol;
+      opt.textContent = symbol;
+      select.append(opt);
+    }
+    select.value = symbol;
+  }
+  syncActiveQuote();
+  renderLiveQuotes();
+  loadMarket(symbol);
+  $("market-chart-panel")?.scrollIntoView({behavior: "smooth", block: "start"});
+}
+
+async function toggleWatchlistSymbol(symbol) {
+  const exists = appWatchlist.includes(symbol);
+  if (exists && appWatchlist.length <= 1) {
+    status("movers-status", "Danh sách theo dõi cần ít nhất 1 hợp đồng.", true);
+    return;
+  }
+  if (!exists && appWatchlist.length >= 12) {
+    status("movers-status", "Danh sách theo dõi hỗ trợ tối đa 12 hợp đồng.", true);
+    return;
+  }
+  const next = exists ? appWatchlist.filter((s) => s !== symbol) : [...appWatchlist, symbol];
+  status("movers-status", `Đang cập nhật Watchlist cho ${symbol}…`);
+  try {
+    const saved = await api("settings", "PUT", {watchlist_symbols: next.join(",")});
+    const updatedList = Array.isArray(saved?.watchlist) ? saved.watchlist : next;
+    syncWatchlistSelectors(updatedList);
+    if (moversData) {
+      moversData.watchlist = updatedList;
+      const watchSet = new Set(updatedList);
+      for (const key of ["trending", "gainers", "losers", "volume", "funding"]) {
+        for (const item of moversData[key] || []) {
+          item.in_watchlist = watchSet.has(item.symbol);
+        }
+      }
+      renderMovers();
+    }
+    overview();
+    refreshLiveQuotes();
+    status("movers-status", exists ? `Đã bỏ ${symbol} khỏi Watchlist.` : `Đã thêm ${symbol} vào Watchlist.`);
+  } catch (error) {
+    status("movers-status", error.message, true);
+  }
+}
+
+function renderMoversTabs() {
+  const host = $("movers-tabs");
+  if (!host) return;
+  host.replaceChildren(...MOVERS_TABS.map(([key, label]) => {
+    const tab = button(label, () => {
+      moversTab = key;
+      renderMoversTabs();
+      renderMovers();
+    });
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", String(key === moversTab));
+    tab.setAttribute("aria-pressed", String(key === moversTab));
+    return tab;
+  }));
+}
+
+function renderMovers() {
+  renderMoversTabs();
+  const host = $("movers-table");
+  const breadthEl = $("movers-breadth");
+  if (!host) return;
+  if (!moversData) {
+    if (moversLoading) {
+      host.replaceChildren(skeletonBlock(5));
+    } else {
+      host.replaceChildren(el("p", "Chưa có dữ liệu xếp hạng."));
+    }
+    return;
+  }
+  const b = moversData.market_breadth || {};
+  if (breadthEl) {
+    breadthEl.textContent = `Thị trường USDT Perp: ${num(b.total_active)} cặp · Tăng ${num(b.gainers_count)} / Giảm ${num(b.losers_count)} · TB 24h ${signedDec(b.avg_change_pct, 2, "%")} · Tổng Vol 24h ${fmtCompactUsd(b.total_quote_volume)}`;
+  }
+  const q = moversQuery.trim().toUpperCase();
+  const list = (moversData[moversTab] || []).filter((item) => !q || item.symbol.includes(q));
+  host.replaceChildren(table(
+    [
+      {label: "#", cls: "num"},
+      "Token",
+      {label: "Giá (USDT)", cls: "num"},
+      {label: "24h %", cls: "num"},
+      {label: "Biên độ 24h", cls: "num"},
+      {label: "Volume 24h", cls: "num"},
+      {label: "Funding", cls: "num"},
+      "Thao tác",
+    ],
+    list.map((row, idx) => {
+      const tokenCell = el("div", null, "movers-token-cell");
+      const symBtn = button(row.symbol, () => selectMarketSymbol(row.symbol), "movers-sym-btn");
+      tokenCell.append(symBtn);
+      if (row.in_watchlist) tokenCell.append(el("span", "Watchlist", "tag-pill tag-watch"));
+      if (row.trend_tag) tokenCell.append(el("span", row.trend_tag, `tag-pill tag-${row.trend_tone || "neutral"}`));
+
+      const rangeCell = el("div", null, "movers-range-wrap");
+      const bar = el("span", null, "movers-range-bar");
+      const dot = el("span", null, "movers-range-dot");
+      dot.style.left = `${Math.round((row.pos_in_range ?? 0.5) * 100)}%`;
+      bar.title = `Low ${price(row.low_24h)} → High ${price(row.high_24h)}`;
+      bar.append(dot);
+      rangeCell.append(bar, el("span", `${dec(row.range_pct, 1)}%`, "movers-range-pct"));
+
+      const actions = el("div", null, "movers-actions");
+      const chartBtn = button("Biểu đồ", () => selectMarketSymbol(row.symbol), "secondary btn-xs");
+      const analyzeBtn = button("Phân tích", () => {
+        if ($("analysis-symbol")) $("analysis-symbol").value = row.symbol;
+        const details = $("analysis-form")?.closest("details");
+        if (details) details.open = true;
+        location.hash = "analysis";
+      }, "secondary btn-xs");
+      const watchBtn = button(
+        row.in_watchlist ? "✓ Watchlist" : "+ Watchlist",
+        () => toggleWatchlistSymbol(row.symbol),
+        row.in_watchlist ? "btn-xs" : "secondary btn-xs",
+      );
+      actions.append(chartBtn, analyzeBtn, watchBtn);
+
+      return [
+        idx + 1,
+        tokenCell,
+        price(row.mark_price ?? row.last_price),
+        el("span", signedDec(row.change_pct, 2, "%"), signedCls(row.change_pct)),
+        rangeCell,
+        fmtCompactUsd(row.quote_volume),
+        row.funding_rate == null
+          ? "—"
+          : el("span", signedDec(row.funding_rate * 100, 4, "%", 1e-6), signedCls(row.funding_rate, 1e-6)),
+        actions,
+      ];
+    }),
+    q ? `Không có mã nào khớp "${q}".` : "Chưa có dữ liệu phù hợp.",
+  ));
+}
+
+async function loadMovers() {
+  if (moversLoading) return;
+  moversLoading = true;
+  if (!moversData) renderMovers();
+  try {
+    moversData = await api("market/movers?limit=15");
+    status("movers-status", "");
+  } catch (error) {
+    status("movers-status", error.message, true, loadMovers);
+  } finally {
+    moversLoading = false;
+    renderMovers();
+  }
+}
 
 
 function syncActiveQuote() {

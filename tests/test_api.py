@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from lca.api import create_app
 from lca.binance import INTERVALS
 from lca.config import Settings
+from lca.market import build_market_movers
 from lca.store import Store
 from test_market import row
 
@@ -94,24 +95,6 @@ def test_http_routes_and_audit(tmp_path):
             result = [{"sumOpenInterest": "900", "timestamp": end - 900_000}, {"sumOpenInterest": "1000", "timestamp": end}]
         elif url.path == "/fapi/v1/depth":
             result = {"T": now, "bids": [["125", "100"]], "asks": [["126", "80"]]}
-        elif url.path == "/api/tags":
-            result = {"models": []}
-        elif url.path == "/api/chat":
-            body = json.loads(request.content)
-            assert body["stream"] is False and body["format"]["type"] == "object"
-            prompt = json.loads(body["messages"][1]["content"])
-            schema = body["format"]["title"]
-            if prompt.get("symbol") == "BTCUSDT":
-                return httpx.Response(404)
-            messages = {
-                "Thesis": {"direction": "NO TRADE", "plan_id": None, "thesis": "Đan xen",
-                           "supporting_evidence": [], "counter_thesis": "Có biến động",
-                           "activation": "Chờ thêm nến", "invalidation": "Thiếu kế hoạch", "confidence": "LOW"},
-                "Review": {"verdict": "ACCEPT", "blocking_issues": [], "non_blocking_issues": [],
-                           "counter_thesis": "Khung lớn còn đan xen", "corrections": []},
-                "Summary": {"summary": "Chờ thêm dữ liệu."},
-            }
-            result = {"done": True, "message": {"content": json.dumps(messages[schema])}}
         elif url.path.endswith("/getUpdates"):
             result = {"ok": True, "result": [
                 {"update_id": 101, "message": {"chat": {"id": 55501, "type": "private", "username": "alice", "first_name": "Alice"}, "text": "/start"}},
@@ -119,26 +102,22 @@ def test_http_routes_and_audit(tmp_path):
         elif url.path.endswith("/sendMessage"):
             notices.append(json.loads(request.content))
             result = {"ok": True}
-        elif url.path == "/fapi/v1/ticker/24hr":
-            assert url.params["symbol"] in {"BTCUSDT", "ETHUSDT", "BNBUSDT"}
-            result = {"symbol": url.params["symbol"], "quoteVolume": "150000000"}
         else:
             raise AssertionError(url)
         return httpx.Response(200, json=result)
 
-    settings = Settings(db=tmp_path / "app.db", skills=tmp_path / "skills",
-                        scan_max_symbols=1, scan_ai_limit=0, telegram_token="123:test",
+    settings = Settings(db=tmp_path / "app.db", telegram_token="123:test",
                         telegram_chat_id="98765", telegram_notify_no_trade=True)
     with TestClient(create_app(settings, transport=httpx.MockTransport(upstream), binance_interval=0)) as client:
         assert client.get("/").status_code == 200
-        for asset in ("core.js", "market.js", "analysis.js", "trader.js", "settings.js", "live_monitor.js", "app.js"):
+        for asset in ("core.js", "market.js", "analysis.js", "trader.js", "settings.js", "app.js"):
             assert client.get(f"/assets/{asset}").status_code == 200
         assert client.get("/api/health").json()["sqlite"] == "ok"
-        assert client.get("/api/system/connectivity").json()["ollama"]["status"] == "model_missing"
+        assert client.get("/api/system/connectivity").json()["execution_mode"] == "paper"
         assert "123:test" not in client.get("/api/settings").text
-        assert client.put("/api/settings", json={"ollama_url": "https://example.com"}).status_code == 422
+        assert client.put("/api/settings", json={"watchlist_symbols": "INVALID"}).status_code == 422
         assert client.put("/api/settings", json={"min_rr": 2}).json()["min_rr"] == 2
-        assert client.post("/api/scanner", json={}, headers={"origin": "https://example.com"}).status_code == 403
+        assert client.post("/api/analysis", json={}, headers={"origin": "https://example.com"}).status_code == 403
         overview = client.get("/api/market/overview").json()["markets"]
         assert [item["symbol"] for item in overview] == ["BTCUSDT", "ETHUSDT", "BNBUSDT"]
         assert all("error" not in item for item in overview)
@@ -157,10 +136,8 @@ def test_http_routes_and_audit(tmp_path):
         assert sol_run["symbol"] == "SOLUSDT" and sol_run["decision"]["direction"] == "NO TRADE"
         run = client.post("/api/analysis", json={"symbol": "BTCUSDT"}).json()
         assert run["decision"]["direction"] == "NO TRADE"
-        assert client.get("/api/history/" + run["id"]).json()["payload"]["model"] == settings.ollama_model
+        assert client.get("/api/history/" + run["id"]).json()["payload"]["model"] == "Deterministic Core"
         result = client.post("/api/analysis", json={"symbol": "ETHUSDT", "notify": True}).json()
-        assert result["summary"] == "Chờ thêm dữ liệu."
-        assert result["attempts"][0]["reviewer"]["verdict"] == "ACCEPT"
         assert result["notification"] == "sent"
         assert any("ETHUSDT | NO TRADE" in n["text"] for n in notices)
         assert len(client.get("/api/history?kind=alert").json()) == 1
@@ -176,21 +153,13 @@ def test_http_routes_and_audit(tmp_path):
         assert all(item["symbol"] == "ETHUSDT" for item in logs_eth["logs"])
         assert client.delete("/api/logs").status_code == 204
         assert client.get("/api/logs").json()["logs"] == []
-        legacy = client.get("/api/v1/analysis/indicators/BTCUSDT?limit=100").json()
-        assert legacy["rows"] == 100 and legacy["interval_data"]["ema200"] is None
-        scan = client.post("/api/scanner", json={}).json()
-        assert len(scan["ranking"]) == 1
-        backtest = client.post("/api/backtest", json={"start": "2026-10-01T00:00:00Z", "end": "2026-11-01T00:00:00Z"})
+
+        backtest = client.post("/api/backtest", json={
+            "symbol": "BTCUSDT", "interval": "4h",
+            "start": "2026-10-01T00:00:00Z", "end": "2026-11-01T00:00:00Z",
+        })
         assert backtest.status_code == 200
         assert backtest.json()["out_of_sample"]["equity_curve"]
-
-        original = next(item for item in client.get("/api/skills").json() if item["name"] == "trend")
-        skill = {"text": original["text"].replace(original["version"], "2.0.1"), "enabled": False}
-        saved = client.put("/api/skills/trend", json=skill).json()
-        assert saved["version"] == "2.0.1" and not saved["enabled"]
-        assert client.patch("/api/skills/trend", json={"enabled": True}).json()["enabled"]
-        assert client.delete("/api/skills/trend").status_code == 204
-        assert next(item for item in client.get("/api/skills").json() if item["name"] == "trend")["version"] == original["version"]
 
         job = client.post("/api/jobs/analysis", json={"symbol": "BNB"})
         assert job.status_code == 202
@@ -201,36 +170,75 @@ def test_http_routes_and_audit(tmp_path):
                 break
         assert polled["status"] == "completed"
         assert polled["result"]["symbol"] == "BNBUSDT"
-        assert polled["result"]["decision"]["direction"] == "NO TRADE"
-
-        scan_job = client.post("/api/jobs/scanner", json={})
-        assert scan_job.status_code == 202
-        scan_job_id = scan_job.json()["id"]
-        for _ in range(50):
-            polled_scan = client.get(f"/api/jobs/{scan_job_id}").json()
-            if polled_scan["status"] != "running":
-                break
-        assert polled_scan["status"] == "completed"
-        assert len(polled_scan["result"]["ranking"]) == 1
         assert client.get("/api/jobs/nonexistent").status_code == 404
 
 
-def test_prompt_hash_migrates_and_filters_history(tmp_path):
-    import hashlib
-    import sqlite3
-    path = tmp_path / "old.sqlite3"
-    with sqlite3.connect(path) as db:
-        db.execute("""CREATE TABLE agent_turns (id INTEGER PRIMARY KEY, session TEXT, symbol TEXT,
-                   source TEXT, model TEXT, provider TEXT, role TEXT, started_at INTEGER,
-                   elapsed_ms INTEGER, success INTEGER, transcript BLOB)""")
-        db.execute("INSERT INTO agent_turns (id, transcript) VALUES (1, ?)",
-                   (json.dumps({"instructions": "Hướng dẫn cũ"}),))
-    expected = hashlib.sha256("Hướng dẫn cũ".encode()).hexdigest()
-    store = Store(path)
-    store.save_agent_turn("a", "BTCUSDT", "test", "mock", "ollama", "Analyst", 0, 1,
-                          {"instructions": "Hướng dẫn mới", "error": None})
-    with TestClient(create_app(Settings(db=path), transport=httpx.MockTransport(lambda _: httpx.Response(503)))) as client:
-        assert client.get("/api/agent-turns/1").json()["prompt_sha256"] == expected
-        filtered = client.get("/api/agent-turns", params={"prompt_sha256": expected}).json()
-        assert [r["id"] for r in filtered] == [1]
-        assert client.get("/api/agent-turns/2").json()["prompt_sha256"] != expected
+def test_legacy_settings_and_database_load_cleanly(tmp_path):
+    db_path = tmp_path / "legacy_v04.sqlite3"
+    store = Store(db_path)
+    store.save_settings({
+        "ai_provider": "ollama",
+        "ollama_model": "qwen3.5:4b",
+        "scan_max_symbols": 3,
+        "min_rr": 2.2,
+        "deterministic_strict": False,
+    })
+    with TestClient(create_app(Settings(db=db_path), transport=httpx.MockTransport(lambda _: httpx.Response(503)))) as client:
+        res = client.get("/api/settings")
+        assert res.status_code == 200
+        body = res.json()
+        assert body["min_rr"] == 2.2
+        assert body["deterministic_strict"] is False
+
+
+def test_market_movers_route_and_ranking(tmp_path):
+    exchange_info = {
+        "symbols": [
+            {"symbol": "BTCUSDT", "status": "TRADING", "contractType": "PERPETUAL", "quoteAsset": "USDT"},
+            {"symbol": "SOLUSDT", "status": "TRADING", "contractType": "PERPETUAL", "quoteAsset": "USDT"},
+            {"symbol": "SUIUSDT", "status": "TRADING", "contractType": "PERPETUAL", "quoteAsset": "USDT"},
+            {"symbol": "OLDUSDT", "status": "SETTLING", "contractType": "PERPETUAL", "quoteAsset": "USDT"},
+            {"symbol": "BTCUSDC", "status": "TRADING", "contractType": "PERPETUAL", "quoteAsset": "USDC"},
+        ]
+    }
+    tickers = [
+        {"symbol": "BTCUSDT", "lastPrice": "52000", "priceChangePercent": "2.4", "quoteVolume": "8000000000", "highPrice": "52500", "lowPrice": "50500"},
+        {"symbol": "SOLUSDT", "lastPrice": "188", "priceChangePercent": "9.5", "quoteVolume": "2500000000", "highPrice": "190", "lowPrice": "170"},
+        {"symbol": "SUIUSDT", "lastPrice": "2.1", "priceChangePercent": "-7.2", "quoteVolume": "900000000", "highPrice": "2.35", "lowPrice": "2.05"},
+        {"symbol": "OLDUSDT", "lastPrice": "5.0", "priceChangePercent": "50.0", "quoteVolume": "9999999999", "highPrice": "5", "lowPrice": "3"},
+        {"symbol": "BTCUSDC", "lastPrice": "52000", "priceChangePercent": "15.0", "quoteVolume": "9999999999", "highPrice": "53000", "lowPrice": "50000"},
+    ]
+    premiums = [
+        {"symbol": "BTCUSDT", "markPrice": "52010", "lastFundingRate": "0.0001"},
+        {"symbol": "SOLUSDT", "markPrice": "188.2", "lastFundingRate": "0.00045"},
+        {"symbol": "SUIUSDT", "markPrice": "2.09", "lastFundingRate": "-0.0008"},
+    ]
+    movers = build_market_movers(tickers, premiums=premiums, exchange_info=exchange_info, watchlist=("BTCUSDT",), limit=5)
+    assert movers["market_breadth"]["total_active"] == 3
+    assert movers["market_breadth"]["gainers_count"] == 2
+    assert movers["market_breadth"]["losers_count"] == 1
+    assert [r["symbol"] for r in movers["gainers"]] == ["SOLUSDT", "BTCUSDT"]
+    assert movers["losers"][0]["symbol"] == "SUIUSDT"
+    assert movers["trending"][0]["symbol"] == "SOLUSDT"
+    assert movers["trending"][0]["trend_tag"] == "Tăng mạnh"
+    assert movers["volume"][0]["symbol"] == "BTCUSDT"
+    assert movers["funding"][0]["symbol"] == "SUIUSDT"
+    assert movers["volume"][0]["in_watchlist"] is True
+
+    def upstream(request):
+        if request.url.path == "/fapi/v1/ticker/24hr":
+            return httpx.Response(200, json=tickers)
+        if request.url.path == "/fapi/v1/premiumIndex":
+            return httpx.Response(200, json=premiums)
+        if request.url.path == "/fapi/v1/exchangeInfo":
+            return httpx.Response(200, json=exchange_info)
+        return httpx.Response(404)
+
+    settings = Settings(db=tmp_path / "movers.db")
+    with TestClient(create_app(settings, transport=httpx.MockTransport(upstream))) as client:
+        res = client.get("/api/market/movers?limit=5")
+        assert res.status_code == 200
+        payload = res.json()
+        assert payload["market_breadth"]["total_active"] == 3
+        assert payload["gainers"][0]["symbol"] == "SOLUSDT"
+        assert payload["losers"][0]["symbol"] == "SUIUSDT"
