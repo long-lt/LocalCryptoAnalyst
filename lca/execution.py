@@ -310,50 +310,56 @@ class BinanceFuturesBroker:
         return verified
 
     async def _cancel_algo_or_legacy_order(self, symbol: str, order_id: str) -> bool:
-        """Cancel a new algo order, falling back to the legacy order API for pre-migration IDs."""
+        """Cancel IDs with an explicit namespace; legacy numeric IDs are plain orderIds."""
         if not order_id:
             return True
-        try:
-            await self.binance.signed(
-                "DELETE", "/fapi/v1/algoOrder", algoId=int(order_id)
-            )
-            return True
-        except DataError as algo_error:
-            if not _is_order_not_found(algo_error):
-                raise ExecutionError(f"Không hủy được Algo order {order_id}: {algo_error}") from algo_error
+        stored_id = str(order_id)
+        if stored_id.startswith("algo:"):
+            algo_id = stored_id.split(":", 1)[1]
+            try:
+                await self.binance.signed(
+                    "DELETE", "/fapi/v1/algoOrder", algoId=int(algo_id)
+                )
+                return True
+            except DataError as exc:
+                if _is_order_not_found(exc):
+                    return False
+                raise ExecutionError(f"Không hủy được Algo order {algo_id}: {exc}") from exc
 
-        # Existing positions may still store a plain orderId created before the Algo migration.
         try:
             await self.binance.signed(
-                "DELETE", "/fapi/v1/order", symbol=symbol, orderId=order_id
+                "DELETE", "/fapi/v1/order", symbol=symbol, orderId=stored_id
             )
             return True
-        except DataError as legacy_error:
-            if _is_order_not_found(legacy_error):
+        except DataError as exc:
+            if _is_order_not_found(exc):
                 return False
-            raise ExecutionError(
-                f"Không hủy được order cũ {order_id} qua cả Algo và Order API: {legacy_error}"
-            ) from legacy_error
+            raise ExecutionError(f"Không hủy được legacy order {stored_id}: {exc}") from exc
 
     async def confirm_tp1_fill(self, pos: dict, *, fee_bps: float) -> dict | None:
         """Return TP1 settlement only after Binance confirms actual execution and commissions."""
         self._assert_armed()
-        algo_id = pos.get("tp1_order_id")
-        if not algo_id:
+        stored_tp1_id = str(pos.get("tp1_order_id") or "")
+        if not stored_tp1_id:
             return None
         symbol = normalize_symbol(pos["symbol"])
-        try:
-            algo = await self.binance.signed(
-                "GET", "/fapi/v1/algoOrder", algoId=int(algo_id)
-            )
-        except DataError as exc:
-            if _is_order_not_found(exc):
+        if stored_tp1_id.startswith("algo:"):
+            algo_id = stored_tp1_id.split(":", 1)[1]
+            try:
+                algo = await self.binance.signed(
+                    "GET", "/fapi/v1/algoOrder", algoId=int(algo_id)
+                )
+            except DataError as exc:
+                if _is_order_not_found(exc):
+                    return None
+                raise ExecutionError(f"Không kiểm tra được TP1 Algo {algo_id}: {exc}") from exc
+            actual_order_id = str((algo or {}).get("actualOrderId") or "")
+            if not actual_order_id:
                 return None
-            raise ExecutionError(f"Không kiểm tra được TP1 Algo {algo_id}: {exc}") from exc
-
-        actual_order_id = str((algo or {}).get("actualOrderId") or "")
-        if not actual_order_id:
-            return None
+        else:
+            # Backward compatibility: older bot versions stored a plain conditional orderId.
+            actual_order_id = stored_tp1_id
+            algo = {}
         try:
             order = await self.binance.signed(
                 "GET", "/fapi/v1/order", symbol=symbol, orderId=int(actual_order_id)
@@ -480,7 +486,7 @@ class BinanceFuturesBroker:
                 client_algo_id=_algo_client_id("sl", entry_identity),
                 close_position=True,
             )
-            sl_order_id = str(sl_resp["algoId"])
+            sl_order_id = f"algo:{sl_resp['algoId']}"
         except Exception as exc:
             # Fail-safe: never leave a naked live position without a protective stop-loss.
             try:
@@ -508,7 +514,7 @@ class BinanceFuturesBroker:
                 client_algo_id=_algo_client_id("tp", entry_identity),
                 close_position=True,
             )
-            tp_order_id = str(tp_resp["algoId"])
+            tp_order_id = f"algo:{tp_resp['algoId']}"
         except Exception as exc:
             # The hard stop remains active. Local position monitoring can still execute the target.
             warnings.append(f"Không đặt được TP2 Algo trên sàn; chỉ còn SL native và giám sát local: {exc}")
@@ -523,7 +529,7 @@ class BinanceFuturesBroker:
                         quantity=tp1_qty,
                         reduce_only=True,
                     )
-                    tp1_order_id = str(tp1_resp["algoId"])
+                    tp1_order_id = f"algo:{tp1_resp['algoId']}"
                 except Exception as exc:
                     # Do not expose tp1 to Trader: it must never assume a partial fill without an exchange order.
                     q_tp1 = None
@@ -571,7 +577,7 @@ class BinanceFuturesBroker:
             client_algo_id=_algo_client_id("slm", identity),
             close_position=True,
         )
-        new_sl_id = str(sl_resp["algoId"])
+        new_sl_id = f"algo:{sl_resp['algoId']}"
         warnings: list[str] = []
         old_sl_id = pos.get("sl_order_id")
         if old_sl_id and str(old_sl_id) != new_sl_id:
