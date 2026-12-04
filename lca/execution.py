@@ -217,6 +217,19 @@ class BinanceFuturesBroker:
         if not self.binance.has_credentials():
             raise ExecutionError(f"Chưa cấu hình API Key/Secret cho chế độ {self.mode}")
 
+    async def _assert_one_way_mode(self) -> None:
+        """This adapter uses closePosition/reduceOnly without positionSide; reject Hedge Mode."""
+        try:
+            mode = await self.binance.signed("GET", "/fapi/v1/positionSide/dual")
+        except DataError as exc:
+            raise ExecutionError(f"Không xác minh được Binance Position Mode: {exc}") from exc
+        dual = mode.get("dualSidePosition") if isinstance(mode, dict) else None
+        if dual is True or str(dual).strip().lower() == "true":
+            raise ExecutionError(
+                "LocalCryptoAnalyst hiện chỉ hỗ trợ Binance One-way Mode; "
+                "đã chặn thao tác để tránh đóng/mở sai leg trong Hedge Mode"
+            )
+
     async def _set_margin_and_leverage(self, symbol: str, leverage: int) -> None:
         try:
             await self.binance.signed("POST", "/fapi/v1/marginType", symbol=symbol, marginType="ISOLATED")
@@ -426,6 +439,7 @@ class BinanceFuturesBroker:
     ) -> dict:
         _ = slippage_bps
         self._assert_armed()
+        await self._assert_one_way_mode()
         sym = normalize_symbol(symbol)
         rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(sym))
         sign = 1 if direction == "LONG" else -1
@@ -542,6 +556,7 @@ class BinanceFuturesBroker:
 
     async def move_stop(self, pos: dict, new_stop: float) -> dict:
         self._assert_armed()
+        await self._assert_one_way_mode()
         sym = normalize_symbol(pos["symbol"])
         rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(sym))
         sign = 1 if pos["direction"] == "LONG" else -1
@@ -582,6 +597,7 @@ class BinanceFuturesBroker:
     ) -> dict:
         _ = reason, slippage_bps
         self._assert_armed()
+        await self._assert_one_way_mode()
         sym = normalize_symbol(pos["symbol"])
         cleanup_warnings: list[str] = []
         risk_rows = await self.binance.signed("GET", "/fapi/v2/positionRisk", symbol=sym)
