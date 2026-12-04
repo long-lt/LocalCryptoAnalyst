@@ -419,6 +419,8 @@ class Trader:
         if pos is None:
             return None
         self.invalidate_cache()
+        for warning in exec_res.get("warnings") or ():
+            self.store.add_log(symbol, "EXECUTION", warning, level="WARN")
         profile_label = RISK_PROFILES.get(risk_profile, RISK_PROFILES["balanced"])["label"]
         self.store.add_log(
             symbol, "TRADER",
@@ -473,31 +475,62 @@ class Trader:
         if pos.get("tp1") is None or pos.get("tp1_hit"):
             return None
         qty = float(pos["quantity"])
-        closed_qty = round(qty * TP1_CLOSE_RATIO, 8)
+        account = self.store.trader_account()
+        old_stop = float(pos["stop"])
+        tp1_fill = float(pos["tp1"])
+        if self.broker.mode != "paper":
+            # A mark-price crossing is only a trigger hint, never proof of an exchange fill.
+            try:
+                settlement = await self.broker.confirm_tp1_fill(pos, fee_bps=account["fee_bps"])
+            except ExecutionError as exc:
+                self.store.add_log(
+                    pos["symbol"], "TRADER",
+                    f"Chưa ghi nhận TP1 vì chưa đối soát được khớp lệnh thật: {exc}",
+                    level="WARN",
+                )
+                return None
+            if settlement is None:
+                return None
+            closed_qty = round(min(float(settlement["closed_qty"]), qty), 8)
+            tp1_fill = float(settlement["fill_price"])
+            tp1_exit_fee = float(settlement["exit_fee"])
+        else:
+            closed_qty = round(qty * TP1_CLOSE_RATIO, 8)
+            tp1_exit_fee = 0.0
         remaining_qty = round(qty - closed_qty, 8)
         if closed_qty <= 0 or remaining_qty <= 0:
+            self.store.add_log(
+                pos["symbol"], "TRADER",
+                f"TP1 fill không hợp lệ: closed={closed_qty:g}, remaining={remaining_qty:g}",
+                level="ERROR",
+            )
             return None
-        account = self.store.trader_account()
+
         fee_rate = account["fee_bps"] / 10_000.0
-        tp1_fill = float(pos["tp1"])
         sign = 1 if pos["direction"] == "LONG" else -1
         closed_margin = round(float(pos["margin"]) * (closed_qty / qty), 2)
         remaining_margin = round(float(pos["margin"]) - closed_margin, 2)
         gross = sign * (tp1_fill - float(pos["entry"])) * closed_qty
-        tp1_exit_fee = tp1_fill * closed_qty * fee_rate
+        if self.broker.mode == "paper":
+            tp1_exit_fee = tp1_fill * closed_qty * fee_rate
         cash_return = max(0.0, closed_margin + gross - tp1_exit_fee)
         entry_fee_part = float(pos["entry_fee"]) * (closed_qty / qty)
         tp1_realized_pnl = cash_return - closed_margin - entry_fee_part
-        old_stop = float(pos["stop"])
-        new_stop = float(pos["entry"])
+
+        # Keep the old stop in the ledger unless the replacement has been verified on Binance.
+        new_stop = old_stop
+        new_sl_order_id = None
+        move_warnings = []
         if self.broker.mode != "paper":
             try:
-                moved = await self.broker.move_stop(pos, new_stop)
-                new_stop = moved.get("stop", new_stop)
-                if moved.get("sl_order_id"):
-                    self.store.update_position_orders(pos["id"], sl_order_id=moved["sl_order_id"])
+                moved = await self.broker.move_stop(pos, float(pos["entry"]))
+                new_stop = float(moved["stop"])
+                new_sl_order_id = moved.get("sl_order_id")
+                move_warnings.extend(moved.get("warnings") or [])
             except ExecutionError as exc:
-                self.store.add_log(pos["symbol"], "TRADER", f"Không dời được SL lên Breakeven trên sàn: {exc}", level="WARN")
+                move_warnings.append(f"Không dời được SL lên Breakeven; giữ SL cũ {old_stop:g}: {exc}")
+
+        remaining_risk_amount = round(abs(float(pos["entry"]) - new_stop) * remaining_qty, 2)
         now_ms = time.time_ns() // 1_000_000
         mark_at = pos.get("mark_event_at_live")
         hit_at = int(mark_at) if isinstance(mark_at, int) and mark_at >= int(pos["opened_at"]) else now_ms
@@ -508,7 +541,7 @@ class Trader:
             remaining_qty=remaining_qty,
             remaining_margin=remaining_margin,
             new_stop=new_stop,
-            remaining_risk_amount=0.0,
+            remaining_risk_amount=remaining_risk_amount,
             tp1_exit_fee=tp1_exit_fee,
             tp1_realized_pnl=tp1_realized_pnl,
             cash_return=cash_return,
@@ -516,12 +549,17 @@ class Trader:
         )
         if updated is None:
             return None
+        if new_sl_order_id:
+            self.store.update_position_orders(pos["id"], sl_order_id=new_sl_order_id)
+            updated = self.store.get_position(pos["id"])
         self.invalidate_cache()
         self.store.add_log(
             pos["symbol"], "TRADER",
-            f"TP1 HIT {pos['direction']} · Chốt {closed_qty:g} @ {tp1_fill:g} (PnL {tp1_realized_pnl:+.2f} USDT) · "
-            f"Dời SL {old_stop:g} → {new_stop:g} (Breakeven) · Còn {remaining_qty:g}",
+            f"TP1 khớp {pos['direction']} · Chốt {closed_qty:g} @ {tp1_fill:g} "
+            f"(PnL {tp1_realized_pnl:+.2f} USDT) · SL {old_stop:g} → {new_stop:g} · Còn {remaining_qty:g}",
         )
+        for warning in move_warnings:
+            self.store.add_log(pos["symbol"], "RISK", warning, level="WARN")
         if self.telegram and settings:
             await self.telegram.tp1_hit(
                 settings,
@@ -566,6 +604,8 @@ class Trader:
             )
             price = close_res["exit_price"]
             final_exit_fee = close_res["exit_fee"]
+            for warning in close_res.get("warnings") or ():
+                self.store.add_log(pos["symbol"], "EXECUTION", warning, level="WARN")
         else:
             price = ref_price
             final_exit_fee = price * pos["quantity"] * fee_rate
