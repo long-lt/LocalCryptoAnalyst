@@ -9,6 +9,7 @@ const {
   hasReviewedShaComment,
   auditDiffLines,
   parseAiReviewResponse,
+  resolveAiProvider,
   runAiDiffReview,
   applyBranchPrReviewDecision,
 } = require("../.github/scripts/branch-pr-reviewer.js");
@@ -245,60 +246,95 @@ test("8. parseAiReviewResponse parses JSON, strips fences, downgrades APPROVE wi
   assert.throws(() => parseAiReviewResponse('{"verdict":"MAYBE"}'));
 });
 
-test("9. runAiDiffReview handles APPROVE, model fallback, and fail-closed errors", async () => {
+test("9. resolveAiProvider & runAiDiffReview handle missing keys, Gemini fallback, OpenAI & 403 fail-closed", async () => {
+  assert.equal(resolveAiProvider({}), null);
+  assert.equal(
+    resolveAiProvider({ GEMINI_API_KEY: "g1", OPENAI_API_KEY: "o1" }).provider,
+    "gemini",
+  );
+  assert.equal(
+    resolveAiProvider({ OPENAI_API_KEY: "o1", OPENROUTER_API_KEY: "r1" }).provider,
+    "openai",
+  );
+  assert.equal(
+    resolveAiProvider({ OPENROUTER_API_KEY: "r1" }).provider,
+    "openrouter",
+  );
+  assert.equal(
+    resolveAiProvider({ AI_API_KEY: "c1", AI_API_BASE_URL: "https://llm.local/v1/chat/completions" }).provider,
+    "custom",
+  );
+
   const cwd = process.cwd();
-  const missing = await runAiDiffReview({ cwd, baseRef: "HEAD", token: "" });
-  assert.equal(missing.ok, false);
-  assert.equal(missing.verdict, "ERROR");
+  const skipped = await runAiDiffReview({ cwd, baseRef: "HEAD", env: {}, requireAi: false });
+  assert.equal(skipped.ok, true);
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.verdict, "SKIPPED");
 
-  // Real empty diff (HEAD...HEAD) approves locally without external call
-  const empty = await runAiDiffReview({ cwd, baseRef: "HEAD", token: "tok" });
-  assert.equal(empty.ok, true);
-  assert.equal(empty.verdict, "APPROVE");
+  const requiredMissing = await runAiDiffReview({ cwd, baseRef: "HEAD", env: {}, requireAi: true });
+  assert.equal(requiredMissing.ok, false);
+  assert.equal(requiredMissing.verdict, "ERROR");
 
-  // Fallback from 404 primary model to secondary model using a diff against HEAD~1
-  const calls = [];
-  const res = await runAiDiffReview({
+  // Gemini provider: fallback from 404 gemini-2.5-flash to gemini-2.0-flash
+  const geminiUrls = [];
+  const geminiRes = await runAiDiffReview({
     cwd,
     baseRef: "HEAD~1",
-    token: "ghs_test_token",
-    prTitle: "Test AI Review",
+    env: { GEMINI_API_KEY: "gem_test_key" },
+    prTitle: "Test Gemini AI Review",
     headRef: "feat/ai-pr-review-merge",
-    fetchImpl: async (_url, init) => {
-      const body = JSON.parse(init.body);
-      calls.push(body.model);
-      if (calls.length === 1) {
-        return { ok: false, status: 404, text: async () => "unknown model" };
+    fetchImpl: async (url, init) => {
+      assert.equal(init.headers["x-goog-api-key"], "gem_test_key");
+      geminiUrls.push(url);
+      if (geminiUrls.length === 1) {
+        return { ok: false, status: 404, text: async () => "model not found" };
       }
       return {
         ok: true,
         status: 200,
         json: async () => ({
-          choices: [{ message: { content: JSON.stringify({ verdict: "APPROVE", summary: "Code an toàn", issues: [] }) } }],
+          candidates: [{
+            content: { parts: [{ text: JSON.stringify({ verdict: "APPROVE", summary: "Code an toàn", issues: [] }) }] },
+          }],
         }),
       };
     },
   });
-  assert.equal(res.ok, true);
-  assert.equal(res.verdict, "APPROVE");
-  assert.deepEqual(calls, ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"]);
+  assert.equal(geminiRes.ok, true);
+  assert.equal(geminiRes.provider, "gemini");
+  assert.equal(geminiRes.model, "gemini-2.0-flash");
+  assert.equal(geminiRes.verdict, "APPROVE");
+  assert.equal(geminiUrls.length, 2);
 
+  // OpenAI fail-closed on HTTP 403
   const forbidden = await runAiDiffReview({
     cwd,
     baseRef: "HEAD~1",
-    token: "ghs_test_token",
-    fetchImpl: async () => ({ ok: false, status: 403, text: async () => "models permission denied" }),
+    env: { OPENAI_API_KEY: "oa_test_key" },
+    fetchImpl: async () => ({ ok: false, status: 403, text: async () => "invalid api key" }),
   });
   assert.equal(forbidden.ok, false);
+  assert.equal(forbidden.provider, "openai");
   assert.equal(forbidden.verdict, "ERROR");
   assert.match(forbidden.error, /HTTP 403/);
 });
 
-test("10. applyBranchPrReviewDecision blocks AI CHANGES_REQUESTED/ERROR and merges on AI APPROVE", async () => {
+test("10. applyBranchPrReviewDecision handles SKIPPED, CHANGES_REQUESTED, ERROR, and APPROVE", async () => {
+  const skippedHarness = makeHarness({
+    report: makeReport({
+      ok: true,
+      aiReview: { ok: true, skipped: true, verdict: "SKIPPED", provider: null, model: null, summary: "Chưa bật secret AI", issues: [] },
+    }),
+  });
+  const skippedRes = await applyBranchPrReviewDecision(skippedHarness);
+  assert.equal(skippedRes.action, "merged");
+  assert.equal(skippedHarness.mergedCalls.length, 1);
+  assert.match(skippedHarness.createdComments[0].body, /AI Code Review: \*\*Chưa bật\*\*/);
+
   const errHarness = makeHarness({
     report: makeReport({
       ok: false,
-      aiReview: { ok: false, verdict: "ERROR", model: "openai/gpt-4.1-mini", summary: "API fail", error: "HTTP 500", issues: [] },
+      aiReview: { ok: false, skipped: false, verdict: "ERROR", provider: "openai", model: "gpt-4.1-mini", summary: "API fail", error: "HTTP 500", issues: [] },
     }),
   });
   const errRes = await applyBranchPrReviewDecision(errHarness);
@@ -311,8 +347,10 @@ test("10. applyBranchPrReviewDecision blocks AI CHANGES_REQUESTED/ERROR and merg
       ok: false,
       aiReview: {
         ok: true,
+        skipped: false,
         verdict: "CHANGES_REQUESTED",
-        model: "openai/gpt-4.1-mini",
+        provider: "gemini",
+        model: "gemini-2.5-flash",
         summary: "Phát hiện race condition",
         issues: [{ file: "lca/trader.py", line: 99, severity: "high", comment: "Cần _exec_lock" }],
       },
@@ -326,11 +364,11 @@ test("10. applyBranchPrReviewDecision blocks AI CHANGES_REQUESTED/ERROR and merg
   const okHarness = makeHarness({
     report: makeReport({
       ok: true,
-      aiReview: { ok: true, verdict: "APPROVE", model: "openai/gpt-4.1-mini", summary: "Logic chuẩn xác", issues: [] },
+      aiReview: { ok: true, skipped: false, verdict: "APPROVE", provider: "gemini", model: "gemini-2.5-flash", summary: "Logic chuẩn xác", issues: [] },
     }),
   });
   const okRes = await applyBranchPrReviewDecision(okHarness);
   assert.equal(okRes.action, "merged");
   assert.equal(okHarness.mergedCalls.length, 1);
-  assert.match(okHarness.createdComments[0].body, /AI Code Review \(`openai\/gpt-4\.1-mini`\): \*\*APPROVE\*\*/);
+  assert.match(okHarness.createdComments[0].body, /AI Code Review \(`gemini\/gemini-2\.5-flash`\): \*\*APPROVE\*\*/);
 });

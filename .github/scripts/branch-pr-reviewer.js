@@ -5,8 +5,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const MARKER_PREFIX = "<!-- branch-pr-review-merge";
-const DEFAULT_AI_ENDPOINT = "https://models.github.ai/inference/chat/completions";
-const DEFAULT_AI_MODELS = ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"];
 const MAX_AI_DIFF_CHARS = 36_000;
 const COPILOT_LOGINS = new Set([
   "copilot-pull-request-reviewer[bot]",
@@ -287,30 +285,95 @@ function buildAiPrompt({ prTitle, baseRef, headRef, diffStat, diffText, changedF
   ];
 }
 
+function resolveAiProvider(env = process.env, overrides = {}) {
+  const safeEnv = env || {};
+  const model = String(overrides.model || safeEnv.AI_REVIEW_MODEL || "").trim();
+
+  const geminiKey = String(overrides.geminiApiKey || safeEnv.GEMINI_API_KEY || "").trim();
+  if (geminiKey) {
+    return {
+      provider: "gemini",
+      apiKey: geminiKey,
+      models: [...new Set([model, "gemini-2.5-flash", "gemini-2.0-flash"].filter(Boolean))],
+    };
+  }
+
+  const openaiKey = String(overrides.openaiApiKey || safeEnv.OPENAI_API_KEY || "").trim();
+  if (openaiKey) {
+    return {
+      provider: "openai",
+      apiKey: openaiKey,
+      endpoint: "https://api.openai.com/v1/chat/completions",
+      models: [...new Set([model, "gpt-4.1-mini", "gpt-4o-mini"].filter(Boolean))],
+    };
+  }
+
+  const openrouterKey = String(overrides.openrouterApiKey || safeEnv.OPENROUTER_API_KEY || "").trim();
+  if (openrouterKey) {
+    return {
+      provider: "openrouter",
+      apiKey: openrouterKey,
+      endpoint: "https://openrouter.ai/api/v1/chat/completions",
+      models: [...new Set([model, "openai/gpt-4.1-mini", "openai/gpt-4o-mini"].filter(Boolean))],
+    };
+  }
+
+  const customKey = String(overrides.customApiKey || safeEnv.AI_API_KEY || "").trim();
+  const customEndpoint = String(overrides.endpoint || safeEnv.AI_API_BASE_URL || "").trim();
+  if (customKey && customEndpoint) {
+    return {
+      provider: "custom",
+      apiKey: customKey,
+      endpoint: customEndpoint,
+      models: [...new Set([model, "gpt-4o-mini"].filter(Boolean))],
+    };
+  }
+
+  return null;
+}
+
 async function runAiDiffReview({
   cwd,
   baseRef,
   prTitle = "",
   headRef = "",
-  token = process.env.GITHUB_TOKEN || "",
-  endpoint = process.env.AI_REVIEW_ENDPOINT || DEFAULT_AI_ENDPOINT,
-  model = process.env.AI_REVIEW_MODEL || "",
+  env = process.env,
+  requireAi = false,
+  model = "",
+  endpoint = "",
   fetchImpl = globalThis.fetch,
+  ...keyOverrides
 }) {
-  if (!token || !String(token).trim()) {
+  const providerConfig = resolveAiProvider(env, { model, endpoint, ...keyOverrides });
+  if (!providerConfig) {
+    if (requireAi) {
+      return {
+        ok: false,
+        skipped: false,
+        verdict: "ERROR",
+        provider: null,
+        model: null,
+        summary: "REQUIRE_AI_REVIEW=true nhưng chưa cấu hình GEMINI_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY.",
+        issues: [],
+        error: "Missing AI API key",
+      };
+    }
     return {
-      ok: false,
-      verdict: "ERROR",
+      ok: true,
+      skipped: true,
+      verdict: "SKIPPED",
+      provider: null,
       model: null,
-      summary: "Thiếu GITHUB_TOKEN (models: read) để chạy AI review.",
+      summary: "Chưa cấu hình secret AI (thêm `GEMINI_API_KEY`, `OPENAI_API_KEY` hoặc `OPENROUTER_API_KEY` trong Settings → Secrets → Actions để bật AI review).",
       issues: [],
-      error: "Missing token",
     };
   }
   if (typeof fetchImpl !== "function") {
     return {
       ok: false,
+      skipped: false,
       verdict: "ERROR",
+      provider: providerConfig.provider,
       model: null,
       summary: "Môi trường Node hiện tại không hỗ trợ fetch cho AI review.",
       issues: [],
@@ -334,7 +397,9 @@ async function runAiDiffReview({
   if (!diffStat && !diffText && changedFiles.length === 0) {
     return {
       ok: true,
+      skipped: false,
       verdict: "APPROVE",
+      provider: providerConfig.provider,
       model: "none",
       summary: "Không có thay đổi mã nguồn nào trong diff.",
       issues: [],
@@ -342,31 +407,49 @@ async function runAiDiffReview({
   }
 
   const messages = buildAiPrompt({ prTitle, baseRef, headRef, diffStat, diffText, changedFiles });
-  const candidates = [...new Set([model || DEFAULT_AI_MODELS[0], ...DEFAULT_AI_MODELS].filter(Boolean))];
   let lastError = "Unknown error";
 
-  for (const candidateModel of candidates) {
+  for (const candidateModel of providerConfig.models) {
     try {
-      const response = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/vnd.github+json",
-          Authorization: `Bearer ${String(token).trim()}`,
-          "X-GitHub-Api-Version": "2022-11-28",
-        },
-        body: JSON.stringify({
-          model: candidateModel,
-          messages,
-          temperature: 0.1,
-          max_tokens: 1200,
-          response_format: { type: "json_object" },
-        }),
-      });
+      let response;
+      if (providerConfig.provider === "gemini") {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`;
+        response = await fetchImpl(url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-goog-api-key": providerConfig.apiKey,
+          },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: messages[0].content }] },
+            contents: [{ role: "user", parts: [{ text: messages[1].content }] }],
+            generationConfig: {
+              temperature: 0.1,
+              maxOutputTokens: 1200,
+              responseMimeType: "application/json",
+            },
+          }),
+        });
+      } else {
+        response = await fetchImpl(providerConfig.endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${providerConfig.apiKey}`,
+          },
+          body: JSON.stringify({
+            model: candidateModel,
+            messages,
+            temperature: 0.1,
+            max_tokens: 1200,
+            response_format: { type: "json_object" },
+          }),
+        });
+      }
 
       if (!response.ok) {
         const errBody = await response.text().catch(() => "");
-        lastError = `HTTP ${response.status} (${candidateModel}): ${errBody.slice(0, 220)}`;
+        lastError = `HTTP ${response.status} (${providerConfig.provider}/${candidateModel}): ${errBody.slice(0, 220)}`;
         if (response.status === 400 || response.status === 404 || response.status === 429) {
           continue;
         }
@@ -374,23 +457,29 @@ async function runAiDiffReview({
       }
 
       const data = await response.json();
-      const rawContent = data?.choices?.[0]?.message?.content;
+      const rawContent = providerConfig.provider === "gemini"
+        ? (data?.candidates?.[0]?.content?.parts || []).map((p) => p?.text || "").join("")
+        : data?.choices?.[0]?.message?.content;
       const parsed = parseAiReviewResponse(rawContent);
       return {
         ok: true,
+        skipped: false,
+        provider: providerConfig.provider,
         model: candidateModel,
         ...parsed,
       };
     } catch (err) {
-      lastError = `${candidateModel}: ${err.message}`;
+      lastError = `${providerConfig.provider}/${candidateModel}: ${err.message}`;
     }
   }
 
   return {
     ok: false,
+    skipped: false,
     verdict: "ERROR",
-    model: candidates[0] || null,
-    summary: "Không thể hoàn tất AI Code Review qua GitHub Models API.",
+    provider: providerConfig.provider,
+    model: providerConfig.models[0] || null,
+    summary: "Không thể hoàn tất AI Code Review.",
     issues: [],
     error: lastError,
   };
@@ -401,11 +490,12 @@ async function runFullReviewChecks({
   baseRef,
   pythonBin = "python",
   enableAiReview = false,
+  requireAi = false,
   prTitle = "",
   headRef = "",
-  token = process.env.GITHUB_TOKEN || "",
-  endpoint = process.env.AI_REVIEW_ENDPOINT || DEFAULT_AI_ENDPOINT,
-  model = process.env.AI_REVIEW_MODEL || "",
+  env = process.env,
+  endpoint = "",
+  model = "",
   fetchImpl = globalThis.fetch,
 }) {
   const report = runLocalReviewChecks({ cwd, baseRef, pythonBin });
@@ -415,13 +505,14 @@ async function runFullReviewChecks({
       baseRef,
       prTitle,
       headRef,
-      token,
+      env,
+      requireAi,
       endpoint,
       model,
       fetchImpl,
     });
     report.aiReview = aiReview;
-    report.ok = report.ok && Boolean(aiReview.ok && aiReview.verdict === "APPROVE");
+    report.ok = report.ok && Boolean(aiReview.ok && (aiReview.verdict === "APPROVE" || aiReview.verdict === "SKIPPED"));
   }
   return report;
 }
@@ -527,8 +618,9 @@ function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThread
   if (report?.aiReview) {
     if (!report.aiReview.ok) {
       blockers.push(`- **AI Code Review lỗi (${report.aiReview.error || "API error"}):** ${report.aiReview.summary}`);
-    } else if (report.aiReview.verdict !== "APPROVE") {
-      blockers.push(`- **AI Code Review (\`${report.aiReview.model}\`) yêu cầu chỉnh sửa:** ${report.aiReview.summary}`);
+    } else if (!report.aiReview.skipped && report.aiReview.verdict !== "APPROVE") {
+      const label = [report.aiReview.provider, report.aiReview.model].filter(Boolean).join("/") || "AI";
+      blockers.push(`- **AI Code Review (\`${label}\`) yêu cầu chỉnh sửa:** ${report.aiReview.summary}`);
       for (const issue of report.aiReview.issues || []) {
         const loc = issue.line ? `\`${issue.file}:${issue.line}\`` : `\`${issue.file}\``;
         blockers.push(`  - **[AI ${issue.severity}]** ${loc}: ${issue.comment}`);
@@ -562,7 +654,12 @@ function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThread
     "- `py_compile`, `node --check`, `pytest` & `node --test`: **Pass**",
   ];
   if (report?.aiReview) {
-    lines.push(`- AI Code Review (\`${report.aiReview.model}\`): **APPROVE** — ${report.aiReview.summary}`);
+    if (report.aiReview.skipped) {
+      lines.push(`- AI Code Review: **Chưa bật** — ${report.aiReview.summary}`);
+    } else {
+      const label = [report.aiReview.provider, report.aiReview.model].filter(Boolean).join("/") || "AI";
+      lines.push(`- AI Code Review (\`${label}\`): **APPROVE** — ${report.aiReview.summary}`);
+    }
   }
   lines.push("- Copilot review threads & mergeability: **Sạch**");
   lines.push("Đang tự động squash-merge PR.");
@@ -636,6 +733,8 @@ function parseCliArgs(argv) {
     } else if (argv[i] === "--model" && argv[i + 1]) {
       args.model = argv[i + 1];
       i += 1;
+    } else if (argv[i] === "--require-ai") {
+      args.requireAi = true;
     }
   }
   return args;
@@ -649,9 +748,10 @@ if (require.main === module) {
       baseRef: cli.base || "origin/main",
       pythonBin: cli.python || "python",
       enableAiReview: Boolean(cli.ai),
+      requireAi: Boolean(cli.requireAi || process.env.REQUIRE_AI_REVIEW === "true"),
       prTitle: cli.title || "",
       headRef: cli.head || "",
-      token: process.env.GITHUB_TOKEN || "",
+      env: process.env,
       model: cli.model || process.env.AI_REVIEW_MODEL || "",
     });
     const json = JSON.stringify(report, null, 2);
@@ -668,14 +768,13 @@ if (require.main === module) {
 
 module.exports = {
   MARKER_PREFIX,
-  DEFAULT_AI_ENDPOINT,
-  DEFAULT_AI_MODELS,
   markerForSha,
   isCopilotLogin,
   hasReviewedShaComment,
   auditDiffLines,
   parseAiReviewResponse,
   buildAiPrompt,
+  resolveAiProvider,
   runAiDiffReview,
   runLocalReviewChecks,
   runFullReviewChecks,
