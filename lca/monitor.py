@@ -8,6 +8,7 @@ import time
 
 import httpx
 
+from .agents import AgentCouncil, LLMClient
 from .archive import CandleArchive
 from .binance import ANALYSIS_SYMBOLS, Binance, DataError, MAINNET_URL, TESTNET_URL, analysis_symbol
 from .config import Settings
@@ -50,7 +51,8 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
     selected = [symbol for symbol in requested if symbol in universe]
 
     now_str = datetime.now().strftime("%H:%M %d/%m")
-    store.add_log("SYSTEM", "MONITOR", f"Bắt đầu vòng quét {len(selected)} mã · {', '.join(selected) or 'Không có mã hợp lệ'} · Deterministic Core")
+    model_label = settings.active_ai_model() if hasattr(settings, "active_ai_model") else "Deterministic Core"
+    store.add_log("SYSTEM", "MONITOR", f"Bắt đầu vòng quét {len(selected)} mã · {', '.join(selected) or 'Không có mã hợp lệ'} · {model_label}")
 
     scanned = 0
     candidates = 0
@@ -268,7 +270,7 @@ async def main():
         client = Binance(http)
         market = Market(client, CandleArchive(store))
         telegram = Telegram(http, store)
-        pipeline = Pipeline(market, store)
+        pipeline = Pipeline(market, store, agent_council=AgentCouncil(LLMClient(http, store)))
         broker = build_broker(http, client, base)
         trader = Trader(client, store, telegram, live_quotes=LocalLiveQuotes(http), broker=broker)
 
