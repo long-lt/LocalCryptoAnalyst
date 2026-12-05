@@ -1,4 +1,4 @@
-# Copilot & AI Code Review Instructions
+# AI Code Review Instructions
 
 This repository (`LocalCryptoAnalyst`) is a deterministic Binance USDⓈ-M Futures trading bot (`lca/`) with a 5-tab vanilla JS dashboard (`lca/web/`) and pytest suite (`tests/`).
 
