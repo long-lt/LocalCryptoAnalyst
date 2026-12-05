@@ -156,6 +156,11 @@ def analysis_fingerprint(result: dict) -> tuple[str, str]:
     direction = decision.get("direction") or "NO TRADE"
     symbol = str((result or {}).get("symbol") or "").upper()
     regime = ((result or {}).get("regime") or {}).get("regime") or ""
+    is_fallback = (
+        (result or {}).get("decision_mode") == "deterministic_fallback"
+        or bool((result or {}).get("ai_fallback_reason"))
+    )
+    fallback_extra = {"ai_fallback": True} if is_fallback else {}
     if direction == "NO TRADE":
         reasons = sorted(str(r).strip() for r in (decision.get("unresolved_issues") or []) if str(r).strip())
         return (
@@ -166,6 +171,7 @@ def analysis_fingerprint(result: dict) -> tuple[str, str]:
                 "direction": "NO TRADE",
                 "regime": regime,
                 "reasons": reasons,
+                **fallback_extra,
             }),
         )
     strategy = str(decision.get("plan_id") or decision.get("trigger_kind") or "").lower()
@@ -182,6 +188,7 @@ def analysis_fingerprint(result: dict) -> tuple[str, str]:
             "stop": _norm_num(decision.get("stop")),
             "tp1": _norm_num(decision.get("tp1")),
             "tp2": _norm_num(tp2),
+            **fallback_extra,
         }),
     )
 

@@ -20,6 +20,7 @@ from lca.agents import (
 from lca.api import create_app
 from lca.config import Settings
 from lca.decision import signal_quality
+from lca.notifications import analysis_fingerprint
 from lca.pipeline import Pipeline
 from lca.store import Store
 
@@ -202,9 +203,11 @@ def test_llm_client_providers_and_retry(tmp_path):
 
 
 def test_llm_client_health_checks():
+    mode = {"payload": {"models": [{"name": "qwen3.5:4b"}]}}
+
     def handler(request: httpx.Request) -> httpx.Response:
         if str(request.url).endswith("/api/tags"):
-            return httpx.Response(200, json={"models": [{"name": "qwen3.5:4b"}]})
+            return httpx.Response(200, json=mode["payload"])
         return httpx.Response(500)
 
     async def check():
@@ -213,10 +216,59 @@ def test_llm_client_health_checks():
             assert (await client.health(Settings(ai_provider="off")))["status"] == "disabled"
             assert (await client.health(Settings(ai_provider="ollama", ollama_model="qwen3.5:4b")))["status"] == "ok"
             assert (await client.health(Settings(ai_provider="ollama", ollama_model="missing:7b")))["status"] == "model_missing"
+            mode["payload"] = {"models": []}
+            assert (await client.health(Settings(ai_provider="ollama", ollama_model="qwen3.5:4b")))["status"] == "model_missing"
+            mode["payload"] = []
+            assert (await client.health(Settings(ai_provider="ollama", ollama_model="qwen3.5:4b")))["status"] == "unavailable"
             assert (await client.health(Settings(ai_provider="openai", openai_api_key="")))["status"] == "missing_key"
-            assert (await client.health(Settings(ai_provider="gemini", gemini_api_key="g-key")))["status"] == "ok"
+            assert (await client.health(Settings(ai_provider="openai", openai_api_key="sk-test")))["status"] == "configured"
+            assert (await client.health(Settings(ai_provider="gemini", gemini_api_key="g-key")))["status"] == "configured"
 
     asyncio.run(check())
+
+
+def test_llm_client_malformed_envelopes_raise_agent_error():
+    def bad_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.endswith("/api/chat"):
+            return httpx.Response(200, json={"message": "not-a-dict"})
+        if url.endswith("/chat/completions"):
+            return httpx.Response(200, json={"choices": [None]})
+        if ":generateContent" in url:
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": "bad"}}]})
+        return httpx.Response(200, json=[])
+
+    async def check():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(bad_handler)) as http:
+            client = LLMClient(http)
+            for cfg in (
+                Settings(ai_provider="ollama"),
+                Settings(ai_provider="openai", openai_api_key="sk-test"),
+                Settings(ai_provider="gemini", gemini_api_key="g-key"),
+            ):
+                with pytest.raises(AgentError):
+                    await client.complete_json(
+                        cfg, role="critic", system_prompt="sys", user_payload={},
+                        schema=CriticReview, session="s", symbol="BTCUSDT",
+                    )
+
+    asyncio.run(check())
+
+
+def test_telegram_fingerprint_distinguishes_ai_fallback():
+    base = {
+        "symbol": "BTCUSDT",
+        "regime": {"regime": "TRENDING_UP"},
+        "decision_mode": "ai_agent",
+        "decision": {
+            "direction": "LONG", "plan_id": "long-pullback",
+            "entry": 100.0, "stop": 95.0, "tp1": 105.0, "tp2": 110.0,
+        },
+    }
+    fb1 = {**base, "decision_mode": "deterministic_fallback", "ai_fallback_reason": "timeout 1"}
+    fb2 = {**base, "decision_mode": "deterministic_fallback", "ai_fallback_reason": "timeout 2"}
+    assert analysis_fingerprint(base) != analysis_fingerprint(fb1)
+    assert analysis_fingerprint(fb1) == analysis_fingerprint(fb2)
 
 
 def _run_pipeline_with_ai(tmp_path, handler, *, ai_settings: Settings, stale: bool = False):

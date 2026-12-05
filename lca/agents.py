@@ -244,9 +244,18 @@ class LLMClient:
                 resp = await self._get(url, timeout=4.0)
                 resp.raise_for_status()
                 data = resp.json()
+                raw_models = data.get("models") if isinstance(data, dict) else None
+                if not isinstance(raw_models, list):
+                    return {
+                        "provider": "ollama",
+                        "status": "unavailable",
+                        "model": model_label,
+                        "base_url": settings.ollama_url,
+                        "detail": "Phản hồi /api/tags của Ollama không hợp lệ",
+                    }
                 models = [
                     str(item.get("name") or item.get("model") or "")
-                    for item in (data.get("models") or [])
+                    for item in raw_models
                     if isinstance(item, dict)
                 ]
                 models = [m for m in models if m]
@@ -279,22 +288,22 @@ class LLMClient:
             from urllib.parse import urlsplit
 
             host = (urlsplit(settings.openai_base_url).hostname or "").lower()
-            ok = bool(settings.openai_api_key.strip()) or host in LOCAL_HOSTS
+            configured = bool(settings.openai_api_key.strip()) or host in LOCAL_HOSTS
             return {
                 "provider": "openai",
-                "status": "ok" if ok else "missing_key",
+                "status": "configured" if configured else "missing_key",
                 "model": model_label,
                 "base_url": settings.openai_base_url,
-                "detail": None if ok else "Thiếu OPENAI_API_KEY trong .env",
+                "detail": "Đã cấu hình (chưa gửi request kiểm tra trực tiếp)" if configured else "Thiếu OPENAI_API_KEY trong .env",
             }
 
         if provider == "gemini":
-            ok = bool(settings.gemini_api_key.strip())
+            configured = bool(settings.gemini_api_key.strip())
             return {
                 "provider": "gemini",
-                "status": "ok" if ok else "missing_key",
+                "status": "configured" if configured else "missing_key",
                 "model": model_label,
-                "detail": None if ok else "Thiếu GEMINI_API_KEY trong .env",
+                "detail": "Đã cấu hình (chưa gửi request kiểm tra trực tiếp)" if configured else "Thiếu GEMINI_API_KEY trong .env",
             }
 
         return {"provider": str(provider), "status": "unavailable", "model": model_label}
@@ -337,8 +346,9 @@ class LLMClient:
                 body = resp.json()
             except (httpx.HTTPError, ValueError) as exc:
                 raise AgentError(f"Ollama lỗi kết nối/phản hồi: {exc}") from exc
-            content = ((body.get("message") or {}).get("content") if isinstance(body, dict) else None) or ""
-            if not str(content).strip():
+            message = body.get("message") if isinstance(body, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            if not str(content or "").strip():
                 raise AgentError("Ollama trả về nội dung rỗng")
             return str(content)
 
@@ -377,8 +387,10 @@ class LLMClient:
             except (httpx.HTTPError, ValueError) as exc:
                 raise AgentError(f"OpenAI API lỗi kết nối/phản hồi: {exc}") from exc
             choices = body.get("choices") if isinstance(body, dict) else None
-            content = (((choices or [{}])[0]).get("message") or {}).get("content") or ""
-            if not str(content).strip():
+            choice = choices[0] if isinstance(choices, list) and choices else None
+            message = choice.get("message") if isinstance(choice, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            if not str(content or "").strip():
                 raise AgentError("OpenAI API trả về nội dung rỗng")
             return str(content)
 
@@ -410,7 +422,10 @@ class LLMClient:
             except (httpx.HTTPError, ValueError) as exc:
                 raise AgentError(f"Gemini API lỗi kết nối/phản hồi: {exc}") from exc
             candidates = body.get("candidates") if isinstance(body, dict) else None
-            parts = (((candidates or [{}])[0]).get("content") or {}).get("parts") or []
+            candidate = candidates[0] if isinstance(candidates, list) and candidates else None
+            candidate_content = candidate.get("content") if isinstance(candidate, dict) else None
+            raw_parts = candidate_content.get("parts") if isinstance(candidate_content, dict) else None
+            parts = raw_parts if isinstance(raw_parts, list) else []
             content = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict))
             if not content.strip():
                 raise AgentError("Gemini API trả về nội dung rỗng")
