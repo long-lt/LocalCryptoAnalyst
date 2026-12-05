@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: vi-VN
+reviews:
+  profile: chill
+  # The merge gate reads the "CodeRabbit" check run that this produces.
+  review_progress: true
+  fail_commit_status: true
+  auto_approvals:
+    enabled: true
+  auto_review:
+    enabled: true
+    drafts: true
+    auto_incremental_review: true
+    # 0 = never pause; a paused review would leave the PR waiting.
+    auto_pause_after_reviewed_commits: 0
+  path_instructions:
+    - path: "lca/**"
+      instructions: >-
+        Binance USDⓈ-M Futures trading bot. Focus on execution safety, concurrency,
+        regressions and security. Defaults must fail closed (paper mode, live not armed).
+        Keep STOP_MARKET protection with reduceOnly rollback and Decimal tick/step
+        quantization. The kill switch must block new entries. Account and position
+        mutations hold self._exec_lock. SQLite migrations stay idempotent. TLS
+        verification stays on. No mock market data in lca/. No unsanitized innerHTML.
