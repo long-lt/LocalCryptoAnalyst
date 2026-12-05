@@ -1,0 +1,195 @@
+name: Branch PR Auto Review & Merge
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Specific open PR number to review & merge (optional)"
+        required: false
+        type: string
+  schedule:
+    - cron: "*/30 * * * *"
+
+permissions: {}
+
+jobs:
+  review-and-merge-pr:
+    if: >-
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+    concurrency:
+      group: branch-pr-review-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - name: Checkout PR branch with history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[test]"
+      - name: Fetch target base branch
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: git fetch origin "$BASE_REF"
+      - name: Run automated branch PR code review & tests
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          node .github/scripts/branch-pr-reviewer.js \
+            --base "origin/$BASE_REF" \
+            --out /tmp/pr-review-report.json
+      - name: Comment issues or auto-merge PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const {
+              applyBranchPrReviewDecision,
+              countUnresolvedCopilotThreads,
+            } = require(path.resolve(process.env.GITHUB_WORKSPACE, ".github/scripts/branch-pr-reviewer.js"));
+
+            const { owner, repo } = context.repo;
+            const pullNumber = context.payload.pull_request.number;
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: pullNumber });
+            const report = JSON.parse(fs.readFileSync("/tmp/pr-review-report.json", "utf8"));
+            let unresolvedCopilotThreads = 0;
+            try {
+              unresolvedCopilotThreads = await countUnresolvedCopilotThreads({ github, owner, repo, pullNumber });
+            } catch (err) {
+              core.info(`Không thể đếm Copilot threads: ${err.message}`);
+            }
+
+            const decision = await applyBranchPrReviewDecision({
+              github,
+              context,
+              core,
+              pr,
+              report,
+              unresolvedCopilotThreads,
+            });
+            if (decision.action === "blocked") {
+              core.setFailed(`PR #${pullNumber} bị chặn auto-merge bởi Branch PR Auto Review.`);
+            }
+
+  sweep-open-prs:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+    concurrency:
+      group: branch-pr-sweep
+      cancel-in-progress: false
+    steps:
+      - name: Checkout default branch with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[test]"
+      - name: Review & merge open PRs across all branches
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { execFileSync } = require("node:child_process");
+            const os = require("node:os");
+            const path = require("node:path");
+            const {
+              applyBranchPrReviewDecision,
+              countUnresolvedCopilotThreads,
+              hasReviewedShaComment,
+              runLocalReviewChecks,
+            } = require(path.resolve(process.env.GITHUB_WORKSPACE, ".github/scripts/branch-pr-reviewer.js"));
+
+            const { owner, repo } = context.repo;
+            const requestedPr = "${{ inputs.pr_number }}".trim();
+            let prs = [];
+            if (requestedPr) {
+              const { data: one } = await github.rest.pulls.get({
+                owner,
+                repo,
+                pull_number: Number(requestedPr),
+              });
+              prs = [one];
+            } else {
+              prs = await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: "open",
+                per_page: 100,
+              });
+            }
+
+            const repoRoot = process.env.GITHUB_WORKSPACE;
+            for (const item of prs) {
+              if (item.draft || item.head?.repo?.full_name !== `${owner}/${repo}`) {
+                core.info(`Bỏ qua PR #${item.number} (draft hoặc fork).`);
+                continue;
+              }
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: item.number });
+              if (context.eventName === "schedule") {
+                const comments = await github.paginate(github.rest.issues.listComments, {
+                  owner,
+                  repo,
+                  issue_number: pr.number,
+                  per_page: 100,
+                });
+                if (hasReviewedShaComment(comments, pr.head.sha)) {
+                  core.info(`PR #${pr.number} (${pr.head.sha.slice(0, 7)}) đã được review ở lần quét trước, bỏ qua.`);
+                  continue;
+                }
+              }
+
+              const worktreeDir = path.join(os.tmpdir(), `pr-review-${pr.number}-${Date.now()}`);
+              execFileSync("git", ["fetch", "origin", pr.base.ref, pr.head.sha], { cwd: repoRoot });
+              execFileSync("git", ["worktree", "add", "--detach", worktreeDir, pr.head.sha], { cwd: repoRoot });
+              let report;
+              try {
+                report = runLocalReviewChecks({
+                  cwd: worktreeDir,
+                  baseRef: `origin/${pr.base.ref}`,
+                  pythonBin: "python",
+                });
+              } finally {
+                execFileSync("git", ["worktree", "remove", "--force", worktreeDir], { cwd: repoRoot });
+              }
+
+              let unresolvedCopilotThreads = 0;
+              try {
+                unresolvedCopilotThreads = await countUnresolvedCopilotThreads({
+                  github,
+                  owner,
+                  repo,
+                  pullNumber: pr.number,
+                });
+              } catch (err) {
+                core.info(`Không thể đếm Copilot threads cho PR #${pr.number}: ${err.message}`);
+              }
+
+              await applyBranchPrReviewDecision({
+                github,
+                context,
+                core,
+                pr,
+                report,
+                unresolvedCopilotThreads,
+              });
+            }
