@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -8,9 +10,7 @@ const {
   markerForSha,
   hasReviewedShaComment,
   auditDiffLines,
-  parseAiReviewResponse,
-  resolveAiProvider,
-  runAiDiffReview,
+  inspectCopilotReview,
   applyBranchPrReviewDecision,
 } = require("../.github/scripts/branch-pr-reviewer.js");
 
@@ -45,13 +45,20 @@ function makeReport(overrides = {}) {
       pyCompile: { ok: true, output: "ok" },
       jsCheck: { ok: true, output: "ok" },
       pytest: { ok: true, output: "117 passed" },
-      nodeTests: { ok: true, output: "9 passed" },
+      nodeTests: { ok: true, output: "10 passed" },
     },
     ...overrides,
   };
 }
 
-function makeHarness({ pr = makePr(), report = makeReport(), unresolvedCopilotThreads = 0, issueComments = [] } = {}) {
+function makeHarness({
+  pr = makePr(),
+  report = makeReport(),
+  copilotReview = null,
+  unresolvedCopilotThreads = 0,
+  nativeGates = {},
+  issueComments = [],
+} = {}) {
   const createdComments = [];
   const updatedComments = [];
   const mergedCalls = [];
@@ -88,7 +95,9 @@ function makeHarness({ pr = makePr(), report = makeReport(), unresolvedCopilotTh
     core,
     pr,
     report,
+    copilotReview,
     unresolvedCopilotThreads,
+    nativeGates,
     createdComments,
     updatedComments,
     mergedCalls,
@@ -228,147 +237,79 @@ test("7. Schedule dedup helper and fork/draft/no-auto-merge/conflict guards beha
   assert.match(conflictHarness.createdComments[0].body, /xung đột merge/);
 });
 
-test("8. parseAiReviewResponse parses JSON, strips fences, downgrades APPROVE with high/medium issue", () => {
-  const ok = parseAiReviewResponse('```json\n{"verdict":"APPROVE","summary":"Sạch","issues":[]}\n```');
-  assert.equal(ok.verdict, "APPROVE");
-  assert.deepEqual(ok.issues, []);
+test("8. Failing GitHub CodeQL or Dependency Review blocks merge cleanly", async () => {
+  const codeqlFail = makeHarness({
+    nativeGates: { codeql: "failure", dependencyReview: "success" },
+  });
+  const res1 = await applyBranchPrReviewDecision(codeqlFail);
+  assert.equal(res1.action, "blocked");
+  assert.equal(codeqlFail.mergedCalls.length, 0);
+  assert.match(codeqlFail.createdComments[0].body, /GitHub CodeQL \(Python\/JS\).*failure/);
 
-  const downgraded = parseAiReviewResponse(JSON.stringify({
-    verdict: "APPROVE",
-    summary: "Có 1 lỗi vừa",
-    issues: [{ file: "lca/trader.py", line: 42, severity: "high", comment: "Thiếu lock" }],
-  }));
-  assert.equal(downgraded.verdict, "CHANGES_REQUESTED");
-  assert.equal(downgraded.issues.length, 1);
-  assert.equal(downgraded.issues[0].line, 42);
-
-  assert.throws(() => parseAiReviewResponse("not-json"));
-  assert.throws(() => parseAiReviewResponse('{"verdict":"MAYBE"}'));
+  const depFail = makeHarness({
+    nativeGates: { codeql: "success", dependencyReview: "failure" },
+  });
+  const res2 = await applyBranchPrReviewDecision(depFail);
+  assert.equal(res2.action, "blocked");
+  assert.equal(depFail.mergedCalls.length, 0);
+  assert.match(depFail.createdComments[0].body, /GitHub Dependency Review.*failure/);
 });
 
-test("9. resolveAiProvider & runAiDiffReview handle missing keys, Gemini fallback, OpenAI & 403 fail-closed", async () => {
-  assert.equal(resolveAiProvider({}), null);
-  assert.equal(
-    resolveAiProvider({ GEMINI_API_KEY: "g1", OPENAI_API_KEY: "o1" }).provider,
-    "gemini",
-  );
-  assert.equal(
-    resolveAiProvider({ OPENAI_API_KEY: "o1", OPENROUTER_API_KEY: "r1" }).provider,
-    "openai",
-  );
-  assert.equal(
-    resolveAiProvider({ OPENROUTER_API_KEY: "r1" }).provider,
-    "openrouter",
-  );
-  assert.equal(
-    resolveAiProvider({ AI_API_KEY: "c1", AI_API_BASE_URL: "https://llm.local/v1/chat/completions" }).provider,
-    "custom",
-  );
-
-  const cwd = process.cwd();
-  const skipped = await runAiDiffReview({ cwd, baseRef: "HEAD", env: {}, requireAi: false });
-  assert.equal(skipped.ok, true);
-  assert.equal(skipped.skipped, true);
-  assert.equal(skipped.verdict, "SKIPPED");
-
-  const requiredMissing = await runAiDiffReview({ cwd, baseRef: "HEAD", env: {}, requireAi: true });
-  assert.equal(requiredMissing.ok, false);
-  assert.equal(requiredMissing.verdict, "ERROR");
-
-  // Gemini provider: fallback from 404 gemini-2.5-flash to gemini-2.0-flash
-  const geminiUrls = [];
-  const geminiRes = await runAiDiffReview({
-    cwd,
-    baseRef: "HEAD~1",
-    env: { GEMINI_API_KEY: "gem_test_key" },
-    prTitle: "Test Gemini AI Review",
-    headRef: "feat/ai-pr-review-merge",
-    fetchImpl: async (url, init) => {
-      assert.equal(init.headers["x-goog-api-key"], "gem_test_key");
-      geminiUrls.push(url);
-      if (geminiUrls.length === 1) {
-        return { ok: false, status: 404, text: async () => "model not found" };
-      }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          candidates: [{
-            content: { parts: [{ text: JSON.stringify({ verdict: "APPROVE", summary: "Code an toàn", issues: [] }) }] },
-          }],
-        }),
-      };
-    },
-  });
-  assert.equal(geminiRes.ok, true);
-  assert.equal(geminiRes.provider, "gemini");
-  assert.equal(geminiRes.model, "gemini-2.0-flash");
-  assert.equal(geminiRes.verdict, "APPROVE");
-  assert.equal(geminiUrls.length, 2);
-
-  // OpenAI fail-closed on HTTP 403
-  const forbidden = await runAiDiffReview({
-    cwd,
-    baseRef: "HEAD~1",
-    env: { OPENAI_API_KEY: "oa_test_key" },
-    fetchImpl: async () => ({ ok: false, status: 403, text: async () => "invalid api key" }),
-  });
-  assert.equal(forbidden.ok, false);
-  assert.equal(forbidden.provider, "openai");
-  assert.equal(forbidden.verdict, "ERROR");
-  assert.match(forbidden.error, /HTTP 403/);
-});
-
-test("10. applyBranchPrReviewDecision handles SKIPPED, CHANGES_REQUESTED, ERROR, and APPROVE", async () => {
-  const skippedHarness = makeHarness({
-    report: makeReport({
-      ok: true,
-      aiReview: { ok: true, skipped: true, verdict: "SKIPPED", provider: null, model: null, summary: "Chưa bật secret AI", issues: [] },
-    }),
-  });
-  const skippedRes = await applyBranchPrReviewDecision(skippedHarness);
-  assert.equal(skippedRes.action, "merged");
-  assert.equal(skippedHarness.mergedCalls.length, 1);
-  assert.match(skippedHarness.createdComments[0].body, /AI Code Review: \*\*Chưa bật\*\*/);
-
-  const errHarness = makeHarness({
-    report: makeReport({
-      ok: false,
-      aiReview: { ok: false, skipped: false, verdict: "ERROR", provider: "openai", model: "gpt-4.1-mini", summary: "API fail", error: "HTTP 500", issues: [] },
-    }),
-  });
-  const errRes = await applyBranchPrReviewDecision(errHarness);
-  assert.equal(errRes.action, "blocked");
-  assert.equal(errHarness.mergedCalls.length, 0);
-  assert.match(errHarness.createdComments[0].body, /AI Code Review lỗi \(HTTP 500\)/);
-
-  const reqHarness = makeHarness({
-    report: makeReport({
-      ok: false,
-      aiReview: {
-        ok: true,
-        skipped: false,
-        verdict: "CHANGES_REQUESTED",
-        provider: "gemini",
-        model: "gemini-2.5-flash",
-        summary: "Phát hiện race condition",
-        issues: [{ file: "lca/trader.py", line: 99, severity: "high", comment: "Cần _exec_lock" }],
+test("9. inspectCopilotReview & Copilot findings gate block issues and merge when clean", async () => {
+  const inspected = await inspectCopilotReview({
+    github: {
+      paginate: async (fn, params) => fn(params),
+      rest: {
+        pulls: {
+          listReviews: async () => ([
+            {
+              id: 501,
+              user: { login: "copilot-pull-request-reviewer[bot]" },
+              commit_id: HEAD_SHA,
+              state: "COMMENTED",
+              submitted_at: "2026-12-05T02:00:00Z",
+              body: "Copilot reviewed 2 files.",
+            },
+          ]),
+          listReviewCommentsForReview: async () => ([{ id: 1, body: "Fix null handling" }]),
+        },
       },
-    }),
+    },
+    owner: OWNER,
+    repo: REPO,
+    pullNumber: 15,
+    headSha: HEAD_SHA,
   });
-  const reqRes = await applyBranchPrReviewDecision(reqHarness);
-  assert.equal(reqRes.action, "blocked");
-  assert.equal(reqHarness.mergedCalls.length, 0);
-  assert.match(reqHarness.createdComments[0].body, /\[AI high\].*lca\/trader\.py:99/);
+  assert.deepEqual(inspected, { reviewed: true, state: "COMMENTED", inlineCount: 1, hasErrorBody: false });
 
-  const okHarness = makeHarness({
-    report: makeReport({
-      ok: true,
-      aiReview: { ok: true, skipped: false, verdict: "APPROVE", provider: "gemini", model: "gemini-2.5-flash", summary: "Logic chuẩn xác", issues: [] },
-    }),
+  const blocked = makeHarness({ copilotReview: inspected });
+  const blockedRes = await applyBranchPrReviewDecision(blocked);
+  assert.equal(blockedRes.action, "blocked");
+  assert.equal(blocked.mergedCalls.length, 0);
+  assert.match(blocked.createdComments[0].body, /1.*inline comment/);
+
+  const clean = makeHarness({
+    copilotReview: { reviewed: true, state: "COMMENTED", inlineCount: 0, hasErrorBody: false },
+    nativeGates: { codeql: "success", dependencyReview: "success" },
   });
-  const okRes = await applyBranchPrReviewDecision(okHarness);
-  assert.equal(okRes.action, "merged");
-  assert.equal(okHarness.mergedCalls.length, 1);
-  assert.match(okHarness.createdComments[0].body, /AI Code Review \(`gemini\/gemini-2\.5-flash`\): \*\*APPROVE\*\*/);
+  const cleanRes = await applyBranchPrReviewDecision(clean);
+  assert.equal(cleanRes.action, "merged");
+  assert.equal(clean.mergedCalls.length, 1);
+  assert.match(clean.createdComments[0].body, /GitHub CodeQL.*Pass/);
+  assert.match(clean.createdComments[0].body, /GitHub Dependency Review.*Pass/);
+  assert.match(clean.createdComments[0].body, /GitHub Copilot Review: \*\*OK \(0 vấn đề\)\*\*/);
+});
+
+test("10. Workflow uses zero external AI secrets and integrates native GitHub CodeQL + Dependency Review", () => {
+  const yml = fs.readFileSync(
+    path.resolve(process.cwd(), ".github/workflows/branch-pr-review-merge.yml"),
+    "utf8",
+  );
+  for (const secretName of ["GEMINI_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AI_API_KEY", "models.github.ai"]) {
+    assert.equal(yml.includes(secretName), false, `Workflow không được tham chiếu ${secretName}`);
+  }
+  assert.match(yml, /github\/codeql-action\/init@v3/);
+  assert.match(yml, /github\/codeql-action\/analyze@v3/);
+  assert.match(yml, /actions\/dependency-review-action@v4/);
+  assert.match(yml, /pull_request_review:/);
 });

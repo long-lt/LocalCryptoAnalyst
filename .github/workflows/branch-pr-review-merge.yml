@@ -3,6 +3,8 @@ name: Branch PR Auto Review & Merge
 on:
   pull_request:
     types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -15,11 +17,73 @@ on:
 permissions: {}
 
 jobs:
-  review-and-merge-pr:
+  codeql-security-review:
     if: >-
       github.event_name == 'pull_request' &&
       !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"
+
+  dependency-review:
+    if: >-
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Dependency Review
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
+
+  review-and-merge-pr:
+    needs: [codeql-security-review, dependency-review]
+    if: >-
+      always() &&
+      (
+        (
+          github.event_name == 'pull_request' &&
+          !github.event.pull_request.draft &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        ) ||
+        (
+          github.event_name == 'pull_request_review' &&
+          (
+            github.event.review.user.login == 'copilot-pull-request-reviewer[bot]' ||
+            github.event.review.user.login == 'copilot-pull-request-reviewer'
+          )
+        )
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -27,11 +91,12 @@ jobs:
       checks: read
     concurrency:
       group: branch-pr-review-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     steps:
       - name: Checkout PR branch with history
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -43,26 +108,14 @@ jobs:
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: git fetch origin "$BASE_REF"
-      - name: Run automated AI + static PR code review & tests
+      - name: Run static security audit & test suite
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-          HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          AI_API_KEY: ${{ secrets.AI_API_KEY }}
-          AI_API_BASE_URL: ${{ vars.AI_API_BASE_URL }}
-          AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
-          REQUIRE_AI_REVIEW: ${{ vars.REQUIRE_AI_REVIEW }}
         run: |
           node .github/scripts/branch-pr-reviewer.js \
             --base "origin/$BASE_REF" \
-            --out /tmp/pr-review-report.json \
-            --ai \
-            --title "$PR_TITLE" \
-            --head "$HEAD_REF"
-      - name: Comment issues or auto-merge PR
+            --out /tmp/pr-review-report.json
+      - name: Evaluate GitHub native reviews & auto-merge if OK
         uses: actions/github-script@v7
         with:
           script: |
@@ -71,12 +124,27 @@ jobs:
             const {
               applyBranchPrReviewDecision,
               countUnresolvedCopilotThreads,
+              inspectCopilotReview,
             } = require(path.resolve(process.env.GITHUB_WORKSPACE, ".github/scripts/branch-pr-reviewer.js"));
 
             const { owner, repo } = context.repo;
             const pullNumber = context.payload.pull_request.number;
             const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: pullNumber });
             const report = JSON.parse(fs.readFileSync("/tmp/pr-review-report.json", "utf8"));
+
+            let copilotReview = null;
+            try {
+              copilotReview = await inspectCopilotReview({
+                github,
+                owner,
+                repo,
+                pullNumber,
+                headSha: pr.head.sha,
+              });
+            } catch (err) {
+              core.info(`Không thể kiểm tra Copilot review: ${err.message}`);
+            }
+
             let unresolvedCopilotThreads = 0;
             try {
               unresolvedCopilotThreads = await countUnresolvedCopilotThreads({ github, owner, repo, pullNumber });
@@ -84,13 +152,22 @@ jobs:
               core.info(`Không thể đếm Copilot threads: ${err.message}`);
             }
 
+            const nativeGates = context.eventName === "pull_request"
+              ? {
+                  codeql: "${{ needs.codeql-security-review.result }}",
+                  dependencyReview: "${{ needs.dependency-review.result }}",
+                }
+              : {};
+
             const decision = await applyBranchPrReviewDecision({
               github,
               context,
               core,
               pr,
               report,
+              copilotReview,
               unresolvedCopilotThreads,
+              nativeGates,
             });
             if (decision.action === "blocked") {
               core.setFailed(`PR #${pullNumber} bị chặn auto-merge bởi Branch PR Auto Review.`);
@@ -119,14 +196,6 @@ jobs:
         run: python -m pip install --upgrade pip && python -m pip install -e ".[test]"
       - name: Review & merge open PRs across all branches
         uses: actions/github-script@v7
-        env:
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          AI_API_KEY: ${{ secrets.AI_API_KEY }}
-          AI_API_BASE_URL: ${{ vars.AI_API_BASE_URL }}
-          AI_REVIEW_MODEL: ${{ vars.AI_REVIEW_MODEL }}
-          REQUIRE_AI_REVIEW: ${{ vars.REQUIRE_AI_REVIEW }}
         with:
           script: |
             const { execFileSync } = require("node:child_process");
@@ -136,7 +205,8 @@ jobs:
               applyBranchPrReviewDecision,
               countUnresolvedCopilotThreads,
               hasReviewedShaComment,
-              runFullReviewChecks,
+              inspectCopilotReview,
+              runLocalReviewChecks,
             } = require(path.resolve(process.env.GITHUB_WORKSPACE, ".github/scripts/branch-pr-reviewer.js"));
 
             const { owner, repo } = context.repo;
@@ -183,18 +253,26 @@ jobs:
               execFileSync("git", ["worktree", "add", "--detach", worktreeDir, pr.head.sha], { cwd: repoRoot });
               let report;
               try {
-                report = await runFullReviewChecks({
+                report = runLocalReviewChecks({
                   cwd: worktreeDir,
                   baseRef: `origin/${pr.base.ref}`,
                   pythonBin: "python",
-                  enableAiReview: true,
-                  requireAi: process.env.REQUIRE_AI_REVIEW === "true",
-                  prTitle: pr.title,
-                  headRef: pr.head.ref,
-                  env: process.env,
                 });
               } finally {
                 execFileSync("git", ["worktree", "remove", "--force", worktreeDir], { cwd: repoRoot });
+              }
+
+              let copilotReview = null;
+              try {
+                copilotReview = await inspectCopilotReview({
+                  github,
+                  owner,
+                  repo,
+                  pullNumber: pr.number,
+                  headSha: pr.head.sha,
+                });
+              } catch (err) {
+                core.info(`Không thể kiểm tra Copilot review cho PR #${pr.number}: ${err.message}`);
               }
 
               let unresolvedCopilotThreads = 0;
@@ -215,6 +293,7 @@ jobs:
                 core,
                 pr,
                 report,
+                copilotReview,
                 unresolvedCopilotThreads,
               });
             }
