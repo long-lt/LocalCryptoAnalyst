@@ -293,30 +293,30 @@ def evaluate_futures_filters(
     return len(blocking) == 0, blocking, notes
 
 
-def select_deterministic_plan(
+def eligible_deterministic_plans(
     proposals: dict | None,
     regime_state: dict | None,
     market: dict | None,
     *,
     strict_mode: bool = True,
     futures_oi_mark_filter: bool = False,
-) -> tuple[str | None, dict | None, list[str], list[str]]:
-    """Select the highest-priority deterministic plan after regime, 4H, and Futures gates."""
+) -> tuple[dict[str, dict], list[str], list[str]]:
+    """Filter proposals by regime, strict 4H rules, and Futures checks without picking one yet."""
     if not proposals:
-        return None, None, [], ["Không có kế hoạch đủ điều kiện R/R"]
+        return {}, [], ["Không có kế hoạch đủ điều kiện R/R"]
 
     regime = (regime_state or {}).get("regime") or "UNKNOWN"
     if not (regime_state or {}).get("tradable", False):
         reasons = list((regime_state or {}).get("reasons") or [f"Regime {regime} chặn mở vị thế mới"])
-        return None, None, [], reasons
+        return {}, [], reasons
 
     notes: list[str] = []
     blocking_reasons: list[str] = []
     if strict_mode and regime == "RANGE":
-        return None, None, notes, ["Deterministic strict: đứng ngoài trong trạng thái RANGE"]
+        return {}, notes, ["Deterministic strict: đứng ngoài trong trạng thái RANGE"]
 
     t4h = ((((market or {}).get("timeframes") or {}).get("4h") or {}).get("indicators") or {}).get("trend")
-    candidates: list[tuple[str, dict]] = []
+    eligible: dict[str, dict] = {}
     for pid, plan in proposals.items():
         kind = plan.get("trigger_kind")
         direction = plan.get("direction")
@@ -335,15 +335,37 @@ def select_deterministic_plan(
             notes.extend(fut_blocks)
             blocking_reasons.extend(fut_blocks)
             continue
-        candidates.append((pid, plan))
+        eligible[pid] = plan
 
-    if not candidates:
+    if not eligible:
         reasons = blocking_reasons or notes or ["Không có kế hoạch đạt bộ lọc Deterministic"]
-        return None, None, notes, list(dict.fromkeys(reasons))
+        return {}, notes, list(dict.fromkeys(reasons))
+    return eligible, notes, []
+
+
+def select_deterministic_plan(
+    proposals: dict | None,
+    regime_state: dict | None,
+    market: dict | None,
+    *,
+    strict_mode: bool = True,
+    futures_oi_mark_filter: bool = False,
+) -> tuple[str | None, dict | None, list[str], list[str]]:
+    """Select the highest-priority deterministic plan after regime, 4H, and Futures gates."""
+    eligible, notes, blocks = eligible_deterministic_plans(
+        proposals,
+        regime_state,
+        market,
+        strict_mode=strict_mode,
+        futures_oi_mark_filter=futures_oi_mark_filter,
+    )
+    if not eligible:
+        return None, None, notes, blocks
 
     kind_rank = {"pullback": 0, "retest": 1, "breakout": 2}
-    candidates.sort(
-        key=lambda kv: (kind_rank.get(kv[1].get("trigger_kind"), 3), -float(kv[1].get("risk_reward") or 0.0), kv[0])
+    candidates = sorted(
+        eligible.items(),
+        key=lambda kv: (kind_rank.get(kv[1].get("trigger_kind"), 3), -float(kv[1].get("risk_reward") or 0.0), kv[0]),
     )
     best_id, best_plan = candidates[0]
     return best_id, best_plan, notes, []
@@ -472,7 +494,7 @@ def signal_quality(result: dict) -> dict:
         last_rev = (attempts[-1].get("reviewer") or {}) if attempts else {}
         if last_rev.get("verdict") == "ACCEPT":
             total += 6 if last_rev.get("non_blocking_issues") else 10
-        elif mode == "deterministic":
+        elif mode in ("deterministic", "deterministic_fallback"):
             total += 8
 
         funding = futures.get("funding") or {}
@@ -504,6 +526,8 @@ def signal_quality(result: dict) -> dict:
     verdict = last_rev.get("verdict")
     if verdict:
         review_status = f"{verdict} (AI Reviewer)"
+    elif mode == "deterministic_fallback":
+        review_status = "FALLBACK (DETERMINISTIC)"
     elif mode == "deterministic":
         review_status = "PASSED (DETERMINISTIC GATE)"
     else:

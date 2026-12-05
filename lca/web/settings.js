@@ -13,6 +13,14 @@ function fillSettings(data) {
   $("telegram-config").textContent = data.telegram_configured
     ? "Telegram đã cấu hình sẵn sàng."
     : "Thêm TELEGRAM_TOKEN và TELEGRAM_CHAT_ID trong tệp .env rồi khởi động lại.";
+  const aiEl = $("ai-config");
+  if (aiEl) {
+    const keyInfo = [
+      `OpenAI Key: ${data.openai_api_key_configured ? "Đã nạp" : "Chưa có"}`,
+      `Gemini Key: ${data.gemini_api_key_configured ? "Đã nạp" : "Chưa có"}`,
+    ].join(" · ");
+    aiEl.textContent = `AI Engine: ${data.active_ai_model || "Deterministic Core"} · ${keyInfo} (cấu hình API key trong .env).`;
+  }
 }
 
 async function settings() {
@@ -119,11 +127,16 @@ async function telegramUsers(sync = false) {
 }
 
 function connCard(name, info, active = false) {
-  const ok = info?.status === "ok";
+  const ok = info?.status === "ok" || info?.status === "configured";
   const box = el("div", null, `conn-card${active ? " active-provider" : ""}`);
   const head = el("div", null, "conn-card-head");
   const title = el("strong", active ? `${name} (Đang dùng)` : name);
-  const badge = el("span", ok ? "Sẵn sàng" : (info?.status || "Chưa kết nối"), `badge ${ok ? "done" : "blocked"}`);
+  const badgeLabel = info?.status === "ok"
+    ? "Sẵn sàng"
+    : info?.status === "configured"
+      ? "Đã cấu hình"
+      : (info?.status || "Chưa kết nối");
+  const badge = el("span", badgeLabel, `badge ${ok ? "done" : "blocked"}`);
   head.append(title, badge);
   const detailText = [
     info?.base_url ? info.base_url : null,
@@ -144,6 +157,9 @@ async function connection() {
     const data = await api("system/connectivity");
     const bOk = data.binance?.status === "ok";
     const wsOk = data.live_feed?.status === "ok";
+    const aiInfo = data.ai || {provider: "off", status: "disabled", model: "Deterministic Core"};
+    const aiReady = aiInfo.status === "ok" || aiInfo.status === "configured";
+    const aiOk = aiInfo.provider === "off" || aiReady;
     const modeLabel = (data.execution_mode || "paper").toUpperCase();
     const makePill = (label, ok) => {
       const pill = el("span", null, "conn-pill");
@@ -153,6 +169,7 @@ async function connection() {
     host.replaceChildren(
       makePill("Binance", bOk),
       makePill("Live WS", wsOk),
+      makePill(aiInfo.provider === "off" ? "AI: Tắt" : `AI: ${aiInfo.provider.toUpperCase()}`, aiOk),
       makePill(modeLabel, data.execution_mode === "paper" || data.binance_credentials_configured),
     );
     $("connection-cards").replaceChildren(
@@ -164,6 +181,13 @@ async function connection() {
           ? "Chế độ Paper Trading nội bộ"
           : `Armed: ${data.live_trading_armed ? "TRUE" : "FALSE"} · API Key: ${data.binance_credentials_configured ? "Đã nạp" : "Thiếu"}`,
       }),
+      connCard("AI Agent Council", {
+        status: aiInfo.provider === "off" ? "ok" : aiInfo.status,
+        base_url: aiInfo.base_url || null,
+        detail: aiInfo.detail || (aiInfo.provider === "off"
+          ? "Đang tắt (dùng thuần Deterministic Core)"
+          : `Model: ${aiInfo.model || "—"}`),
+      }, aiInfo.provider !== "off" && aiReady),
     );
     $("connection-details").textContent = JSON.stringify(data, null, 2);
   } catch (error) {

@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__
+from .agents import AgentCouncil, LLMClient
 from .archive import CandleArchive
 from .backtest import Backtester, BacktestSpec
 from .binance import Binance, DataError, INTERVALS, MAINNET_URL, TESTNET_URL, VENUE, analysis_symbol
@@ -46,6 +47,16 @@ PUBLIC = (
     "monitor_interval_seconds",
     "auto_manage_open_positions",
     "telegram_notify_no_trade",
+    "ai_provider",
+    "ai_fallback_to_deterministic",
+    "ollama_url",
+    "ollama_model",
+    "ollama_think",
+    "openai_base_url",
+    "openai_model",
+    "gemini_model",
+    "ai_timeout",
+    "ai_max_revisions",
 )
 CoreInterval = Literal["15m", "1h", "4h", "1d"]
 
@@ -84,6 +95,16 @@ class SettingsRequest(BaseModel):
     monitor_interval_seconds: int | None = None
     auto_manage_open_positions: bool | None = None
     telegram_notify_no_trade: bool | None = None
+    ai_provider: Literal["off", "ollama", "openai", "gemini"] | None = None
+    ai_fallback_to_deterministic: bool | None = None
+    ollama_url: str | None = None
+    ollama_model: str | None = None
+    ollama_think: bool | None = None
+    openai_base_url: str | None = None
+    openai_model: str | None = None
+    gemini_model: str | None = None
+    ai_timeout: float | None = None
+    ai_max_revisions: int | None = None
 
 
 def create_app(config=None, transport=None, binance_interval=0.45):
@@ -105,7 +126,9 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             state.archive = CandleArchive(state.store)
             state.market = Market(state.binance, state.archive)
             state.telegram = Telegram(http, state.store)
-            state.pipeline = Pipeline(state.market, state.store)
+            state.llm = LLMClient(http, state.store)
+            state.agent_council = AgentCouncil(state.llm)
+            state.pipeline = Pipeline(state.market, state.store, agent_council=state.agent_council)
             state.backtester = Backtester(state.binance, state.store, archive=state.archive)
             open_syms = [p["symbol"] for p in state.store.list_positions(status="OPEN")]
             ws_base = TESTNET_LIVE_BASE_URL if eff.execution_mode == "testnet" else LIVE_BASE_URL
@@ -195,6 +218,9 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             "live_trading_armed": current.live_trading_armed,
             "binance_credentials_configured": bool(key and secret),
             "telegram_configured": bool(current.telegram_token and current.telegram_chat_id),
+            "active_ai_model": current.active_ai_model(),
+            "openai_api_key_configured": bool(current.openai_api_key.strip()),
+            "gemini_api_key_configured": bool(current.gemini_api_key.strip()),
         }
 
     async def run_single(kinds, operation, *args):
@@ -297,6 +323,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         live_snap = state.live.snapshot()
         live_health = live_snap.get("health") or {}
         key, secret = current.active_binance_credentials()
+        ai_health = await state.llm.health(current)
         return {
             "execution_mode": current.execution_mode,
             "live_trading_armed": current.live_trading_armed,
@@ -309,6 +336,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             "telegram": {
                 "status": "ok" if (current.telegram_token and current.telegram_chat_id) else "unconfigured",
             },
+            "ai": ai_health,
         }
 
     @app.get("/api/market/overview")
@@ -444,6 +472,15 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     @app.get("/api/logs")
     async def get_logs(symbol: str = Query("", max_length=24), limit: int = Query(150, ge=1, le=500)):
         return state.store.list_logs(symbol=symbol, limit=limit)
+
+    @app.get("/api/agent/turns")
+    async def get_agent_turns(
+        session: str = Query("", max_length=64),
+        limit: int = Query(20, ge=1, le=100),
+    ):
+        if session.strip():
+            return state.store.session_turns(session.strip())
+        return state.store.agent_turns(2**62, limit)
 
     @app.delete("/api/logs", status_code=204)
     async def delete_logs():

@@ -1,11 +1,40 @@
 import os
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .binance import ANALYSIS_SYMBOLS, analysis_symbol
+
+LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _validate_base_url(value: str, *, allow_remote_http: bool, label: str) -> str:
+    raw = (value or "").strip().rstrip("/")
+    parsed = urlsplit(raw)
+    allowed_schemes = {"http", "https"} if allow_remote_http else {"https"}
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in allowed_schemes:
+        if parsed.scheme == "http" and host in LOCAL_HOSTS:
+            pass
+        else:
+            raise ValueError(f"{label} phải dùng HTTPS (hoặc HTTP với localhost)")
+    if not host:
+        raise ValueError(f"{label} thiếu hostname hợp lệ")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{label} không được chứa thông tin xác thực trong URL")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{label} không được chứa query hoặc fragment")
+    return raw
+
+
+def _validate_model_name(value: str, *, label: str) -> str:
+    name = (value or "").strip()
+    if not name or len(name) > 120 or any(ch.isspace() for ch in name):
+        raise ValueError(f"{label} không hợp lệ (1–120 ký tự, không chứa khoảng trắng)")
+    return name
 
 
 def parse_watchlist(raw: str) -> tuple[str, ...]:
@@ -47,14 +76,50 @@ class Settings(BaseModel):
     telegram_token: str = Field(default="", repr=False)
     telegram_chat_id: str = Field(default="", repr=False)
     telegram_notify_no_trade: bool = False
+    ai_provider: Literal["off", "ollama", "openai", "gemini"] = "off"
+    ai_fallback_to_deterministic: bool = True
+    ollama_url: str = "http://127.0.0.1:11434"
+    ollama_model: str = "qwen3.5:4b"
+    ollama_think: bool = False
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_api_key: str = Field(default="", repr=False)
+    openai_model: str = "gpt-4o-mini"
+    gemini_api_key: str = Field(default="", repr=False)
+    gemini_model: str = "gemini-2.5-flash"
+    ai_timeout: float = Field(default=60.0, ge=5.0, le=300.0)
+    ai_max_revisions: int = Field(default=1, ge=0, le=2)
 
     @field_validator("watchlist_symbols")
     @classmethod
     def valid_watchlist(cls, value: str) -> str:
         return ",".join(parse_watchlist(value))
 
+    @field_validator("ollama_url")
+    @classmethod
+    def valid_ollama_url(cls, value: str) -> str:
+        return _validate_base_url(value, allow_remote_http=True, label="OLLAMA_URL")
+
+    @field_validator("openai_base_url")
+    @classmethod
+    def valid_openai_base_url(cls, value: str) -> str:
+        return _validate_base_url(value, allow_remote_http=False, label="OPENAI_BASE_URL")
+
+    @field_validator("ollama_model", "openai_model", "gemini_model")
+    @classmethod
+    def valid_model_name(cls, value: str) -> str:
+        return _validate_model_name(value, label="Tên model AI")
+
     def watchlist(self) -> tuple[str, ...]:
         return parse_watchlist(self.watchlist_symbols)
+
+    def active_ai_model(self) -> str:
+        if self.ai_provider == "ollama":
+            return f"ollama:{self.ollama_model}"
+        if self.ai_provider == "openai":
+            return f"openai:{self.openai_model}"
+        if self.ai_provider == "gemini":
+            return f"gemini:{self.gemini_model}"
+        return "Deterministic Core"
 
     def active_binance_credentials(self) -> tuple[str, str]:
         if self.execution_mode == "testnet":
@@ -70,6 +135,8 @@ class Settings(BaseModel):
         env_file = {k: v for k, v in dotenv_values(".env").items() if v is not None}
         env_os = {k: v for k, v in os.environ.items() if v not in (None, "")}
         values = {**env_file, **env_os}
+        if "AI_TIMEOUT" not in values and "OLLAMA_TIMEOUT" in values:
+            values["AI_TIMEOUT"] = values["OLLAMA_TIMEOUT"]
         keys = {"db": "LCA_DB"}
         return cls(**{
             field: values[key]

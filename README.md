@@ -1,6 +1,6 @@
 # Local Crypto Trading Bot (`v0.5.0`)
 
-Bot giao dịch **Binance USDⓈ-M Futures** chạy cục bộ, thuần **deterministic** (không phụ thuộc LLM), tập trung vào tính gọn nhẹ, kỷ luật rủi ro và kiểm chứng thực nghiệm trước khi đưa vào vận hành.
+Bot giao dịch **Binance USDⓈ-M Futures** chạy cục bộ theo kiến trúc **Hybrid An toàn**: kết hợp **Deterministic Core** (lọc kịch bản, tính toán mức giá & quản trị rủi ro bằng `Decimal`) với lớp **AI Agent Council** (`Analyst Selector` + `Critic Reviewer`, hỗ trợ **Ollama local**, **OpenAI-compatible**, **Gemini**, tùy chọn bật/tắt và fallback tự động về Deterministic khi LLM lỗi).
 
 ## Tổng quan kiến trúc
 
@@ -10,9 +10,10 @@ Bot giao dịch **Binance USDⓈ-M Futures** chạy cục bộ, thuần **determ
    - Tổng hợp bảng xếp hạng toàn thị trường Binance USDT Perpetual qua `GET /api/market/movers` (`Market.movers()`, `build_market_movers()`): **Đang Trend**, **Top Tăng**, **Top Giảm**, **Top Volume**, **Funding**, thống kê độ rộng thị trường (`market_breadth`), thanh biên độ giá 24h và chuyển nhanh biểu đồ / Watchlist.
    - Watchlist cấu hình động qua `WATCHLIST_SYMBOLS` (mặc định: `BTCUSDT,ETHUSDT,BNBUSDT`, tối đa 12 hợp đồng).
 
-2. **Động cơ phân tích 4 khung thời gian (`indicators.py`, `structure.py`, `regime.py`, `decision.py`, `funding.py`, `pipeline.py`)**
+2. **Động cơ phân tích 4 khung & Hội đồng AI Agent (`indicators.py`, `structure.py`, `regime.py`, `decision.py`, `funding.py`, `agents.py`, `pipeline.py`)**
    - Phân tích đồng thời `1d`, `4h`, `1h`, `15m`: EMA 20/50/200, RSI 14, MACD, ATR 14, cấu trúc giá (`BOS`, `CHOCH`, `SWEEP` trong `structure.py`), phân loại `MarketRegime` (`TRENDING_UP`, `TRENDING_DOWN`, `RANGING`, `HIGH_VOLATILITY`), và bộ lọc Futures (`Funding`, `OI`, `Mark/Index`).
    - Áp dụng cổng R/R tối thiểu (`MIN_RR`), chế độ `DETERMINISTIC_STRICT` và xác nhận nến `15m` trước khi mở lệnh.
+   - **AI Agent Council (`agents.py`):** Khi bật `AI_PROVIDER` (`ollama` | `openai` | `gemini`), Python lọc trước các kịch bản hợp lệ (`eligible_deterministic_plans`), **AI Analyst** chọn 1 `plan_id` hoặc `NO TRADE`, **AI Critic** phản biện (`ACCEPT` / `REVISE` / `REJECT`). Mọi mức giá `Entry`/`SL`/`TP` đều khóa cứng từ dữ liệu Python và được kiểm tra lại hạn hiệu lực `expires_at` sau khi AI suy luận; khi LLM lỗi/timeout có thể fallback về Deterministic (`AI_FALLBACK_TO_DETERMINISTIC=true`).
 
 3. **Thực thi lệnh & Quản trị rủi ro (`execution.py`, `risk.py`, `trader.py`, `monitor.py`, `store.py`, `trader_backup.py`)**
    - **Execution Modes (`execution.py`):**
@@ -89,12 +90,15 @@ Mở trình duyệt tại `http://127.0.0.1:8000/`.
 - `MONITOR_INTERVAL_SECONDS`: chu kỳ quét nền mặc định `120` giây
 - `BINANCE_API_KEY` / `BINANCE_API_SECRET` (và `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET` cho Testnet)
 - `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_NOTIFY_NO_TRADE`: cấu hình thông báo Telegram
+- `AI_PROVIDER` (`off` | `ollama` | `openai` | `gemini`), `AI_FALLBACK_TO_DETERMINISTIC`, `AI_TIMEOUT`, `AI_MAX_REVISIONS`
+- `OLLAMA_URL`, `OLLAMA_MODEL`, `OLLAMA_THINK`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `GEMINI_API_KEY`, `GEMINI_MODEL`
 
 ## Cấu trúc thư mục `lca/`
 
 ```text
 lca/
 ├── __init__.py            # Package metadata & version (0.5.0)
+├── agents.py              # Multi-provider LLM client & Analyst/Critic Council
 ├── api.py                 # FastAPI app, REST & WebSocket endpoints
 ├── archive.py             # SQLite local candle archive
 ├── backtest.py            # Strategy Replay backtester (causal 4h/1h + 15m, OOS, 2x friction)

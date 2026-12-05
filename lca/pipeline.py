@@ -1,8 +1,14 @@
 import time
 from uuid import uuid4
 
+from .agents import AGENT_PROMPT_VERSION, AgentCouncil, AgentError, LLMClient
 from .binance import DataError, VENUE, analysis_symbol
-from .decision import decide_deterministic, deterministic_summary, plans
+from .decision import (
+    decide_deterministic,
+    deterministic_summary,
+    eligible_deterministic_plans,
+    plans,
+)
 from .market import Market, TIMEFRAMES
 from .regime import detect_regime, filter_plans_by_regime
 
@@ -13,6 +19,7 @@ METHOD_TITLES = {
     "regime": "Trạng thái thị trường",
     "futures": "Dữ liệu Futures",
     "plans": "Lập và lọc kịch bản",
+    "ai": "AI Agent (Phân tích & Phản biện)",
     "decision": "Quyết định cuối cùng",
 }
 
@@ -20,9 +27,10 @@ DETERMINISTIC_VERSION = "deterministic-2.0.0"
 
 
 class Pipeline:
-    def __init__(self, market, store):
+    def __init__(self, market, store, agent_council=None):
         self.market = market
         self.store = store
+        self.agent_council = agent_council
 
     async def analyze(self, symbol, settings, universe=None, on_step=None, *, periodic=False):
         _ = periodic
@@ -172,35 +180,95 @@ class Pipeline:
         result["plans"] = proposals
         strict_mode = bool(getattr(settings, "deterministic_strict", True))
         fut_filter = bool(getattr(settings, "futures_oi_mark_filter", False))
-        decision = decide_deterministic(
+        ai_provider = getattr(settings, "ai_provider", "off")
+        model_label = settings.active_ai_model() if hasattr(settings, "active_ai_model") else "Deterministic Core"
+        result["model"] = model_label
+
+        eligible_proposals, det_notes, det_blocks = eligible_deterministic_plans(
             proposals,
             regime_state,
             market,
-            issues,
             strict_mode=strict_mode,
             futures_oi_mark_filter=fut_filter,
         )
-        det_ok = decision["direction"] != "NO TRADE"
+        det_ready = not issues and bool(eligible_proposals)
         emit(
             "deterministic",
-            "Bộ chọn Deterministic & Lọc Futures",
+            "Bộ lọc Deterministic & Lọc Futures",
             "filter",
-            "done" if det_ok else "blocked",
+            "done" if det_ready else "blocked",
             (
-                f"Chọn {decision['plan_id']} ({decision['direction']}) · R/R {decision['risk_reward']:.2f}"
-                if det_ok
-                else "; ".join(decision["unresolved_issues"])
+                f"Đạt lọc {len(eligible_proposals)} kịch bản ({', '.join(eligible_proposals)})"
+                if det_ready
+                else "; ".join(issues or det_blocks or ["Không có kịch bản đạt lọc"])
             ),
-            details={"strict_mode": strict_mode, "futures_oi_mark_filter": fut_filter,
-                     "notes": decision.get("selector_notes") or []},
+            details={"strict_mode": strict_mode, "futures_oi_mark_filter": fut_filter, "notes": det_notes},
         )
-        if det_ok:
-            try:
-                if await self.market.client.clock() >= decision["expires_at"]:
-                    issues.append("Tín hiệu đã quá thời hạn hiệu lực trong khi phân tích")
-            except (DataError, KeyError, TypeError, ValueError):
-                issues.append("Không xác nhận được độ mới tại thời điểm ra quyết định")
-            if issues:
+
+        if ai_provider != "off":
+            if det_ready:
+                council = self.agent_council or AgentCouncil(LLMClient(store=self.store))
+                method("ai", "running", f"Đang chạy {model_label}…")
+
+                def on_ai_event(role, st, msg):
+                    title = "AI Analyst" if role == "analyst" else "AI Critic"
+                    emit(f"ai_{role}", title, "ai", st, msg)
+
+                try:
+                    ai_res = await council.run(
+                        session=session,
+                        symbol=symbol,
+                        market=market,
+                        regime_state=regime_state,
+                        proposals=eligible_proposals,
+                        settings=settings,
+                        on_event=on_ai_event,
+                    )
+                    result["attempts"] = ai_res["attempts"]
+                    decision = ai_res["decision"]
+                    result["summary"] = ai_res["summary"]
+                    result["decision_mode"] = "ai_agent"
+                    result["prompt_version"] = AGENT_PROMPT_VERSION
+                    method("ai", "done", f"{decision['direction']} · {decision.get('ai_verdict') or '—'}")
+                except AgentError as exc:
+                    self.store.add_log(symbol, "AI", f"AI Agent không khả dụng ({exc})", level="WARN")
+                    method("ai", "error", str(exc))
+                    emit("ai_fallback", "AI Agent", "ai", "error", str(exc))
+                    if getattr(settings, "ai_fallback_to_deterministic", True):
+                        decision = decide_deterministic(
+                            proposals,
+                            regime_state,
+                            market,
+                            issues,
+                            strict_mode=strict_mode,
+                            futures_oi_mark_filter=fut_filter,
+                        )
+                        decision["selector_notes"] = [
+                            *list(decision.get("selector_notes") or []),
+                            f"Fallback sang Deterministic do AI lỗi: {exc}",
+                        ]
+                        result["decision_mode"] = "deterministic_fallback"
+                        result["ai_fallback_reason"] = str(exc)
+                        result["model"] = f"{model_label} → Deterministic Fallback"
+                        result["summary"] = (
+                            f"[Fallback Deterministic — AI lỗi: {exc}] "
+                            + deterministic_summary(symbol, decision, regime_state, market)
+                        )
+                    else:
+                        issues.append(f"AI Agent lỗi (fail-closed): {exc}")
+                        decision = decide_deterministic(
+                            proposals,
+                            regime_state,
+                            market,
+                            issues,
+                            strict_mode=strict_mode,
+                            futures_oi_mark_filter=fut_filter,
+                        )
+                        decision["decision_source"] = "ai_agent"
+                        result["decision_mode"] = "ai_agent"
+                        result["summary"] = deterministic_summary(symbol, decision, regime_state, market)
+            else:
+                method("ai", "skipped", "Không có kịch bản đạt lọc Deterministic — bỏ qua gọi AI")
                 decision = decide_deterministic(
                     proposals,
                     regime_state,
@@ -209,7 +277,60 @@ class Pipeline:
                     strict_mode=strict_mode,
                     futures_oi_mark_filter=fut_filter,
                 )
-        result["summary"] = deterministic_summary(symbol, decision, regime_state, market)
+                result["summary"] = deterministic_summary(symbol, decision, regime_state, market)
+        else:
+            method("ai", "skipped", "AI Agent đang tắt (chỉ dùng Deterministic Core)")
+            decision = decide_deterministic(
+                proposals,
+                regime_state,
+                market,
+                issues,
+                strict_mode=strict_mode,
+                futures_oi_mark_filter=fut_filter,
+            )
+            result["summary"] = deterministic_summary(symbol, decision, regime_state, market)
+
+        if decision["direction"] != "NO TRADE":
+            try:
+                if await self.market.client.clock() >= decision["expires_at"]:
+                    issues.append("Tín hiệu đã quá thời hạn hiệu lực trong khi phân tích")
+            except (DataError, KeyError, TypeError, ValueError):
+                issues.append("Không xác nhận được độ mới tại thời điểm ra quyết định")
+            if issues:
+                if result["decision_mode"] == "ai_agent":
+                    decision = {
+                        **decision,
+                        "direction": "NO TRADE",
+                        "plan_id": None,
+                        "entry": None,
+                        "stop": None,
+                        "target": None,
+                        "tp1": None,
+                        "tp2": None,
+                        "risk_reward": None,
+                        "entry_condition": None,
+                        "invalidation": None,
+                        "stop_logic": None,
+                        "target_logic": None,
+                        "risk": None,
+                        "unresolved_issues": list(issues),
+                    }
+                    result["summary"] = deterministic_summary(symbol, decision, regime_state, market)
+                else:
+                    decision = decide_deterministic(
+                        proposals,
+                        regime_state,
+                        market,
+                        issues,
+                        strict_mode=strict_mode,
+                        futures_oi_mark_filter=fut_filter,
+                    )
+                    prefix = (
+                        f"[Fallback Deterministic — AI lỗi: {result['ai_fallback_reason']}] "
+                        if result.get("ai_fallback_reason")
+                        else ""
+                    )
+                    result["summary"] = prefix + deterministic_summary(symbol, decision, regime_state, market)
 
         gate_ok = decision["direction"] != "NO TRADE"
         gate_summary = (

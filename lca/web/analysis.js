@@ -70,11 +70,22 @@ function decisionCard(result) {
   );
   if (expired) titleWrap.append(el("span", "Đã hết hạn", "badge blocked lg"));
   if (d.confidence) titleWrap.append(el("span", `Độ tin cậy: ${d.confidence}`, "badge"));
-  titleWrap.append(el("span", "Deterministic", "badge done"));
+  const modeBadge = result.decision_mode === "ai_agent"
+    ? ["AI Agent", "done"]
+    : result.decision_mode === "deterministic_fallback"
+      ? ["Fallback Deterministic", "blocked"]
+      : ["Deterministic", "done"];
+  titleWrap.append(el("span", modeBadge[0], `badge ${modeBadge[1]}`));
+  if (result.model && result.model !== "Deterministic Core") {
+    titleWrap.append(el("span", result.model, "badge"));
+  }
   if (result.regime?.regime) titleWrap.append(el("span", result.regime.regime, "badge"));
   head.append(titleWrap, el("span", time(result.snapshot?.as_of ?? result.started_at), "step-meta"));
   box.append(head);
 
+  if (result.ai_fallback_reason) {
+    box.append(el("div", `AI Agent lỗi nên đã fallback sang Deterministic: ${result.ai_fallback_reason}`, "notice-strip"));
+  }
   if (expired) {
     box.append(el("div", `Tín hiệu đã hết hiệu lực lúc ${time(d.expires_at)} — chỉ dùng để tham khảo lịch sử.`, "notice-strip"));
   }
@@ -113,7 +124,7 @@ function decisionCard(result) {
   return box;
 }
 
-const stepKindLabels = {data: "Dữ liệu", filter: "Lọc", gate: "Gate"};
+const stepKindLabels = {data: "Dữ liệu", filter: "Lọc", gate: "Gate", ai: "AI Agent"};
 const stepStatusLabels = {running: "Đang chạy…", done: "Hoàn tất", blocked: "Đứng ngoài", error: "Lỗi"};
 
 function fallbackTrace(result) {
@@ -170,6 +181,7 @@ const methodTitles = {
   regime: "Trạng thái thị trường",
   futures: "Dữ liệu Futures",
   plans: "Lập và lọc kịch bản",
+  ai: "AI Agent (Phân tích & Phản biện)",
   decision: "Quyết định cuối cùng",
 };
 const methodLabels = {
@@ -257,6 +269,12 @@ function analysisMethods(result) {
       `R/R cấu hình ≥ ${num(result.policy?.min_rr)} · ${plans.length} kịch bản sau lọc trạng thái và phong cách.`);
     if (plans.length) shortlist.append(table(["Kịch bản", "Vào", "SL", "TP", "R/R"], plans.map(([name, p]) =>
       [name, price(p.entry), price(p.stop), price(p.target), dec(p.risk_reward)])));
+    const aiOut = result.decision_mode === "ai_agent"
+      ? `${decision.ai_verdict || "—"} · ${decision.ai_thesis || "Đã hoàn tất phân tích & phản biện"}`
+      : result.ai_fallback_reason
+        ? `Fallback Deterministic: ${result.ai_fallback_reason}`
+        : (states.ai?.output || "AI Agent đang tắt hoặc chưa áp dụng.");
+    step("ai", "AI Analyst chọn kịch bản hợp lệ; AI Critic phản biện rủi ro trước khi khóa lệnh.", aiOut);
   } else {
     for (const key of Object.keys(methodTitles).slice(0, -1)) step(key, "", states[key]?.output || "");
   }
@@ -309,9 +327,43 @@ async function showMethods(symbol, id) {
   }
 }
 
+function aiCouncilCard(result) {
+  const attempts = result.attempts || [];
+  if (!attempts.length) return null;
+  const wrap = el("div", null, "pipeline");
+  attempts.forEach((item) => {
+    const a = item.analyst || {};
+    const r = item.reviewer || {};
+    const box = el("div", null, "step");
+    const head = el("div", null, "step-head");
+    const title = el("div", null, "step-title");
+    title.append(
+      el("span", `Vòng ${item.attempt}`, "step-num"),
+      el("span", a.plan_id || a.direction || "NO TRADE", `badge ${dirBadgeCls(a.direction)}`),
+      el("span", r.verdict || "—", `badge ${r.verdict === "ACCEPT" ? "done" : r.verdict === "REJECT" ? "error" : "blocked"}`),
+    );
+    head.append(title, el("span", a.confidence ? `Tin cậy: ${a.confidence}` : "", "step-meta"));
+    box.append(head);
+    box.append(definitions([
+      ["Luận điểm Analyst", a.thesis || "—"],
+      ["Phản biện Analyst", a.counter_thesis || "—"],
+      ["Bằng chứng trích dẫn", (a.supporting_evidence || []).join(", ") || "—"],
+      ["Phản biện Critic", r.counter_thesis || "—"],
+      ...((r.blocking_issues || []).length ? [["Lỗi chặn (Blocking)", r.blocking_issues.join(" · ")]] : []),
+      ...((r.non_blocking_issues || []).length ? [["Lưu ý thêm", r.non_blocking_issues.join(" · ")]] : []),
+      ...((item.gate_violations || []).length ? [["Hard Gate chặn", item.gate_violations.join(" · ")]] : []),
+    ]));
+    wrap.append(box);
+  });
+  return card(`Hội đồng AI Agent (${result.model || "AI"})`, wrap);
+}
+
 function analysisResult(result) {
   const steps = result.trace?.length ? result.trace : fallbackTrace(result);
-  const nodes = [decisionCard(result), card("Các phương pháp phân tích", analysisMethods(result))];
+  const nodes = [decisionCard(result)];
+  const aiCard = aiCouncilCard(result);
+  if (aiCard) nodes.push(aiCard);
+  nodes.push(card("Các phương pháp phân tích", analysisMethods(result)));
   const execution = executionLabel(result.execution);
   if (execution) nodes.push(card("Thực thi Bot", el("p", execution)));
   if (result.summary) {

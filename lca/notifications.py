@@ -156,6 +156,11 @@ def analysis_fingerprint(result: dict) -> tuple[str, str]:
     direction = decision.get("direction") or "NO TRADE"
     symbol = str((result or {}).get("symbol") or "").upper()
     regime = ((result or {}).get("regime") or {}).get("regime") or ""
+    is_fallback = (
+        (result or {}).get("decision_mode") == "deterministic_fallback"
+        or bool((result or {}).get("ai_fallback_reason"))
+    )
+    fallback_extra = {"ai_fallback": True} if is_fallback else {}
     if direction == "NO TRADE":
         reasons = sorted(str(r).strip() for r in (decision.get("unresolved_issues") or []) if str(r).strip())
         return (
@@ -166,6 +171,7 @@ def analysis_fingerprint(result: dict) -> tuple[str, str]:
                 "direction": "NO TRADE",
                 "regime": regime,
                 "reasons": reasons,
+                **fallback_extra,
             }),
         )
     strategy = str(decision.get("plan_id") or decision.get("trigger_kind") or "").lower()
@@ -182,6 +188,7 @@ def analysis_fingerprint(result: dict) -> tuple[str, str]:
             "stop": _norm_num(decision.get("stop")),
             "tp1": _norm_num(decision.get("tp1")),
             "tp2": _norm_num(tp2),
+            **fallback_extra,
         }),
     )
 
@@ -392,6 +399,21 @@ class Telegram:
         tp1_rr_txt = f"{tp1_rr:.2f}R" if tp1_rr is not None else "—"
         tp2_rr_txt = f"{tp2_rr:.2f}R" if isinstance(tp2_rr, (int, float)) and isfinite(tp2_rr) else "—"
 
+        rev_status = quality["review_status"]
+        if rev_status.startswith("ACCEPT"):
+            val_line = f"• Validation: ✅ {escape(rev_status)}"
+        elif rev_status.startswith("FALLBACK"):
+            val_line = f"• Validation: ⚠️ {escape(rev_status)}"
+        elif "PASSED" in rev_status:
+            val_line = "• Validation: ✅ PASSED"
+        else:
+            val_line = f"• Validation: {escape(rev_status)}"
+        ai_note_line = None
+        if decision.get("ai_thesis"):
+            ai_note_line = f"• AI Thesis: {escape(str(decision['ai_thesis'])[:220])}"
+        elif result.get("ai_fallback_reason"):
+            ai_note_line = f"• AI Fallback: {escape(str(result['ai_fallback_reason'])[:180])}"
+
         lines = [
             f"🚨 <b>{escape(symbol)} | {escape(direction)}</b> {dot}",
             f"<code>PENDING</code> · <code>{escape(regime_txt)}</code>",
@@ -410,7 +432,8 @@ class Telegram:
             "",
             "🧠 <b>QUALITY</b>",
             f"• Confidence: <code>{quality['score']}/100</code>",
-            "• Validation: ✅ PASSED",
+            val_line,
+            *([ai_note_line] if ai_note_line else []),
             "",
             f"📌 Trigger: <code>{escape(str(trigger))}</code>",
             f"❌ Cancel: <code>{escape(str(cancel))}</code>",
