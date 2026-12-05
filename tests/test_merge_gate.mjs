@@ -18,7 +18,7 @@ const checks = () => REQUIRED_CHECKS.map(([slug, name]) => (
 ));
 const review = (over = {}) => ({
   id: 1, user: { login: "coderabbitai[bot]" }, commit_id: SHA,
-  state: "COMMENTED", body: "**Actionable comments posted: 0**", ...over,
+  state: "APPROVED", body: "**Actionable comments posted: 0**", ...over,
 });
 const file = (filename, over = {}) => ({ filename, status: "modified", changes: 1, patch: "+x = 1", ...over });
 const input = (over = {}) => ({
@@ -37,6 +37,13 @@ test("without a successful CodeRabbit check on the commit it never merges", () =
   for (const conclusion of ["skipped", "neutral"]) {
     const run_ = { app: { slug: "coderabbitai" }, name: "CodeRabbit", status: "completed", conclusion };
     assert.equal(action({ checkRuns: [...others, run_] }), "blocked");
+  }
+});
+
+test("green checks still require CodeRabbit approval on the current head", () => {
+  for (const reviews of [[], [review({ commit_id: "old" })], [review({ state: "DISMISSED" })],
+    [review({ state: "COMMENTED" })], [review({ user: { login: "another-bot" } })]]) {
+    assert.equal(action({ reviews }), "waiting");
   }
 });
 

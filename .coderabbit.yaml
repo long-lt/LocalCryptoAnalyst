@@ -5,6 +5,8 @@ reviews:
   # The merge gate reads the "CodeRabbit" check run that this produces.
   review_progress: true
   fail_commit_status: true
+  auto_approvals:
+    enabled: true
   auto_review:
     enabled: true
     drafts: true

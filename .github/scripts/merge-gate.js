@@ -27,7 +27,7 @@ const REQUIRED_CHECKS = [
 const PROTECTED = [
   /^\.github\//,
   /^\.coderabbit\.ya?ml$/,
-  /^lca\/(execution|trader|risk|config|store|api)\.py$/,
+  /^lca\/(execution|trader|risk|config|store|api|monitor|binance|user_stream)\.py$/,
   /^pyproject\.toml$/,
 ];
 
@@ -79,6 +79,11 @@ function evaluate({ pr, repoFullName, defaultBranch, files, checkRuns, reviews, 
     if (runs.length === 0 || runs.some((r) => r.status !== "completed")) waiting.push(`Chờ check \`${name}\``);
     else if (runs.some((r) => r.conclusion !== "success")) blocked.push(`Check \`${name}\` không đạt`);
   }
+
+  const currentReview = reviews
+    .filter((r) => r.user?.login === REVIEWER_LOGIN && r.commit_id === pr.head.sha)
+    .sort((a, b) => b.id - a.id)[0];
+  if (currentReview?.state !== "APPROVED") waiting.push("Chờ CodeRabbit approve đúng commit hiện tại");
 
   const bodyFindings = reviews.some(
     (r) => r.user?.login === REVIEWER_LOGIN && r.commit_id === pr.head.sha && BODY_FINDINGS.test(r.body || ""),
