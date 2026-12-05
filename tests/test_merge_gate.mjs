@@ -16,14 +16,14 @@ const pr = (over = {}) => ({
 const checks = () => REQUIRED_CHECKS.map(([slug, name]) => (
   { app: { slug }, name, status: "completed", conclusion: "success" }
 ));
-const copilot = (over = {}) => ({
-  id: 1, user: { login: "copilot-pull-request-reviewer[bot]" }, commit_id: SHA,
-  state: "COMMENTED", body: "Reviewed 1 file.", ...over,
+const review = (over = {}) => ({
+  id: 1, user: { login: "coderabbitai[bot]" }, commit_id: SHA,
+  state: "COMMENTED", body: "**Actionable comments posted: 0**", ...over,
 });
 const file = (filename, over = {}) => ({ filename, status: "modified", changes: 1, patch: "+x = 1", ...over });
 const input = (over = {}) => ({
   pr: pr(), repoFullName: REPO, defaultBranch: "main", files: [file("lca/market.py")],
-  checkRuns: checks(), reviews: [copilot()], copilotComments: 0, unresolvedThreads: 0, ...over,
+  checkRuns: checks(), reviews: [review()], reviewerComments: 0, unresolvedThreads: 0, ...over,
 });
 const action = (over) => evaluate(input(over)).action;
 
@@ -31,9 +31,13 @@ test("merges only when every signal is present and green", () => {
   assert.equal(action(), "merge");
 });
 
-test("no Copilot review, or one for an older commit, never merges", () => {
-  assert.equal(action({ reviews: [] }), "waiting");
-  assert.equal(action({ reviews: [copilot({ commit_id: "b".repeat(40) })] }), "waiting");
+test("without a successful CodeRabbit check on the commit it never merges", () => {
+  const others = checks().filter((r) => r.name !== "CodeRabbit");
+  assert.equal(action({ checkRuns: others }), "waiting");
+  for (const conclusion of ["skipped", "neutral"]) {
+    const run_ = { app: { slug: "coderabbitai" }, name: "CodeRabbit", status: "completed", conclusion };
+    assert.equal(action({ checkRuns: [...others, run_] }), "blocked");
+  }
 });
 
 test("a missing or unfinished check waits, a non-success check blocks", () => {
@@ -55,17 +59,17 @@ test("a same-named check from another app does not count", () => {
   assert.equal(action({ checkRuns: runs }), "waiting");
 });
 
-test("Copilot findings, errors, open threads and requested changes block", () => {
-  assert.equal(action({ copilotComments: 1 }), "blocked");
+test("CodeRabbit findings, open threads and requested changes block", () => {
+  assert.equal(action({ reviewerComments: 1 }), "blocked");
   assert.equal(action({ unresolvedThreads: 1 }), "blocked");
-  assert.equal(action({ reviews: [copilot({ body: "Copilot was unable to review this PR." })] }), "blocked");
-  const human = { id: 2, user: { login: "dev" }, state: "CHANGES_REQUESTED" };
-  assert.equal(action({ reviews: [copilot(), human] }), "blocked");
+  assert.equal(action({ reviews: [review({ body: "**Actionable comments posted: 2**" })] }), "blocked");
+  assert.equal(action({ reviews: [review({ body: "⚠️ Outside diff range comments (1)" })] }), "blocked");
+  assert.equal(action({ reviews: [review({ state: "CHANGES_REQUESTED" })] }), "blocked");
 });
 
 test("money-handling code and CI config are left to a person", () => {
   for (const name of ["lca/execution.py", "lca/trader.py", "lca/risk.py", "lca/config.py",
-    "lca/store.py", "lca/api.py", "pyproject.toml", ".github/workflows/ci.yml"]) {
+    "lca/store.py", "lca/api.py", ".coderabbit.yaml", "pyproject.toml", ".github/workflows/ci.yml"]) {
     assert.equal(action({ files: [file(name)] }), "manual", name);
   }
   const renamed = file("lca/old_risk.py", { status: "renamed", previous_filename: "lca/risk.py" });
@@ -93,7 +97,7 @@ test("drafts, forks, other base branches and labelled PRs are skipped", () => {
   }
 });
 
-async function runWith(reviews) {
+async function runWith(checkRuns) {
   const merged = [];
   const comments = [];
   const errors = [];
@@ -102,11 +106,11 @@ async function runWith(reviews) {
       list: () => [{ number: 5 }],
       get: async () => ({ data: pr() }),
       listFiles: () => [file("lca/market.py")],
-      listReviews: () => reviews,
+      listReviews: () => [review()],
       listReviewComments: () => [],
       merge: async (a) => merged.push(a),
     },
-    checks: { listForRef: () => checks() },
+    checks: { listForRef: () => checkRuns },
     issues: {
       // A marker planted by another user must not be reused.
       listComments: () => [{ id: 1, user: { login: "dev" }, body: MARKER }],
@@ -125,12 +129,12 @@ async function runWith(reviews) {
 }
 
 test("run() merges the reviewed commit, and does nothing without a review", async () => {
-  const ok = await runWith([copilot()]);
+  const ok = await runWith(checks());
   assert.equal(ok.merged[0].sha, SHA);
   assert.equal(ok.comments.length, 1);
-  const none = await runWith([]);
+  const none = await runWith(checks().filter((r) => r.name !== "CodeRabbit"));
   assert.equal(none.merged.length, 0);
-  assert.match(none.comments[0].body, /Chưa có Copilot review/);
+  assert.match(none.comments[0].body, /Chờ check `CodeRabbit`/);
 });
 
 test("the privileged workflow cannot be changed by a PR", () => {

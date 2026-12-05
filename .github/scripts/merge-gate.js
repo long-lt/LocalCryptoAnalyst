@@ -5,8 +5,9 @@
 
 const MARKER = "<!-- merge-gate -->";
 const BOT_LOGIN = "github-actions[bot]";
-const COPILOT_LOGINS = new Set(["copilot-pull-request-reviewer[bot]", "copilot-pull-request-reviewer"]);
-const REVIEW_ERROR = /unable to review|could not review|failed to review|wasn't able to review|exceeded.*limit|too large to review|quota/i;
+const REVIEWER_LOGIN = "coderabbitai[bot]";
+// Findings CodeRabbit reports in the review body instead of as a thread.
+const BODY_FINDINGS = /Actionable comments posted:\**\s*[1-9]|Outside diff range comments/i;
 
 const REQUIRED_CHECKS = [
   ["github-actions", "test (ubuntu-latest, 3.12)"],
@@ -17,11 +18,15 @@ const REQUIRED_CHECKS = [
   ["github-actions", "dependency-review"],
   // The alert result. The analyze jobs above succeed even when alerts are found.
   ["github-advanced-security", "CodeQL"],
+  // The AI review. Skipped or rate-limited reviews are not "success".
+  // Needs `reviews.review_progress: true` in .coderabbit.yaml.
+  ["coderabbitai", "CodeRabbit"],
 ];
 
 // A PR touching any of these is merged by a person.
 const PROTECTED = [
   /^\.github\//,
+  /^\.coderabbit\.ya?ml$/,
   /^lca\/(execution|trader|risk|config|store|api)\.py$/,
   /^pyproject\.toml$/,
 ];
@@ -60,7 +65,7 @@ function auditFiles(files) {
   return [...new Set(findings)];
 }
 
-function evaluate({ pr, repoFullName, defaultBranch, files, checkRuns, reviews, copilotComments, unresolvedThreads }) {
+function evaluate({ pr, repoFullName, defaultBranch, files, checkRuns, reviews, reviewerComments, unresolvedThreads }) {
   if (pr.state !== "open" || pr.draft || pr.head?.repo?.full_name !== repoFullName) return { action: "skip" };
   if (pr.base.ref !== defaultBranch) return { action: "skip" };
   if (pr.labels.some((l) => l.name.toLowerCase() === "no-auto-merge")) return { action: "skip" };
@@ -75,17 +80,10 @@ function evaluate({ pr, repoFullName, defaultBranch, files, checkRuns, reviews, 
     else if (runs.some((r) => r.conclusion !== "success")) blocked.push(`Check \`${name}\` không đạt`);
   }
 
-  const copilot = reviews
-    .filter((r) => COPILOT_LOGINS.has(r.user?.login) && r.commit_id === pr.head.sha)
-    .sort((a, b) => a.id - b.id)
-    .at(-1);
-  if (!copilot) {
-    waiting.push("Chưa có Copilot review cho commit này");
-  } else if (!["COMMENTED", "APPROVED"].includes(copilot.state) || REVIEW_ERROR.test(copilot.body || "")) {
-    blocked.push("Copilot không hoàn tất review hoặc yêu cầu sửa");
-  } else if (copilotComments > 0) {
-    blocked.push(`Copilot có ${copilotComments} comment trên commit này`);
-  }
+  const bodyFindings = reviews.some(
+    (r) => r.user?.login === REVIEWER_LOGIN && r.commit_id === pr.head.sha && BODY_FINDINGS.test(r.body || ""),
+  );
+  if (bodyFindings || reviewerComments > 0) blocked.push("CodeRabbit có nhận xét trên commit này");
   if (unresolvedThreads > 0) blocked.push(`Còn ${unresolvedThreads} review thread chưa resolve`);
 
   // Latest approve / request-changes verdict of each person.
@@ -117,7 +115,7 @@ function commentBody(sha, { action, reasons }) {
     merge: "✅ Đạt mọi điều kiện, đang squash-merge.",
     blocked: "❌ Bị chặn.",
     waiting: "⏳ Đang chờ.",
-    manual: "👤 Check và Copilot đã đạt. PR này cần người review và tự bấm merge.",
+    manual: "👤 Check và CodeRabbit đã đạt. PR này cần người review và tự bấm merge.",
   }[action];
   return [MARKER, `**Merge Gate** · commit \`${sha.slice(0, 7)}\``, title, ...reasons.map((r) => `- ${r}`)].join("\n");
 }
@@ -152,12 +150,12 @@ async function gatePullRequest({ github, context, core, number }) {
     owner, repo, ref: pr.head.sha, per_page: 100,
   });
   const comments = await github.paginate(github.rest.pulls.listReviewComments, params);
-  const copilotComments = comments.filter(
-    (c) => /^copilot/i.test(c.user?.login || "") && c.original_commit_id === pr.head.sha && !c.in_reply_to_id,
+  const reviewerComments = comments.filter(
+    (c) => c.user?.login === REVIEWER_LOGIN && c.original_commit_id === pr.head.sha && !c.in_reply_to_id,
   ).length;
   const unresolvedThreads = await countUnresolvedThreads(github, owner, repo, number);
 
-  const decision = evaluate({ ...base, files, checkRuns, reviews, copilotComments, unresolvedThreads });
+  const decision = evaluate({ ...base, files, checkRuns, reviews, reviewerComments, unresolvedThreads });
   core.info(`PR #${number}: ${decision.action} ${decision.reasons.join("; ")}`);
 
   const body = commentBody(pr.head.sha, decision);
