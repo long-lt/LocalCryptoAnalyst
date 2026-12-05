@@ -392,6 +392,21 @@ class Telegram:
         tp1_rr_txt = f"{tp1_rr:.2f}R" if tp1_rr is not None else "—"
         tp2_rr_txt = f"{tp2_rr:.2f}R" if isinstance(tp2_rr, (int, float)) and isfinite(tp2_rr) else "—"
 
+        rev_status = quality["review_status"]
+        if rev_status.startswith("ACCEPT"):
+            val_line = f"• Validation: ✅ {escape(rev_status)}"
+        elif rev_status.startswith("FALLBACK"):
+            val_line = f"• Validation: ⚠️ {escape(rev_status)}"
+        elif "PASSED" in rev_status:
+            val_line = "• Validation: ✅ PASSED"
+        else:
+            val_line = f"• Validation: {escape(rev_status)}"
+        ai_note_line = None
+        if decision.get("ai_thesis"):
+            ai_note_line = f"• AI Thesis: {escape(str(decision['ai_thesis'])[:220])}"
+        elif result.get("ai_fallback_reason"):
+            ai_note_line = f"• AI Fallback: {escape(str(result['ai_fallback_reason'])[:180])}"
+
         lines = [
             f"🚨 <b>{escape(symbol)} | {escape(direction)}</b> {dot}",
             f"<code>PENDING</code> · <code>{escape(regime_txt)}</code>",
@@ -410,7 +425,8 @@ class Telegram:
             "",
             "🧠 <b>QUALITY</b>",
             f"• Confidence: <code>{quality['score']}/100</code>",
-            "• Validation: ✅ PASSED",
+            val_line,
+            *([ai_note_line] if ai_note_line else []),
             "",
             f"📌 Trigger: <code>{escape(str(trigger))}</code>",
             f"❌ Cancel: <code>{escape(str(cancel))}</code>",

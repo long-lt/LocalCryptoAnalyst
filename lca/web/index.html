@@ -405,12 +405,29 @@
           <label>R/R tối thiểu<input name="min_rr" type="number" min="1" max="10" step="0.1" required></label>
           <label>Trượt giá Paper (bps)<input name="paper_slippage_bps" type="number" min="0" max="50" step="0.5" required></label>
           <label>Chu kỳ quét (giây)<input name="monitor_interval_seconds" type="number" min="30" max="3600" step="10" required></label>
+          <label>AI Agent Provider
+            <select name="ai_provider">
+              <option value="off">Tắt · Chỉ Deterministic Core</option>
+              <option value="ollama">Ollama Local (miễn phí trên máy)</option>
+              <option value="openai">OpenAI-Compatible API</option>
+              <option value="gemini">Google Gemini API</option>
+            </select>
+          </label>
+          <label>Ollama Model<input name="ollama_model" placeholder="qwen3.5:4b" maxlength="120" required></label>
+          <label>Ollama URL<input name="ollama_url" placeholder="http://127.0.0.1:11434" required></label>
+          <label>OpenAI Model<input name="openai_model" placeholder="gpt-4o-mini" maxlength="120" required></label>
+          <label>OpenAI Base URL<input name="openai_base_url" placeholder="https://api.openai.com/v1" required></label>
+          <label>Gemini Model<input name="gemini_model" placeholder="gemini-2.5-flash" maxlength="120" required></label>
+          <label>AI Timeout (giây)<input name="ai_timeout" type="number" min="5" max="300" step="5" required></label>
+          <label>Số vòng phản biện AI<input name="ai_max_revisions" type="number" min="0" max="2" step="1" required></label>
           <div></div>
           <div class="form-actions span-all">
             <label class="check"><input type="checkbox" name="deterministic_strict"> Lọc chặt Deterministic (chặn RANGE/Breakout, thuận 4H)</label>
             <label class="check"><input type="checkbox" name="futures_oi_mark_filter"> Lọc Futures chặt (OI 15m tăng &amp; Mark basis cùng chiều)</label>
             <label class="check"><input type="checkbox" name="auto_manage_open_positions"> Tự quản lý lệnh mở theo phân tích mới (đảo chiều 15m / DISLOCATED)</label>
             <label class="check"><input type="checkbox" name="telegram_notify_no_trade"> Gửi NO TRADE qua Telegram</label>
+            <label class="check"><input type="checkbox" name="ollama_think"> Bật chế độ Think trên Ollama</label>
+            <label class="check"><input type="checkbox" name="ai_fallback_to_deterministic"> Fallback sang Deterministic nếu AI lỗi / timeout</label>
             <button type="submit">Lưu cài đặt</button>
           </div>
         </form>
@@ -421,10 +438,11 @@
           <div>
             <h2>Trạng thái kết nối &amp; Thực thi</h2>
             <p id="telegram-config" class="sub-line"></p>
+            <p id="ai-config" class="sub-line"></p>
           </div>
           <button id="connection-check" class="secondary">Kiểm tra lại</button>
         </div>
-        <div id="connection-cards" class="conn-grid conn-grid-3"></div>
+        <div id="connection-cards" class="conn-grid"></div>
         <details id="connection-raw-wrap">
           <summary>Xem JSON chi tiết</summary>
           <pre id="connection-details"></pre>
