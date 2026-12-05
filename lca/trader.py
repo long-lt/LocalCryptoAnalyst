@@ -1,5 +1,6 @@
 import asyncio
 from collections import deque
+import inspect
 from math import isclose, isfinite
 import time
 from typing import Literal
@@ -63,6 +64,7 @@ class Trader:
         self._exchange_stream_required = False
         self._exchange_stream_connected = True
         self._exchange_reconcile_requested = asyncio.Event()
+        self._exchange_reconcile_seq = 0
         self._exchange_events = deque(maxlen=128)
         self._exec_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
@@ -75,6 +77,7 @@ class Trader:
 
     def request_exchange_reconcile(self):
         """Block entries until private exchange state has been checked again via REST."""
+        self._exchange_reconcile_seq += 1
         if self.broker.mode != "paper":
             self._exchange_entries_blocked = True
         self._exchange_reconcile_requested.set()
@@ -312,12 +315,14 @@ class Trader:
     async def reconcile_exchange(self, settings=None):
         async with self._exec_lock:
             is_exchange = self.broker.mode != "paper"
+            started_seq = self._exchange_reconcile_seq
             try:
                 open_positions = self.store.list_positions(status="OPEN")
                 # Book real TP1 executions before comparing local and exchange position quantities.
                 if is_exchange:
                     for raw in open_positions:
-                        await self._book_filled_tp1(raw, settings=settings)
+                        if raw.get("execution_mode", self.broker.mode) == self.broker.mode:
+                            await self._book_filled_tp1(raw, settings=settings)
                     open_positions = self.store.list_positions(status="OPEN")
                 report = await self.broker.reconcile(
                     open_positions,
@@ -334,7 +339,8 @@ class Trader:
                     report.get("entries_blocked") or not report.get("synced", False)
                 )
                 stream_blocked = self._exchange_stream_required and not self._exchange_stream_connected
-                self._exchange_entries_blocked = venue_blocked or stream_blocked
+                newer_event_pending = self._exchange_reconcile_seq != started_seq
+                self._exchange_entries_blocked = venue_blocked or stream_blocked or newer_event_pending
                 if self._exchange_entries_blocked:
                     for issue in report.get("issues") or ():
                         self._report_once(("exchange", issue), "SYSTEM", str(issue))
@@ -540,6 +546,18 @@ class Trader:
                 raise EntryBlocked("Số dư khả dụng trên sàn không hợp lệ")
             # The local wallet stays an upper limit; the exchange can only make sizing smaller.
             account = {**account, "cash": min(account["cash"], available)}
+            if self.binance is not None:
+                opened_at = await self.binance.clock()
+                expiry = decision.get("expires_at")
+                if isinstance(expiry, int) and opened_at >= expiry:
+                    raise EntryBlocked("Tín hiệu đã hết hạn", terminal=True)
+                if opened_at - mark_event_at > STALE_MS:
+                    raise EntryBlocked("Mark price live của tín hiệu đã cũ sau khi kiểm tra số dư")
+            if self._exchange_entries_blocked:
+                raise EntryBlocked(
+                    "Đang khóa lệnh vào mới vì phát sinh sự kiện Binance chưa được đối soát sạch",
+                    terminal=False,
+                )
         if account["cash"] <= 0:
             raise ValueError("Vốn khả dụng không đủ để mở lệnh mới")
 
@@ -585,6 +603,11 @@ class Trader:
             return None
         live = self.broker.mode != "paper"
         if live:
+            if self._exchange_entries_blocked:
+                raise EntryBlocked(
+                    "Đang khóa lệnh vào mới vì trạng thái Binance chưa được đối soát sạch",
+                    terminal=False,
+                )
             if not getattr(self.broker, "entries_enabled", True):
                 raise EntryBlocked(f"Lệnh vào mới ở chế độ {self.broker.mode} đang bị chặn", terminal=True)
             if not self.store.reserve_intent(
@@ -594,19 +617,43 @@ class Trader:
                     raise ValueError(f"Tín hiệu đã gửi lệnh, hoặc {symbol} còn lệnh vào chưa đối soát")
                 return None
 
+        def _assert_pre_send_gate():
+            if self._exchange_entries_blocked:
+                raise EntryBlocked(
+                    "Đang khóa lệnh vào mới vì phát sinh sự kiện Binance trước khi gửi MARKET",
+                    terminal=False,
+                )
+
+        open_kwargs = {
+            "mark_price": entry,
+            "quantity": quantity,
+            "leverage": leverage,
+            "stop": stop,
+            "target": target,
+            "tp1": pos_tp1,
+            "fee_bps": account["fee_bps"],
+            "client_id": analysis_id,
+        }
+        if live:
+            try:
+                sig = inspect.signature(self.broker.open_position)
+                if "before_entry" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    open_kwargs["before_entry"] = _assert_pre_send_gate
+            except (TypeError, ValueError):
+                pass
+
         try:
             exec_res = await self.broker.open_position(
                 symbol,
                 direction,
-                mark_price=entry,
-                quantity=quantity,
-                leverage=leverage,
-                stop=stop,
-                target=target,
-                tp1=pos_tp1,
-                fee_bps=account["fee_bps"],
-                client_id=analysis_id,
+                **open_kwargs,
             )
+        except EntryBlocked:
+            if live:
+                self.store.release_intent(analysis_id)
+            raise
         except ExecutionUnknown as exc:
             # Keep the intent pending: the watcher reconciles it and never re-sends it.
             self.store.add_log(symbol, "RISK", f"Lệnh {direction} chưa rõ kết quả, chờ đối soát: {exc}", level="ERROR")

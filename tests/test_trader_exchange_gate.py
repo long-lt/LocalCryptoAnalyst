@@ -47,3 +47,22 @@ def test_trader_locks_entries_on_exchange_mismatch_and_unlocks_only_after_clean_
         assert await trader.consume_exchange_reconcile_request() is False
 
     asyncio.run(run())
+
+
+def test_reconcile_keeps_lock_if_stream_event_arrives_mid_reconcile(tmp_path):
+    store = Store(tmp_path / "mid_reconcile.db")
+    broker = _Broker()
+    broker.report = {"synced": True, "entries_blocked": False, "issues": [], "exchange_closed": []}
+    trader = Trader(None, store, live_quotes=_Quotes(), broker=broker)
+
+    async def slow_reconcile(open_positions, *, fee_bps=5.0):
+        await trader.handle_exchange_event({"e": "ACCOUNT_UPDATE", "o": {"s": "BTCUSDT"}})
+        return broker.report
+
+    broker.reconcile = slow_reconcile
+
+    async def run():
+        await trader.reconcile_exchange()
+        assert trader._exchange_entries_blocked is True
+
+    asyncio.run(run())
