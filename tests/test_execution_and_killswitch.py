@@ -141,6 +141,10 @@ def test_binance_futures_broker_lifecycle_and_sl_failsafe():
                 return httpx.Response(200, json={"algoId": int(params["algoId"])})
             if path == "/fapi/v1/order" and request.method == "DELETE":
                 return httpx.Response(200, json={"orderId": int(params["orderId"])})
+            if path == "/fapi/v1/order" and request.method == "GET":
+                return httpx.Response(400, json={"code": -2013, "msg": "Order does not exist."})
+            if path in ("/fapi/v1/openAlgoOrders", "/fapi/v1/openOrders"):
+                return httpx.Response(200, json=[])
             if path == "/fapi/v2/positionRisk":
                 return httpx.Response(200, json=[{"symbol": "BTCUSDT", "positionAmt": "0.0", "entryPrice": "50000"}])
             if path == "/fapi/v2/balance":
@@ -179,8 +183,13 @@ def test_binance_futures_broker_lifecycle_and_sl_failsafe():
             assert moved["sl_order_id"] == "algo:1005"
             assert any(m == "DELETE" and p == "/fapi/v1/algoOrder" and q.get("algoId") == "1002" for m, p, q in calls)
 
-            rec = await broker.reconcile([{"id": "p1", "symbol": "BTCUSDT", "entry": 50000.0}])
-            assert rec["exchange_closed"] == [{"pos_id": "p1", "symbol": "BTCUSDT", "exit_price": 51500.0}]
+            rec = await broker.reconcile([{
+                "id": "p1", "symbol": "BTCUSDT", "direction": "LONG", "quantity": 0.01, "entry": 50000.0,
+            }])
+            # A latest trade that cannot be tied to this position must never become its exit.
+            assert rec["exchange_closed"] == []
+            assert rec["unverified_closes"][0]["pos_id"] == "p1"
+            assert rec["entries_blocked"] is True
             assert rec["balance"]["wallet"] == 1020.0
 
         # 3. Fail-safe: if STOP_MARKET fails, emergency reduceOnly MARKET close executes immediately
