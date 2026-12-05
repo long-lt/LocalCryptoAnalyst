@@ -1,0 +1,83 @@
+name: Copilot Auto Review & Merge
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to evaluate manually"
+        required: false
+        type: string
+
+permissions: {}
+
+jobs:
+  request-copilot-review:
+    if: >-
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Request Copilot PR review
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pull_number = context.payload.pull_request.number;
+            try {
+              await github.rest.pulls.requestReviewers({
+                owner,
+                repo,
+                pull_number,
+                reviewers: ["copilot-pull-request-reviewer[bot]"],
+              });
+              core.info(`Đã gửi yêu cầu Copilot review cho PR #${pull_number}.`);
+            } catch (err) {
+              core.info(
+                `Không cần/không thể gửi thêm request review từ token (ruleset có thể đã tự gắn Copilot): ${err.message}`,
+              );
+            }
+
+  copilot-merge-gate:
+    if: >-
+      (github.event_name == 'pull_request_review' && (github.event.review.user.login == 'copilot-pull-request-reviewer[bot]' || github.event.review.user.login == 'copilot-pull-request-reviewer')) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      actions: read
+    concurrency:
+      group: copilot-merge-gate-${{ github.event.pull_request.number || github.event.workflow_run.head_sha || inputs.pr_number || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout trusted default branch script
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Evaluate Copilot review and auto-merge if OK
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const path = require("node:path");
+            const { runCopilotMergeGate } = require(
+              path.resolve(process.env.GITHUB_WORKSPACE, ".github/scripts/copilot-merge-gate.js"),
+            );
+            await runCopilotMergeGate({
+              github,
+              context,
+              core,
+              prNumberOverride: "${{ inputs.pr_number }}",
+            });
