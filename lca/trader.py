@@ -528,6 +528,15 @@ class Trader:
         account = self.store.trader_account()
         if account.get("kill_switch"):
             raise EntryBlocked("Kill Switch đang kích hoạt", terminal=True)
+        read_balance = getattr(self.broker, "available_balance", None)
+        if (self.broker.mode != "paper" and read_balance is not None
+                and getattr(self.broker, "entries_enabled", True)):
+            try:
+                available = await read_balance()
+            except DataError as exc:
+                raise EntryBlocked(f"Không đọc được số dư sàn: {exc}") from exc
+            # The local wallet stays an upper limit; the exchange can only make sizing smaller.
+            account = {**account, "cash": min(account["cash"], available)}
         if account["cash"] <= 0:
             raise ValueError("Vốn khả dụng không đủ để mở lệnh mới")
 
