@@ -1032,6 +1032,17 @@ class BinanceFuturesBroker:
             )
         return {**confirmed, "warnings": cleanup_warnings}
 
+    async def available_balance(self) -> float:
+        """USDT the exchange will currently accept as margin. Raises rather than guessing."""
+        self._assert_armed()
+        rows = await self.binance.signed("GET", "/fapi/v2/balance")
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get("asset") == "USDT":
+                value = _d(row.get("availableBalance"), "-1")
+                if value.is_finite() and value >= 0:
+                    return float(value)
+        raise ExecutionError("Binance không trả số dư USDT khả dụng")
+
     async def reconcile(self, open_positions: list[dict], *, fee_bps: float = 5.0) -> dict:
         """Reconcile local positions, closing fills and native Binance protection."""
         self._assert_armed()
