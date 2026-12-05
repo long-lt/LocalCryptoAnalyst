@@ -508,7 +508,8 @@ class Telegram:
             f"• Closed: <code>{_fmt_qty(closed_qty)} {escape(base)}</code> @ <code>{_fmt_price(tp1_price)}</code>",
             f"• Remaining: <code>{_fmt_qty(pos['quantity'])} {escape(base)}</code>",
             f"• TP1 Net PnL: <code>{_fmt_money_unit(tp1_realized_pnl, signed=True)}</code>",
-            f"• SL Updated: <code>{_fmt_price(old_stop)}</code> → <code>{_fmt_price(new_stop)}</code> (Breakeven)",
+            f"• SL Updated: <code>{_fmt_price(old_stop)}</code> → <code>{_fmt_price(new_stop)}</code> "
+            + ("(Breakeven)" if new_stop != old_stop else "(chưa dời)"),
             f"• Next Target (TP2): <code>{_fmt_price(pos['target'])}</code>",
             "",
             f"🔗 Signal ID: <code>{escape(str(pos['analysis_id']))}</code>",

@@ -32,6 +32,7 @@ class Settings(BaseModel):
     watchlist_symbols: str = ",".join(ANALYSIS_SYMBOLS)
     execution_mode: Literal["paper", "testnet", "live"] = "paper"
     live_trading_armed: bool = False
+    allow_testnet_entries: bool = False
     binance_api_key: str = Field(default="", repr=False)
     binance_api_secret: str = Field(default="", repr=False)
     binance_testnet_api_key: str = Field(default="", repr=False)

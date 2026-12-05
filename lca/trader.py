@@ -1,5 +1,5 @@
 import asyncio
-from math import isfinite
+from math import isclose, isfinite
 import time
 from typing import Literal
 
@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .binance import ANALYSIS_SYMBOLS, INTERVALS, DataError
 from .decision import MIN_AUTO_TRADE_RR, checked_fill_rr, evaluate_confirmation_candle, signal_quality
-from .execution import ExecutionError, PaperBroker
+from .execution import ExecutionError, ExecutionUnknown, PaperBroker, entry_client_id
 from .indicators import normalize
 from .live import STALE_MS
 from .risk import evaluate_circuit_breaker, evaluate_trade_intent
@@ -15,6 +15,7 @@ from .risk import evaluate_circuit_breaker, evaluate_trade_intent
 ENTRY_INTERVAL_MS = INTERVALS["15m"]
 DISLOCATED_MAX_AGE_MS = 2 * ENTRY_INTERVAL_MS
 TP1_CLOSE_RATIO = 0.5
+EXCHANGE_RECHECK_SECONDS = 5.0
 RISK_PROFILES = {
     "safe": {"label": "An toàn", "max_risk_pct": 0.75, "max_leverage": 2.0, "scale": 0.75},
     "balanced": {"label": "Cân bằng", "max_risk_pct": 1.5, "max_leverage": 3.0, "scale": 1.0},
@@ -55,6 +56,8 @@ class Trader:
         self.broker = broker if broker is not None else PaperBroker(binance, slippage_bps=0.0)
         self._entry_checks = {}
         self._exit_checks = {}
+        self._exchange_checks = {}
+        self._reported_errors = {}
         self._exec_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
         self._cached_state = None
@@ -108,21 +111,35 @@ class Trader:
         async with self._exec_lock:
             account = self.store.set_kill_switch(active, reason=reason if active else None)
             closed_events = []
+            failures = {}
             if active and close_positions:
-                open_positions = self.store.list_positions(status="OPEN")
-                for pos in open_positions:
-                    try:
-                        mark = await self.mark_price(pos["symbol"])
-                    except DataError:
-                        mark = float(pos["entry"])
-                    closed = await self._close_position(
-                        pos["id"],
-                        mark,
-                        "KILL_SWITCH",
-                        settings=settings,
-                        trigger_note=reason,
+                try:
+                    await self._resolve_pending_intents(force=True)
+                except Exception as exc:
+                    self.store.add_log("SYSTEM", "RISK", f"Kill Switch: đối soát lệnh chờ lỗi: {exc}", level="ERROR")
+                remaining = self.store.list_positions(status="OPEN")
+                for _attempt in range(2):
+                    failed = []
+                    for pos in remaining:
+                        try:
+                            try:
+                                mark = await self.mark_price(pos["symbol"])
+                            except DataError:
+                                mark = float(pos["entry"])
+                            closed_events.append(await self._close_position(
+                                pos["id"], mark, "KILL_SWITCH", settings=settings, trigger_note=reason,
+                            ))
+                            failures.pop(pos["symbol"], None)
+                        except Exception as exc:
+                            failures[pos["symbol"]] = str(exc)
+                            failed.append(pos)
+                    remaining = failed
+                for intent in self.store.pending_intents():
+                    failures.setdefault(intent["symbol"], "lệnh vào chưa đối soát được với sàn")
+                for symbol, error in failures.items():
+                    self.store.add_log(
+                        symbol, "RISK", f"NGUY HIỂM: Kill Switch chưa đóng được {symbol}: {error}", level="ERROR",
                     )
-                    closed_events.append(closed)
             self.invalidate_cache()
             self.store.add_log(
                 "SYSTEM",
@@ -139,11 +156,89 @@ class Trader:
                     f"📝 Lý do: <code>{reason}</code>\n"
                     f"🔒 Auto trade: <code>{'TẮT' if not account['auto_trade'] else 'BẬT'}</code>\n"
                     f"📉 Vị thế đã đóng khẩn: <code>{len(closed_events)}</code>"
+                    + (f"\n⚠️ CHƯA ĐÓNG ĐƯỢC: <code>{', '.join(failures)}</code>" if failures else "") +
                     f"</blockquote>"
                 )
                 await self.telegram.publish(settings, "TRADER", f"killswitch-{int(time.time())}", msg, parse_mode="HTML", channel="trader")
             open_positions = await self.value_open_positions()
-            return await self._build_state(open_positions, closed_now=closed_events)
+            state = await self._build_state(open_positions, closed_now=closed_events)
+            return {**state, "kill_switch_failures": failures}
+
+    def _due(self, key) -> bool:
+        """Rate-limit repeated exchange queries made from the one-second watcher."""
+        now = time.monotonic()
+        if now - self._exchange_checks.get(key, float("-inf")) < EXCHANGE_RECHECK_SECONDS:
+            return False
+        self._exchange_checks[key] = now
+        return True
+
+    def _report_once(self, key, symbol, message):
+        if self._reported_errors.get(key) != message:
+            self._reported_errors[key] = message
+            self.store.add_log(symbol, "RISK", message, level="ERROR")
+
+    async def _resolve_pending_intents(self, *, force=False):
+        recover = getattr(self.broker, "recover_entry", None)
+        if self.broker.mode == "paper" or recover is None:
+            return
+        for intent in self.store.pending_intents():
+            analysis_id, symbol = intent["analysis_id"], intent["symbol"]
+            due = self._due(("intent", analysis_id))
+            if not (force or due):
+                continue
+            if any(p["analysis_id"] == analysis_id for p in self.store.list_positions(status="OPEN")):
+                self.store.finish_intent(analysis_id, "DONE")
+                continue
+            try:
+                outcome = await recover(intent, now_ms=time.time_ns() // 1_000_000)
+            except DataError as exc:
+                self._report_once(("intent", analysis_id), symbol, f"Chưa đối soát được lệnh vào {symbol}: {exc}")
+                continue
+            if outcome in ("empty", "flat", "flattened"):
+                self.store.finish_intent(analysis_id, "ABORTED", outcome)
+                self.store.add_log(symbol, "RISK", f"Đối soát lệnh vào {symbol} không có vị thế local: {outcome}", level="WARN")
+            elif outcome == "manual":
+                self._report_once(
+                    ("intent", analysis_id), symbol,
+                    f"NGUY HIỂM: vị thế {symbol} trên sàn không khớp lệnh vào của bot; cần kiểm tra thủ công. "
+                    "Lệnh mới cho mã này đang bị chặn.",
+                )
+
+    async def _book_filled_tp1(self, pos, settings=None):
+        """Before touching an exit, record a TP1 that the exchange may already have filled."""
+        if (self.broker.mode == "paper" or pos.get("tp1") is None or pos.get("tp1_hit")
+                or not pos.get("tp1_order_id")):
+            return pos
+        return await self._handle_tp1_hit(pos, settings=settings, move_stop=False) or pos
+
+    async def _retry_breakeven(self, pos, mark, settings=None):
+        """After TP1, finish a stop move that failed. Returns (position, closed)."""
+        if (self.broker.mode == "paper" or not pos.get("tp1_hit") or pos.get("initial_stop") is None
+                or not isclose(float(pos["stop"]), float(pos["initial_stop"]))
+                or not self._due(("stop", pos["id"]))):
+            return pos, None
+        sign = 1 if pos["direction"] == "LONG" else -1
+        entry = float(pos["entry"])
+        if sign * (mark - entry) <= 0:
+            # A breakeven stop would already have triggered, so exit the remainder now.
+            return pos, await self._close_position(
+                pos["id"], mark, "SL", settings=settings,
+                trigger_note="Giá đã về điểm vào khi SL hòa vốn chưa đặt được",
+            )
+        try:
+            moved = await self.broker.move_stop(pos, entry)
+        except DataError as exc:
+            self._report_once(("stop", pos["id"]), pos["symbol"], f"Vẫn chưa dời được SL lên hòa vốn: {exc}")
+            return pos, None
+        updated = self.store.update_position_stop(
+            pos["id"], stop=moved["stop"], sl_order_id=moved.get("sl_order_id"),
+            risk_amount=round(abs(entry - float(moved["stop"])) * float(pos["quantity"]), 2),
+        )
+        self.invalidate_cache()
+        self.store.add_log(pos["symbol"], "TRADER", f"Đã dời SL về {float(moved['stop']):g} sau khi thử lại")
+        for warning in moved.get("warnings") or ():
+            self.store.add_log(pos["symbol"], "RISK", warning, level="WARN")
+        return {**pos, **updated}, None
 
     async def reconcile_exchange(self, settings=None):
         async with self._exec_lock:
@@ -154,6 +249,7 @@ class Trader:
                 pos = self.store.get_position(item["pos_id"])
                 if not pos or pos["status"] != "OPEN":
                     continue
+                pos = await self._book_filled_tp1(pos, settings=settings)
                 account = self.store.trader_account()
                 fee_rate = account["fee_bps"] / 10_000.0
                 exit_price = float(item["exit_price"])
@@ -347,6 +443,20 @@ class Trader:
             elif sign * (target - entry) > 0:
                 pos_tp1 = round(entry + sign * min(abs(entry - stop), 0.5 * abs(target - entry)), 8)
 
+        confirmation_at = candle.end + 1
+        if self.store.has_entry_conflict(analysis_id, symbol, confirmation_at):
+            return None
+        live = self.broker.mode != "paper"
+        if live:
+            if not getattr(self.broker, "entries_enabled", True):
+                raise EntryBlocked(f"Lệnh vào mới ở chế độ {self.broker.mode} đang bị chặn", terminal=True)
+            if not self.store.reserve_intent(
+                analysis_id, symbol, direction, entry_client_id(analysis_id), confirmation_at
+            ):
+                if force:
+                    raise ValueError(f"Tín hiệu đã gửi lệnh, hoặc {symbol} còn lệnh vào chưa đối soát")
+                return None
+
         try:
             exec_res = await self.broker.open_position(
                 symbol,
@@ -360,9 +470,20 @@ class Trader:
                 fee_bps=account["fee_bps"],
                 client_id=analysis_id,
             )
+        except ExecutionUnknown as exc:
+            # Keep the intent pending: the watcher reconciles it and never re-sends it.
+            self.store.add_log(symbol, "RISK", f"Lệnh {direction} chưa rõ kết quả, chờ đối soát: {exc}", level="ERROR")
+            raise EntryBlocked(str(exc), terminal=True) from exc
         except ExecutionError as exc:
+            if live:
+                self.store.finish_intent(analysis_id, "ABORTED", str(exc))
             self.store.add_log(symbol, "TRADER", f"Thực thi lệnh {direction} thất bại: {exc}", level="ERROR")
             raise EntryBlocked(str(exc), terminal=True) from exc
+        except DataError:
+            # The broker only lets a plain DataError escape from steps before the entry is sent.
+            if live:
+                self.store.release_intent(analysis_id)
+            raise
 
         fill_entry = exec_res["fill_price"]
         fill_qty = exec_res["quantity"]
@@ -381,44 +502,103 @@ class Trader:
         quality = signal_quality({**payload, "symbol": symbol, "id": analysis_id})
         strategy = decision.get("plan_id") or decision.get("trigger_kind") or "deterministic"
 
-        pos = self.store.create_position({
-            "analysis_id": analysis_id,
-            "symbol": symbol,
-            "direction": direction,
-            "entry": fill_entry,
-            "stop": fill_stop,
-            "target": fill_target,
-            "quantity": fill_qty,
-            "margin": margin,
-            "leverage": leverage,
-            "entry_fee": entry_fee,
-            "opened_at": opened_at,
-            "confirmation_at": candle.end + 1,
-            "confirmation_close": candle.close,
-            "risk_reward": rr,
-            "mark_event_at": mark_event_at,
-            "risk_pct": risk_pct,
-            "risk_amount": actual_risk_amount,
-            "risk_profile": risk_profile,
-            "planned_entry": planned_entry,
-            "planned_rr": planned_rr,
-            "tp1": fill_tp1,
-            "initial_quantity": fill_qty,
-            "initial_stop": fill_stop,
-            "initial_margin": margin,
-            "initial_risk_amount": actual_risk_amount,
-            "strategy": strategy,
-            "confidence_score": quality["score"],
-            "confidence_label": quality["label"],
-            "execution_mode": exec_res.get("execution_mode", self.broker.mode),
-            "exchange_order_id": exec_res.get("exchange_order_id"),
-            "sl_order_id": exec_res.get("sl_order_id"),
-            "tp_order_id": exec_res.get("tp_order_id"),
-            "tp1_order_id": exec_res.get("tp1_order_id"),
-        }, risk_pct=risk_pct, fee_bps=account["fee_bps"], force=force)
+        persist_error = None
+        try:
+            pos = self.store.create_position({
+                "analysis_id": analysis_id,
+                "symbol": symbol,
+                "direction": direction,
+                "entry": fill_entry,
+                "stop": fill_stop,
+                "target": fill_target,
+                "quantity": fill_qty,
+                "margin": margin,
+                "leverage": leverage,
+                "entry_fee": entry_fee,
+                "opened_at": opened_at,
+                "confirmation_at": candle.end + 1,
+                "confirmation_close": candle.close,
+                "risk_reward": rr,
+                "mark_event_at": mark_event_at,
+                "risk_pct": risk_pct,
+                "risk_amount": actual_risk_amount,
+                "risk_profile": risk_profile,
+                "planned_entry": planned_entry,
+                "planned_rr": planned_rr,
+                "tp1": fill_tp1,
+                "initial_quantity": fill_qty,
+                "initial_stop": fill_stop,
+                "initial_margin": margin,
+                "initial_risk_amount": actual_risk_amount,
+                "strategy": strategy,
+                "confidence_score": quality["score"],
+                "confidence_label": quality["label"],
+                "execution_mode": exec_res.get("execution_mode", self.broker.mode),
+                "exchange_order_id": exec_res.get("exchange_order_id"),
+                "sl_order_id": exec_res.get("sl_order_id"),
+                "tp_order_id": exec_res.get("tp_order_id"),
+                "tp1_order_id": exec_res.get("tp1_order_id"),
+            }, risk_pct=risk_pct, fee_bps=account["fee_bps"], force=force)
+        except Exception as exc:
+            persist_error = exc
+            pos = None
+
+        if pos is None and self.broker.mode != "paper":
+            # The exchange fill already exists. Never silently lose ownership because SQLite
+            # rejected/failed the insert: attempt a reduce-only rollback using this exact fill.
+            orphan = {
+                "id": analysis_id,
+                "symbol": symbol,
+                "direction": direction,
+                "quantity": fill_qty,
+                "sl_order_id": exec_res.get("sl_order_id"),
+                "tp_order_id": exec_res.get("tp_order_id"),
+                "tp1_order_id": exec_res.get("tp1_order_id"),
+            }
+            try:
+                rollback = await self.broker.close_position(
+                    orphan,
+                    mark_price=fill_entry,
+                    reason="UNPERSISTED_ENTRY",
+                    fee_bps=account["fee_bps"],
+                )
+            except Exception as close_exc:
+                detail = (
+                    f"NGUY HIỂM: MARKET entry {analysis_id} đã khớp nhưng không lưu được vị thế "
+                    f"vào SQLite và rollback thất bại: {close_exc}. Các lệnh Algo bảo vệ phải được giữ "
+                    "nguyên và tài khoản cần được đối soát thủ công."
+                )
+                try:
+                    self.store.add_log(symbol, "RISK", detail, level="ERROR")
+                except Exception:
+                    pass
+                raise EntryBlocked(detail, terminal=True) from close_exc
+
+            self.store.finish_intent(analysis_id, "ABORTED", "unpersisted entry rolled back")
+            detail = (
+                f"Entry {analysis_id} đã khớp nhưng SQLite không nhận vị thế; "
+                f"đã gửi đóng khẩn theo khối lượng {fill_qty:g} tại {rollback.get('exit_price', fill_entry):g}"
+            )
+            if persist_error is not None:
+                detail += f" · Lỗi lưu: {type(persist_error).__name__}"
+            try:
+                self.store.add_log(symbol, "RISK", detail, level="ERROR")
+            except Exception:
+                pass
+            raise EntryBlocked(detail, terminal=True)
+
         if pos is None:
+            if persist_error is not None:
+                raise EntryBlocked(
+                    f"Không lưu được vị thế Paper vào SQLite: {type(persist_error).__name__}",
+                    terminal=True,
+                ) from persist_error
             return None
+        if live:
+            self.store.finish_intent(analysis_id, "DONE")
         self.invalidate_cache()
+        for warning in exec_res.get("warnings") or ():
+            self.store.add_log(symbol, "EXECUTION", warning, level="WARN")
         profile_label = RISK_PROFILES.get(risk_profile, RISK_PROFILES["balanced"])["label"]
         self.store.add_log(
             symbol, "TRADER",
@@ -469,35 +649,68 @@ class Trader:
                     self.invalidate_cache()
                 self._entry_checks[analysis_id] = (issue, isinstance(exc, EntryBlocked) and exc.terminal)
 
-    async def _handle_tp1_hit(self, pos, settings=None):
+    async def _handle_tp1_hit(self, pos, settings=None, *, move_stop=True):
         if pos.get("tp1") is None or pos.get("tp1_hit"):
             return None
         qty = float(pos["quantity"])
-        closed_qty = round(qty * TP1_CLOSE_RATIO, 8)
+        account = self.store.trader_account()
+        old_stop = float(pos["stop"])
+        tp1_fill = float(pos["tp1"])
+        if self.broker.mode != "paper":
+            # A mark-price crossing is only a trigger hint, never proof of an exchange fill.
+            try:
+                settlement = await self.broker.confirm_tp1_fill(pos, fee_bps=account["fee_bps"])
+            except ExecutionError as exc:
+                self.store.add_log(
+                    pos["symbol"], "TRADER",
+                    f"Chưa ghi nhận TP1 vì chưa đối soát được khớp lệnh thật: {exc}",
+                    level="WARN",
+                )
+                return None
+            if settlement is None:
+                return None
+            closed_qty = round(min(float(settlement["closed_qty"]), qty), 8)
+            tp1_fill = float(settlement["fill_price"])
+            tp1_exit_fee = float(settlement["exit_fee"])
+        else:
+            closed_qty = round(qty * TP1_CLOSE_RATIO, 8)
+            tp1_exit_fee = 0.0
         remaining_qty = round(qty - closed_qty, 8)
         if closed_qty <= 0 or remaining_qty <= 0:
+            self.store.add_log(
+                pos["symbol"], "TRADER",
+                f"TP1 fill không hợp lệ: closed={closed_qty:g}, remaining={remaining_qty:g}",
+                level="ERROR",
+            )
             return None
-        account = self.store.trader_account()
+
         fee_rate = account["fee_bps"] / 10_000.0
-        tp1_fill = float(pos["tp1"])
         sign = 1 if pos["direction"] == "LONG" else -1
         closed_margin = round(float(pos["margin"]) * (closed_qty / qty), 2)
         remaining_margin = round(float(pos["margin"]) - closed_margin, 2)
         gross = sign * (tp1_fill - float(pos["entry"])) * closed_qty
-        tp1_exit_fee = tp1_fill * closed_qty * fee_rate
+        if self.broker.mode == "paper":
+            tp1_exit_fee = tp1_fill * closed_qty * fee_rate
         cash_return = max(0.0, closed_margin + gross - tp1_exit_fee)
         entry_fee_part = float(pos["entry_fee"]) * (closed_qty / qty)
         tp1_realized_pnl = cash_return - closed_margin - entry_fee_part
-        old_stop = float(pos["stop"])
-        new_stop = float(pos["entry"])
-        if self.broker.mode != "paper":
+
+        # Paper has no venue order, so breakeven applies at once. Testnet/live keep the old stop
+        # in the ledger unless the replacement has been verified on Binance.
+        new_stop = float(pos["entry"]) if self.broker.mode == "paper" else old_stop
+        new_sl_order_id = None
+        move_warnings = []
+        if self.broker.mode != "paper" and move_stop:
+            self._exchange_checks[("stop", pos["id"])] = time.monotonic()
             try:
-                moved = await self.broker.move_stop(pos, new_stop)
-                new_stop = moved.get("stop", new_stop)
-                if moved.get("sl_order_id"):
-                    self.store.update_position_orders(pos["id"], sl_order_id=moved["sl_order_id"])
-            except ExecutionError as exc:
-                self.store.add_log(pos["symbol"], "TRADER", f"Không dời được SL lên Breakeven trên sàn: {exc}", level="WARN")
+                moved = await self.broker.move_stop(pos, float(pos["entry"]))
+                new_stop = float(moved["stop"])
+                new_sl_order_id = moved.get("sl_order_id")
+                move_warnings.extend(moved.get("warnings") or [])
+            except DataError as exc:
+                move_warnings.append(f"Không dời được SL lên Breakeven; giữ SL cũ {old_stop:g}: {exc}")
+
+        remaining_risk_amount = round(abs(float(pos["entry"]) - new_stop) * remaining_qty, 2)
         now_ms = time.time_ns() // 1_000_000
         mark_at = pos.get("mark_event_at_live")
         hit_at = int(mark_at) if isinstance(mark_at, int) and mark_at >= int(pos["opened_at"]) else now_ms
@@ -508,7 +721,7 @@ class Trader:
             remaining_qty=remaining_qty,
             remaining_margin=remaining_margin,
             new_stop=new_stop,
-            remaining_risk_amount=0.0,
+            remaining_risk_amount=remaining_risk_amount,
             tp1_exit_fee=tp1_exit_fee,
             tp1_realized_pnl=tp1_realized_pnl,
             cash_return=cash_return,
@@ -516,12 +729,17 @@ class Trader:
         )
         if updated is None:
             return None
+        if new_sl_order_id:
+            self.store.update_position_orders(pos["id"], sl_order_id=new_sl_order_id)
+            updated = self.store.get_position(pos["id"])
         self.invalidate_cache()
         self.store.add_log(
             pos["symbol"], "TRADER",
-            f"TP1 HIT {pos['direction']} · Chốt {closed_qty:g} @ {tp1_fill:g} (PnL {tp1_realized_pnl:+.2f} USDT) · "
-            f"Dời SL {old_stop:g} → {new_stop:g} (Breakeven) · Còn {remaining_qty:g}",
+            f"TP1 khớp {pos['direction']} · Chốt {closed_qty:g} @ {tp1_fill:g} "
+            f"(PnL {tp1_realized_pnl:+.2f} USDT) · SL {old_stop:g} → {new_stop:g} · Còn {remaining_qty:g}",
         )
+        for warning in move_warnings:
+            self.store.add_log(pos["symbol"], "RISK", warning, level="WARN")
         if self.telegram and settings:
             await self.telegram.tp1_hit(
                 settings,
@@ -554,6 +772,7 @@ class Trader:
         pos = self.store.get_position(pos_id)
         if not pos or pos["status"] != "OPEN":
             raise ValueError("Không tìm thấy vị thế đang mở")
+        pos = await self._book_filled_tp1(pos, settings=settings)
         account = self.store.trader_account()
         fee_rate = account["fee_bps"] / 10_000.0
         ref_price = exit_price if exit_price is not None else await self.mark_price(pos["symbol"])
@@ -566,6 +785,8 @@ class Trader:
             )
             price = close_res["exit_price"]
             final_exit_fee = close_res["exit_fee"]
+            for warning in close_res.get("warnings") or ():
+                self.store.add_log(pos["symbol"], "EXECUTION", warning, level="WARN")
         else:
             price = ref_price
             final_exit_fee = price * pos["quantity"] * fee_rate
@@ -738,51 +959,65 @@ class Trader:
             return await self._sync_positions(settings=settings)
 
     async def _sync_positions(self, settings=None):
+        try:
+            await self._resolve_pending_intents()
+        except Exception as exc:
+            self._report_once(("intent", "all"), "SYSTEM", f"Đối soát lệnh chờ lỗi: {exc}")
         open_positions = self.store.list_positions(status="OPEN")
         closed_events = []
         enriched = []
-        for pos in open_positions:
-            pos = await self.value_position(pos)
-            mark = pos["mark_price"]
-            if mark is None:
+        for raw in open_positions:
+            try:
+                pos, closed = await self._sync_position(raw, settings=settings)
+            except Exception as exc:
+                # One failing symbol must not stop protection of the others.
+                self._report_once(("sync", raw["id"]), raw["symbol"], f"Lỗi quản lý vị thế {raw['symbol']}: {exc}")
+                pos, closed = await self.value_position(self.store.get_position(raw["id"])), None
+                if pos["status"] != "OPEN":
+                    pos = None
+            if closed is not None:
+                closed_events.append(closed)
+            elif pos is not None:
                 enriched.append(pos)
-                continue
-            sign = 1 if pos["direction"] == "LONG" else -1
-            hit_stop = mark <= pos["stop"] if sign > 0 else mark >= pos["stop"]
-            hit_target = mark >= pos["target"] if sign > 0 else mark <= pos["target"]
-            if hit_stop:
-                closed = await self._close_position(pos["id"], mark, "SL", settings=settings)
-                closed_events.append(closed)
-                continue
-            if hit_target:
-                closed = await self._close_position(pos["id"], pos["target"], "TP", settings=settings)
-                closed_events.append(closed)
-                continue
-            if pos.get("tp1") is not None and not pos.get("tp1_hit"):
-                hit_tp1 = mark >= pos["tp1"] if sign > 0 else mark <= pos["tp1"]
-                if hit_tp1:
-                    updated = await self._handle_tp1_hit(pos, settings=settings)
-                    if updated is not None:
-                        gross = sign * (mark - updated["entry"]) * updated["quantity"]
-                        init_qty = updated.get("initial_quantity") or updated["quantity"]
-                        rem_entry_fee = updated["entry_fee"] * (updated["quantity"] / init_qty) if init_qty > 0 else updated["entry_fee"]
-                        net = gross - rem_entry_fee
-                        pos = {
-                            **updated,
-                            "mark_price": mark,
-                            "mark_event_at_live": pos.get("mark_event_at_live"),
-                            "price_pnl": gross,
-                            "unrealized_pnl": net,
-                            "roe_pct": net / updated["margin"] * 100 if updated["margin"] else 0.0,
-                        }
-            intervened = await self._evaluate_position_intervention(pos, settings=settings)
-            if intervened is not None:
-                closed_events.append(intervened)
-                continue
-            enriched.append(pos)
         open_ids = {p["id"] for p in enriched}
         self._exit_checks = {k: v for k, v in self._exit_checks.items() if k[0] in open_ids}
         return enriched, closed_events
+
+    async def _sync_position(self, raw, settings=None):
+        """Manage one open position. Returns (still_open_position, closed_position)."""
+        pos = await self.value_position(raw)
+        mark = pos["mark_price"]
+        if mark is None:
+            return pos, None
+        sign = 1 if pos["direction"] == "LONG" else -1
+        if mark <= pos["stop"] if sign > 0 else mark >= pos["stop"]:
+            return None, await self._close_position(pos["id"], mark, "SL", settings=settings)
+        if mark >= pos["target"] if sign > 0 else mark <= pos["target"]:
+            return None, await self._close_position(pos["id"], pos["target"], "TP", settings=settings)
+        if pos.get("tp1") is not None and not pos.get("tp1_hit"):
+            hit_tp1 = mark >= pos["tp1"] if sign > 0 else mark <= pos["tp1"]
+            # On an exchange the TP1 can fill on a wick the mark feed never shows, so also poll.
+            poll = self.broker.mode != "paper" and pos.get("tp1_order_id") and self._due(("tp1", pos["id"]))
+            if hit_tp1 or poll:
+                updated = await self._handle_tp1_hit(pos, settings=settings)
+                if updated is not None:
+                    gross = sign * (mark - updated["entry"]) * updated["quantity"]
+                    init_qty = updated.get("initial_quantity") or updated["quantity"]
+                    rem_entry_fee = updated["entry_fee"] * (updated["quantity"] / init_qty) if init_qty > 0 else updated["entry_fee"]
+                    net = gross - rem_entry_fee
+                    pos = {
+                        **updated,
+                        "mark_price": mark,
+                        "mark_event_at_live": pos.get("mark_event_at_live"),
+                        "price_pnl": gross,
+                        "unrealized_pnl": net,
+                        "roe_pct": net / updated["margin"] * 100 if updated["margin"] else 0.0,
+                    }
+        pos, closed = await self._retry_breakeven(pos, mark, settings=settings)
+        if closed is not None:
+            return None, closed
+        closed = await self._evaluate_position_intervention(pos, settings=settings)
+        return (None, closed) if closed is not None else (pos, None)
 
     async def _build_state(self, open_positions, closed_now=()):
         account = self.store.trader_account()
