@@ -31,6 +31,7 @@ from .regime import detect_regime, filter_plans_by_regime
 from .risk import evaluate_circuit_breaker
 from .store import Store
 from .trader import Trader, TraderConfigRequest
+from .user_stream import BinanceUserStream
 from .trader_backup import MAX_BACKUP_BYTES, TraderBackup
 
 WEB = Path(__file__).parent / "web"
@@ -112,6 +113,23 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             state.broker = build_broker(http, state.binance, eff)
             state.trader = Trader(state.binance, state.store, state.telegram, live_quotes=state.live, broker=state.broker)
             live_task = asyncio.create_task(state.live.run()) if transport is None else None
+            user_stream_task = None
+            if transport is None and state.broker.mode != "paper":
+                # First reconciliation is a startup gate: never scan/enter before checking venue state.
+                try:
+                    await state.trader.reconcile_exchange(settings=eff)
+                except Exception:
+                    log.exception("Startup Binance reconciliation failed; entries remain blocked")
+                if state.broker.binance.has_credentials():
+                    state.trader.enable_user_stream_gate()
+                    user_stream = BinanceUserStream(
+                        state.broker.binance,
+                        mode=eff.execution_mode,
+                        on_event=state.trader.handle_exchange_event,
+                        on_reconnect=state.trader.user_stream_connected,
+                        on_disconnect=state.trader.user_stream_disconnected,
+                    )
+                    user_stream_task = asyncio.create_task(user_stream.run())
             state.automation = {"state": "inactive", "last_wallet_check": None, "last_cycle_started": None}
             worker = None
             if transport is None:
@@ -128,6 +146,9 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 if live_task is not None:
                     live_task.cancel()
                     await asyncio.gather(live_task, return_exceptions=True)
+                if user_stream_task is not None:
+                    user_stream_task.cancel()
+                    await asyncio.gather(user_stream_task, return_exceptions=True)
                 for task in list(state.job_tasks):
                     task.cancel()
                 if state.job_tasks:
