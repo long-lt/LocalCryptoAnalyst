@@ -5,6 +5,9 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const MARKER_PREFIX = "<!-- branch-pr-review-merge";
+const DEFAULT_AI_ENDPOINT = "https://models.github.ai/inference/chat/completions";
+const DEFAULT_AI_MODELS = ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"];
+const MAX_AI_DIFF_CHARS = 36_000;
 const COPILOT_LOGINS = new Set([
   "copilot-pull-request-reviewer[bot]",
   "copilot-pull-request-reviewer",
@@ -210,6 +213,219 @@ function runLocalReviewChecks({ cwd, baseRef, pythonBin = "python" }) {
   };
 }
 
+function parseAiReviewResponse(rawContent) {
+  const cleaned = String(rawContent || "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/, "")
+    .trim();
+  const parsed = JSON.parse(cleaned);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("AI review JSON phải là object.");
+  }
+  let verdict = String(parsed.verdict || "").trim().toUpperCase();
+  if (verdict !== "APPROVE" && verdict !== "CHANGES_REQUESTED") {
+    throw new Error(`Giá trị verdict không hợp lệ: ${verdict || "(trống)"}`);
+  }
+  const issues = (Array.isArray(parsed.issues) ? parsed.issues : [])
+    .map((item) => {
+      if (!item || typeof item !== "object") return null;
+      const comment = String(item.comment || "").trim();
+      if (!comment) return null;
+      const rawSev = String(item.severity || "medium").trim().toLowerCase();
+      const severity = rawSev === "high" || rawSev === "medium" || rawSev === "low" ? rawSev : "medium";
+      const lineNum = Number(item.line);
+      return {
+        file: String(item.file || "unknown").trim() || "unknown",
+        line: Number.isInteger(lineNum) && lineNum > 0 ? lineNum : null,
+        severity,
+        comment,
+      };
+    })
+    .filter(Boolean);
+
+  if (verdict === "APPROVE" && issues.some((i) => i.severity === "high" || i.severity === "medium")) {
+    verdict = "CHANGES_REQUESTED";
+  }
+  const summary = String(parsed.summary || "").trim()
+    || (verdict === "APPROVE" ? "Thay đổi rõ ràng, không phát hiện lỗi logic hoặc rủi ro an toàn." : "Phát hiện vấn đề cần chỉnh sửa trước khi merge.");
+  return { verdict, summary, issues };
+}
+
+function buildAiPrompt({ prTitle, baseRef, headRef, diffStat, diffText, changedFiles }) {
+  let truncatedDiff = String(diffText || "");
+  let note = "";
+  if (truncatedDiff.length > MAX_AI_DIFF_CHARS) {
+    truncatedDiff = truncatedDiff.slice(0, MAX_AI_DIFF_CHARS);
+    note = `\n\n[Lưu ý: diff đã được cắt bớt ở ${MAX_AI_DIFF_CHARS} ký tự; hãy đánh giá trên phần diff hiển thị và diff --stat.]`;
+  }
+  const system = [
+    "Bạn là Senior Code Reviewer cho dự án LocalCryptoAnalyst (Bot giao dịch Binance USD-M Futures bằng Python FastAPI/SQLite + Vanilla JS + GitHub Actions).",
+    "Nhiệm vụ: Review diff PR để tìm lỗi logic thực sự, lỗ hổng bảo mật, race condition, vi phạm fail-closed (live_trading_armed=false, STOP_MARKET rollback, Kill Switch, TLS verify), mock data giả trong lca/, hoặc lỗi XSS.",
+    "KHÔNG bắt lỗi format/style nhỏ nhặt khi code đã đúng và an toàn.",
+    "Trả lời DUY NHẤT bằng JSON hợp lệ đúng schema:",
+    '{"verdict":"APPROVE"|"CHANGES_REQUESTED","summary":"Tóm tắt ngắn gọn bằng tiếng Việt","issues":[{"file":"path","line":1,"severity":"high"|"medium"|"low","comment":"Mô tả lỗi cụ thể và cách sửa bằng tiếng Việt"}]}',
+    "Nếu PR an toàn và không có lỗi medium/high, trả về verdict \"APPROVE\" và issues: [].",
+  ].join("\n");
+
+  const user = [
+    `PR Title: ${prTitle || "(không tiêu đề)"}`,
+    `Branch: ${headRef || "HEAD"} -> ${baseRef || "base"}`,
+    `Changed files (${changedFiles.length}): ${changedFiles.join(", ") || "(none)"}`,
+    "",
+    "Diff stat:",
+    diffStat || "(empty)",
+    "",
+    "Unified diff:",
+    truncatedDiff || "(empty)",
+    note,
+  ].join("\n");
+
+  return [
+    { role: "system", content: system },
+    { role: "user", content: user },
+  ];
+}
+
+async function runAiDiffReview({
+  cwd,
+  baseRef,
+  prTitle = "",
+  headRef = "",
+  token = process.env.GITHUB_TOKEN || "",
+  endpoint = process.env.AI_REVIEW_ENDPOINT || DEFAULT_AI_ENDPOINT,
+  model = process.env.AI_REVIEW_MODEL || "",
+  fetchImpl = globalThis.fetch,
+}) {
+  if (!token || !String(token).trim()) {
+    return {
+      ok: false,
+      verdict: "ERROR",
+      model: null,
+      summary: "Thiếu GITHUB_TOKEN (models: read) để chạy AI review.",
+      issues: [],
+      error: "Missing token",
+    };
+  }
+  if (typeof fetchImpl !== "function") {
+    return {
+      ok: false,
+      verdict: "ERROR",
+      model: null,
+      summary: "Môi trường Node hiện tại không hỗ trợ fetch cho AI review.",
+      issues: [],
+      error: "Missing fetch",
+    };
+  }
+
+  const filesRes = runCommandSafe("git", ["diff", "--name-only", `${baseRef}...HEAD`], cwd);
+  const changedFiles = filesRes.ok && filesRes.output
+    ? filesRes.output.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+    : [];
+  const statRes = runCommandSafe("git", ["diff", "--stat", `${baseRef}...HEAD`], cwd);
+  const diffRes = runCommandSafe(
+    "git",
+    ["diff", "-U3", `${baseRef}...HEAD`, "--", ".", ":!*.lock", ":!*package-lock.json"],
+    cwd,
+  );
+  const diffStat = statRes.ok ? statRes.output : "";
+  const diffText = diffRes.ok ? diffRes.output : "";
+
+  if (!diffStat && !diffText && changedFiles.length === 0) {
+    return {
+      ok: true,
+      verdict: "APPROVE",
+      model: "none",
+      summary: "Không có thay đổi mã nguồn nào trong diff.",
+      issues: [],
+    };
+  }
+
+  const messages = buildAiPrompt({ prTitle, baseRef, headRef, diffStat, diffText, changedFiles });
+  const candidates = [...new Set([model || DEFAULT_AI_MODELS[0], ...DEFAULT_AI_MODELS].filter(Boolean))];
+  let lastError = "Unknown error";
+
+  for (const candidateModel of candidates) {
+    try {
+      const response = await fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${String(token).trim()}`,
+          "X-GitHub-Api-Version": "2022-11-28",
+        },
+        body: JSON.stringify({
+          model: candidateModel,
+          messages,
+          temperature: 0.1,
+          max_tokens: 1200,
+          response_format: { type: "json_object" },
+        }),
+      });
+
+      if (!response.ok) {
+        const errBody = await response.text().catch(() => "");
+        lastError = `HTTP ${response.status} (${candidateModel}): ${errBody.slice(0, 220)}`;
+        if (response.status === 400 || response.status === 404 || response.status === 429) {
+          continue;
+        }
+        break;
+      }
+
+      const data = await response.json();
+      const rawContent = data?.choices?.[0]?.message?.content;
+      const parsed = parseAiReviewResponse(rawContent);
+      return {
+        ok: true,
+        model: candidateModel,
+        ...parsed,
+      };
+    } catch (err) {
+      lastError = `${candidateModel}: ${err.message}`;
+    }
+  }
+
+  return {
+    ok: false,
+    verdict: "ERROR",
+    model: candidates[0] || null,
+    summary: "Không thể hoàn tất AI Code Review qua GitHub Models API.",
+    issues: [],
+    error: lastError,
+  };
+}
+
+async function runFullReviewChecks({
+  cwd,
+  baseRef,
+  pythonBin = "python",
+  enableAiReview = false,
+  prTitle = "",
+  headRef = "",
+  token = process.env.GITHUB_TOKEN || "",
+  endpoint = process.env.AI_REVIEW_ENDPOINT || DEFAULT_AI_ENDPOINT,
+  model = process.env.AI_REVIEW_MODEL || "",
+  fetchImpl = globalThis.fetch,
+}) {
+  const report = runLocalReviewChecks({ cwd, baseRef, pythonBin });
+  if (enableAiReview) {
+    const aiReview = await runAiDiffReview({
+      cwd,
+      baseRef,
+      prTitle,
+      headRef,
+      token,
+      endpoint,
+      model,
+      fetchImpl,
+    });
+    report.aiReview = aiReview;
+    report.ok = report.ok && Boolean(aiReview.ok && aiReview.verdict === "APPROVE");
+  }
+  return report;
+}
+
 async function countUnresolvedCopilotThreads({ github, owner, repo, pullNumber }) {
   const query = `
     query($owner: String!, $repo: String!, $number: Int!, $after: String) {
@@ -308,6 +524,17 @@ function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThread
   if (report?.checks?.nodeTests && !report.checks.nodeTests.ok) {
     blockers.push(`- **node --test thất bại:**\n\`\`\`\n${report.checks.nodeTests.output}\n\`\`\``);
   }
+  if (report?.aiReview) {
+    if (!report.aiReview.ok) {
+      blockers.push(`- **AI Code Review lỗi (${report.aiReview.error || "API error"}):** ${report.aiReview.summary}`);
+    } else if (report.aiReview.verdict !== "APPROVE") {
+      blockers.push(`- **AI Code Review (\`${report.aiReview.model}\`) yêu cầu chỉnh sửa:** ${report.aiReview.summary}`);
+      for (const issue of report.aiReview.issues || []) {
+        const loc = issue.line ? `\`${issue.file}:${issue.line}\`` : `\`${issue.file}\``;
+        blockers.push(`  - **[AI ${issue.severity}]** ${loc}: ${issue.comment}`);
+      }
+    }
+  }
   if (unresolvedCopilotThreads > 0) {
     blockers.push(`- Còn **${unresolvedCopilotThreads}** review thread của Copilot chưa được resolve.`);
   }
@@ -328,17 +555,22 @@ function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThread
     };
   }
 
+  const lines = [
+    marker,
+    `✅ **Branch PR Auto Review OK** cho commit \`${shaLabel}\` → \`${pr.base?.ref || "target"}\` (${report?.changedFilesCount ?? 0} file thay đổi):`,
+    "- Static security & safety diff review: **0 vấn đề**",
+    "- `py_compile`, `node --check`, `pytest` & `node --test`: **Pass**",
+  ];
+  if (report?.aiReview) {
+    lines.push(`- AI Code Review (\`${report.aiReview.model}\`): **APPROVE** — ${report.aiReview.summary}`);
+  }
+  lines.push("- Copilot review threads & mergeability: **Sạch**");
+  lines.push("Đang tự động squash-merge PR.");
+
   return {
     action: "merged",
     merged: true,
-    comment: [
-      marker,
-      `✅ **Branch PR Auto Review OK** cho commit \`${shaLabel}\` → \`${pr.base?.ref || "target"}\` (${report?.changedFilesCount ?? 0} file thay đổi):`,
-      "- Static security & safety diff review: **0 vấn đề**",
-      "- `py_compile`, `node --check`, `pytest` & `node --test`: **Pass**",
-      "- Copilot review threads & mergeability: **Sạch**",
-      "Đang tự động squash-merge PR.",
-    ].join("\n"),
+    comment: lines.join("\n"),
   };
 }
 
@@ -393,6 +625,17 @@ function parseCliArgs(argv) {
     } else if (argv[i] === "--python" && argv[i + 1]) {
       args.python = argv[i + 1];
       i += 1;
+    } else if (argv[i] === "--ai") {
+      args.ai = true;
+    } else if (argv[i] === "--title" && argv[i + 1]) {
+      args.title = argv[i + 1];
+      i += 1;
+    } else if (argv[i] === "--head" && argv[i + 1]) {
+      args.head = argv[i + 1];
+      i += 1;
+    } else if (argv[i] === "--model" && argv[i + 1]) {
+      args.model = argv[i + 1];
+      i += 1;
     }
   }
   return args;
@@ -400,26 +643,42 @@ function parseCliArgs(argv) {
 
 if (require.main === module) {
   const cli = parseCliArgs(process.argv.slice(2));
-  const report = runLocalReviewChecks({
-    cwd: process.cwd(),
-    baseRef: cli.base || "origin/main",
-    pythonBin: cli.python || "python",
+  (async () => {
+    const report = await runFullReviewChecks({
+      cwd: process.cwd(),
+      baseRef: cli.base || "origin/main",
+      pythonBin: cli.python || "python",
+      enableAiReview: Boolean(cli.ai),
+      prTitle: cli.title || "",
+      headRef: cli.head || "",
+      token: process.env.GITHUB_TOKEN || "",
+      model: cli.model || process.env.AI_REVIEW_MODEL || "",
+    });
+    const json = JSON.stringify(report, null, 2);
+    if (cli.out) {
+      fs.writeFileSync(cli.out, json, "utf8");
+    } else {
+      process.stdout.write(`${json}\n`);
+    }
+  })().catch((err) => {
+    process.stderr.write(`${err?.stack || err}\n`);
+    process.exit(1);
   });
-  const json = JSON.stringify(report, null, 2);
-  if (cli.out) {
-    fs.writeFileSync(cli.out, json, "utf8");
-  } else {
-    process.stdout.write(`${json}\n`);
-  }
 }
 
 module.exports = {
   MARKER_PREFIX,
+  DEFAULT_AI_ENDPOINT,
+  DEFAULT_AI_MODELS,
   markerForSha,
   isCopilotLogin,
   hasReviewedShaComment,
   auditDiffLines,
+  parseAiReviewResponse,
+  buildAiPrompt,
+  runAiDiffReview,
   runLocalReviewChecks,
+  runFullReviewChecks,
   countUnresolvedCopilotThreads,
   buildDecisionPayload,
   applyBranchPrReviewDecision,

@@ -8,6 +8,8 @@ const {
   markerForSha,
   hasReviewedShaComment,
   auditDiffLines,
+  parseAiReviewResponse,
+  runAiDiffReview,
   applyBranchPrReviewDecision,
 } = require("../.github/scripts/branch-pr-reviewer.js");
 
@@ -223,4 +225,112 @@ test("7. Schedule dedup helper and fork/draft/no-auto-merge/conflict guards beha
   const conflictRes = await applyBranchPrReviewDecision(conflictHarness);
   assert.equal(conflictRes.action, "blocked");
   assert.match(conflictHarness.createdComments[0].body, /xung đột merge/);
+});
+
+test("8. parseAiReviewResponse parses JSON, strips fences, downgrades APPROVE with high/medium issue", () => {
+  const ok = parseAiReviewResponse('```json\n{"verdict":"APPROVE","summary":"Sạch","issues":[]}\n```');
+  assert.equal(ok.verdict, "APPROVE");
+  assert.deepEqual(ok.issues, []);
+
+  const downgraded = parseAiReviewResponse(JSON.stringify({
+    verdict: "APPROVE",
+    summary: "Có 1 lỗi vừa",
+    issues: [{ file: "lca/trader.py", line: 42, severity: "high", comment: "Thiếu lock" }],
+  }));
+  assert.equal(downgraded.verdict, "CHANGES_REQUESTED");
+  assert.equal(downgraded.issues.length, 1);
+  assert.equal(downgraded.issues[0].line, 42);
+
+  assert.throws(() => parseAiReviewResponse("not-json"));
+  assert.throws(() => parseAiReviewResponse('{"verdict":"MAYBE"}'));
+});
+
+test("9. runAiDiffReview handles APPROVE, model fallback, and fail-closed errors", async () => {
+  const cwd = process.cwd();
+  const missing = await runAiDiffReview({ cwd, baseRef: "HEAD", token: "" });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.verdict, "ERROR");
+
+  // Real empty diff (HEAD...HEAD) approves locally without external call
+  const empty = await runAiDiffReview({ cwd, baseRef: "HEAD", token: "tok" });
+  assert.equal(empty.ok, true);
+  assert.equal(empty.verdict, "APPROVE");
+
+  // Fallback from 404 primary model to secondary model using a diff against HEAD~1
+  const calls = [];
+  const res = await runAiDiffReview({
+    cwd,
+    baseRef: "HEAD~1",
+    token: "ghs_test_token",
+    prTitle: "Test AI Review",
+    headRef: "feat/ai-pr-review-merge",
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body.model);
+      if (calls.length === 1) {
+        return { ok: false, status: 404, text: async () => "unknown model" };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          choices: [{ message: { content: JSON.stringify({ verdict: "APPROVE", summary: "Code an toàn", issues: [] }) } }],
+        }),
+      };
+    },
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.verdict, "APPROVE");
+  assert.deepEqual(calls, ["openai/gpt-4.1-mini", "openai/gpt-4o-mini"]);
+
+  const forbidden = await runAiDiffReview({
+    cwd,
+    baseRef: "HEAD~1",
+    token: "ghs_test_token",
+    fetchImpl: async () => ({ ok: false, status: 403, text: async () => "models permission denied" }),
+  });
+  assert.equal(forbidden.ok, false);
+  assert.equal(forbidden.verdict, "ERROR");
+  assert.match(forbidden.error, /HTTP 403/);
+});
+
+test("10. applyBranchPrReviewDecision blocks AI CHANGES_REQUESTED/ERROR and merges on AI APPROVE", async () => {
+  const errHarness = makeHarness({
+    report: makeReport({
+      ok: false,
+      aiReview: { ok: false, verdict: "ERROR", model: "openai/gpt-4.1-mini", summary: "API fail", error: "HTTP 500", issues: [] },
+    }),
+  });
+  const errRes = await applyBranchPrReviewDecision(errHarness);
+  assert.equal(errRes.action, "blocked");
+  assert.equal(errHarness.mergedCalls.length, 0);
+  assert.match(errHarness.createdComments[0].body, /AI Code Review lỗi \(HTTP 500\)/);
+
+  const reqHarness = makeHarness({
+    report: makeReport({
+      ok: false,
+      aiReview: {
+        ok: true,
+        verdict: "CHANGES_REQUESTED",
+        model: "openai/gpt-4.1-mini",
+        summary: "Phát hiện race condition",
+        issues: [{ file: "lca/trader.py", line: 99, severity: "high", comment: "Cần _exec_lock" }],
+      },
+    }),
+  });
+  const reqRes = await applyBranchPrReviewDecision(reqHarness);
+  assert.equal(reqRes.action, "blocked");
+  assert.equal(reqHarness.mergedCalls.length, 0);
+  assert.match(reqHarness.createdComments[0].body, /\[AI high\].*lca\/trader\.py:99/);
+
+  const okHarness = makeHarness({
+    report: makeReport({
+      ok: true,
+      aiReview: { ok: true, verdict: "APPROVE", model: "openai/gpt-4.1-mini", summary: "Logic chuẩn xác", issues: [] },
+    }),
+  });
+  const okRes = await applyBranchPrReviewDecision(okHarness);
+  assert.equal(okRes.action, "merged");
+  assert.equal(okHarness.mergedCalls.length, 1);
+  assert.match(okHarness.createdComments[0].body, /AI Code Review \(`openai\/gpt-4\.1-mini`\): \*\*APPROVE\*\*/);
 });
