@@ -148,6 +148,11 @@ async def watch_entries(trader, store, settings, symbols, status, live_quotes=No
             active_symbols = eff.watchlist() if symbols is None else symbols
             if live_quotes is not None and hasattr(live_quotes, "set_symbols"):
                 live_quotes.set_symbols(active_symbols)
+            if hasattr(trader, "consume_exchange_reconcile_request") and await trader.consume_exchange_reconcile_request():
+                try:
+                    await trader.reconcile_exchange(settings=eff)
+                except Exception:
+                    log.exception("Private User Data event reconciliation failed")
             sync_result = await trader.sync_positions(settings=eff)
             closed_now = sync_result[1] if isinstance(sync_result, tuple) and len(sync_result) == 2 else ()
             await trader.process_pending(eff, active_symbols)
