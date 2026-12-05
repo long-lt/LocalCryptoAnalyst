@@ -5,11 +5,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const MARKER_PREFIX = "<!-- branch-pr-review-merge";
-const MAX_AI_DIFF_CHARS = 36_000;
 const COPILOT_LOGINS = new Set([
   "copilot-pull-request-reviewer[bot]",
   "copilot-pull-request-reviewer",
 ]);
+const ERROR_BODY_PATTERN = /unable to review|could not review|failed to review|exceeded.*limit|too large to review/i;
 
 const SECRET_PATTERNS = [
   { rule: "github-classic-token", re: /\bgh[po]_[A-Za-z0-9]{20,}\b/ },
@@ -40,6 +40,16 @@ function hasReviewedShaComment(comments, sha) {
   if (!Array.isArray(comments) || !sha) return false;
   const target = markerForSha(sha);
   return comments.some((c) => typeof c?.body === "string" && c.body.includes(target));
+}
+
+function pickLatestReview(reviews) {
+  if (!Array.isArray(reviews) || reviews.length === 0) return null;
+  return [...reviews].sort((a, b) => {
+    const tA = Date.parse(a?.submitted_at || "") || 0;
+    const tB = Date.parse(b?.submitted_at || "") || 0;
+    if (tA !== tB) return tA - tB;
+    return Number(a?.id || 0) - Number(b?.id || 0);
+  }).at(-1);
 }
 
 function isSensitiveFile(filePath) {
@@ -154,13 +164,6 @@ function runCommandSafe(cmd, args, cwd, extraEnv = {}) {
   }
 }
 
-function listFilesByExt(dir, ext) {
-  if (!fs.existsSync(dir)) return [];
-  return fs.readdirSync(dir)
-    .filter((f) => f.endsWith(ext))
-    .map((f) => path.join(path.relative(process.cwd(), dir) || ".", f));
-}
-
 function runLocalReviewChecks({ cwd, baseRef, pythonBin = "python" }) {
   const diffFilesRes = runCommandSafe("git", ["diff", "--name-only", `${baseRef}...HEAD`], cwd);
   const changedFiles = diffFilesRes.ok && diffFilesRes.output
@@ -211,310 +214,33 @@ function runLocalReviewChecks({ cwd, baseRef, pythonBin = "python" }) {
   };
 }
 
-function parseAiReviewResponse(rawContent) {
-  const cleaned = String(rawContent || "")
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/, "")
-    .trim();
-  const parsed = JSON.parse(cleaned);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("AI review JSON phải là object.");
-  }
-  let verdict = String(parsed.verdict || "").trim().toUpperCase();
-  if (verdict !== "APPROVE" && verdict !== "CHANGES_REQUESTED") {
-    throw new Error(`Giá trị verdict không hợp lệ: ${verdict || "(trống)"}`);
-  }
-  const issues = (Array.isArray(parsed.issues) ? parsed.issues : [])
-    .map((item) => {
-      if (!item || typeof item !== "object") return null;
-      const comment = String(item.comment || "").trim();
-      if (!comment) return null;
-      const rawSev = String(item.severity || "medium").trim().toLowerCase();
-      const severity = rawSev === "high" || rawSev === "medium" || rawSev === "low" ? rawSev : "medium";
-      const lineNum = Number(item.line);
-      return {
-        file: String(item.file || "unknown").trim() || "unknown",
-        line: Number.isInteger(lineNum) && lineNum > 0 ? lineNum : null,
-        severity,
-        comment,
-      };
-    })
-    .filter(Boolean);
-
-  if (verdict === "APPROVE" && issues.some((i) => i.severity === "high" || i.severity === "medium")) {
-    verdict = "CHANGES_REQUESTED";
-  }
-  const summary = String(parsed.summary || "").trim()
-    || (verdict === "APPROVE" ? "Thay đổi rõ ràng, không phát hiện lỗi logic hoặc rủi ro an toàn." : "Phát hiện vấn đề cần chỉnh sửa trước khi merge.");
-  return { verdict, summary, issues };
-}
-
-function buildAiPrompt({ prTitle, baseRef, headRef, diffStat, diffText, changedFiles }) {
-  let truncatedDiff = String(diffText || "");
-  let note = "";
-  if (truncatedDiff.length > MAX_AI_DIFF_CHARS) {
-    truncatedDiff = truncatedDiff.slice(0, MAX_AI_DIFF_CHARS);
-    note = `\n\n[Lưu ý: diff đã được cắt bớt ở ${MAX_AI_DIFF_CHARS} ký tự; hãy đánh giá trên phần diff hiển thị và diff --stat.]`;
-  }
-  const system = [
-    "Bạn là Senior Code Reviewer cho dự án LocalCryptoAnalyst (Bot giao dịch Binance USD-M Futures bằng Python FastAPI/SQLite + Vanilla JS + GitHub Actions).",
-    "Nhiệm vụ: Review diff PR để tìm lỗi logic thực sự, lỗ hổng bảo mật, race condition, vi phạm fail-closed (live_trading_armed=false, STOP_MARKET rollback, Kill Switch, TLS verify), mock data giả trong lca/, hoặc lỗi XSS.",
-    "KHÔNG bắt lỗi format/style nhỏ nhặt khi code đã đúng và an toàn.",
-    "Trả lời DUY NHẤT bằng JSON hợp lệ đúng schema:",
-    '{"verdict":"APPROVE"|"CHANGES_REQUESTED","summary":"Tóm tắt ngắn gọn bằng tiếng Việt","issues":[{"file":"path","line":1,"severity":"high"|"medium"|"low","comment":"Mô tả lỗi cụ thể và cách sửa bằng tiếng Việt"}]}',
-    "Nếu PR an toàn và không có lỗi medium/high, trả về verdict \"APPROVE\" và issues: [].",
-  ].join("\n");
-
-  const user = [
-    `PR Title: ${prTitle || "(không tiêu đề)"}`,
-    `Branch: ${headRef || "HEAD"} -> ${baseRef || "base"}`,
-    `Changed files (${changedFiles.length}): ${changedFiles.join(", ") || "(none)"}`,
-    "",
-    "Diff stat:",
-    diffStat || "(empty)",
-    "",
-    "Unified diff:",
-    truncatedDiff || "(empty)",
-    note,
-  ].join("\n");
-
-  return [
-    { role: "system", content: system },
-    { role: "user", content: user },
-  ];
-}
-
-function resolveAiProvider(env = process.env, overrides = {}) {
-  const safeEnv = env || {};
-  const model = String(overrides.model || safeEnv.AI_REVIEW_MODEL || "").trim();
-
-  const geminiKey = String(overrides.geminiApiKey || safeEnv.GEMINI_API_KEY || "").trim();
-  if (geminiKey) {
-    return {
-      provider: "gemini",
-      apiKey: geminiKey,
-      models: [...new Set([model, "gemini-2.5-flash", "gemini-2.0-flash"].filter(Boolean))],
-    };
-  }
-
-  const openaiKey = String(overrides.openaiApiKey || safeEnv.OPENAI_API_KEY || "").trim();
-  if (openaiKey) {
-    return {
-      provider: "openai",
-      apiKey: openaiKey,
-      endpoint: "https://api.openai.com/v1/chat/completions",
-      models: [...new Set([model, "gpt-4.1-mini", "gpt-4o-mini"].filter(Boolean))],
-    };
-  }
-
-  const openrouterKey = String(overrides.openrouterApiKey || safeEnv.OPENROUTER_API_KEY || "").trim();
-  if (openrouterKey) {
-    return {
-      provider: "openrouter",
-      apiKey: openrouterKey,
-      endpoint: "https://openrouter.ai/api/v1/chat/completions",
-      models: [...new Set([model, "openai/gpt-4.1-mini", "openai/gpt-4o-mini"].filter(Boolean))],
-    };
-  }
-
-  const customKey = String(overrides.customApiKey || safeEnv.AI_API_KEY || "").trim();
-  const customEndpoint = String(overrides.endpoint || safeEnv.AI_API_BASE_URL || "").trim();
-  if (customKey && customEndpoint) {
-    return {
-      provider: "custom",
-      apiKey: customKey,
-      endpoint: customEndpoint,
-      models: [...new Set([model, "gpt-4o-mini"].filter(Boolean))],
-    };
-  }
-
-  return null;
-}
-
-async function runAiDiffReview({
-  cwd,
-  baseRef,
-  prTitle = "",
-  headRef = "",
-  env = process.env,
-  requireAi = false,
-  model = "",
-  endpoint = "",
-  fetchImpl = globalThis.fetch,
-  ...keyOverrides
-}) {
-  const providerConfig = resolveAiProvider(env, { model, endpoint, ...keyOverrides });
-  if (!providerConfig) {
-    if (requireAi) {
-      return {
-        ok: false,
-        skipped: false,
-        verdict: "ERROR",
-        provider: null,
-        model: null,
-        summary: "REQUIRE_AI_REVIEW=true nhưng chưa cấu hình GEMINI_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY.",
-        issues: [],
-        error: "Missing AI API key",
-      };
-    }
-    return {
-      ok: true,
-      skipped: true,
-      verdict: "SKIPPED",
-      provider: null,
-      model: null,
-      summary: "Chưa cấu hình secret AI (thêm `GEMINI_API_KEY`, `OPENAI_API_KEY` hoặc `OPENROUTER_API_KEY` trong Settings → Secrets → Actions để bật AI review).",
-      issues: [],
-    };
-  }
-  if (typeof fetchImpl !== "function") {
-    return {
-      ok: false,
-      skipped: false,
-      verdict: "ERROR",
-      provider: providerConfig.provider,
-      model: null,
-      summary: "Môi trường Node hiện tại không hỗ trợ fetch cho AI review.",
-      issues: [],
-      error: "Missing fetch",
-    };
-  }
-
-  const filesRes = runCommandSafe("git", ["diff", "--name-only", `${baseRef}...HEAD`], cwd);
-  const changedFiles = filesRes.ok && filesRes.output
-    ? filesRes.output.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-    : [];
-  const statRes = runCommandSafe("git", ["diff", "--stat", `${baseRef}...HEAD`], cwd);
-  const diffRes = runCommandSafe(
-    "git",
-    ["diff", "-U3", `${baseRef}...HEAD`, "--", ".", ":!*.lock", ":!*package-lock.json"],
-    cwd,
+async function inspectCopilotReview({ github, owner, repo, pullNumber, headSha }) {
+  const allReviews = await github.paginate(github.rest.pulls.listReviews, {
+    owner,
+    repo,
+    pull_number: pullNumber,
+    per_page: 100,
+  });
+  const matching = allReviews.filter(
+    (r) => isCopilotLogin(r?.user?.login) && r?.commit_id === headSha,
   );
-  const diffStat = statRes.ok ? statRes.output : "";
-  const diffText = diffRes.ok ? diffRes.output : "";
-
-  if (!diffStat && !diffText && changedFiles.length === 0) {
-    return {
-      ok: true,
-      skipped: false,
-      verdict: "APPROVE",
-      provider: providerConfig.provider,
-      model: "none",
-      summary: "Không có thay đổi mã nguồn nào trong diff.",
-      issues: [],
-    };
+  const latest = pickLatestReview(matching);
+  if (!latest) {
+    return { reviewed: false, state: null, inlineCount: 0, hasErrorBody: false };
   }
-
-  const messages = buildAiPrompt({ prTitle, baseRef, headRef, diffStat, diffText, changedFiles });
-  let lastError = "Unknown error";
-
-  for (const candidateModel of providerConfig.models) {
-    try {
-      let response;
-      if (providerConfig.provider === "gemini") {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(candidateModel)}:generateContent`;
-        response = await fetchImpl(url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-goog-api-key": providerConfig.apiKey,
-          },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: messages[0].content }] },
-            contents: [{ role: "user", parts: [{ text: messages[1].content }] }],
-            generationConfig: {
-              temperature: 0.1,
-              maxOutputTokens: 1200,
-              responseMimeType: "application/json",
-            },
-          }),
-        });
-      } else {
-        response = await fetchImpl(providerConfig.endpoint, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${providerConfig.apiKey}`,
-          },
-          body: JSON.stringify({
-            model: candidateModel,
-            messages,
-            temperature: 0.1,
-            max_tokens: 1200,
-            response_format: { type: "json_object" },
-          }),
-        });
-      }
-
-      if (!response.ok) {
-        const errBody = await response.text().catch(() => "");
-        lastError = `HTTP ${response.status} (${providerConfig.provider}/${candidateModel}): ${errBody.slice(0, 220)}`;
-        if (response.status === 400 || response.status === 404 || response.status === 429) {
-          continue;
-        }
-        break;
-      }
-
-      const data = await response.json();
-      const rawContent = providerConfig.provider === "gemini"
-        ? (data?.candidates?.[0]?.content?.parts || []).map((p) => p?.text || "").join("")
-        : data?.choices?.[0]?.message?.content;
-      const parsed = parseAiReviewResponse(rawContent);
-      return {
-        ok: true,
-        skipped: false,
-        provider: providerConfig.provider,
-        model: candidateModel,
-        ...parsed,
-      };
-    } catch (err) {
-      lastError = `${providerConfig.provider}/${candidateModel}: ${err.message}`;
-    }
-  }
-
+  const inlineComments = await github.paginate(github.rest.pulls.listReviewCommentsForReview, {
+    owner,
+    repo,
+    pull_number: pullNumber,
+    review_id: latest.id,
+    per_page: 100,
+  });
   return {
-    ok: false,
-    skipped: false,
-    verdict: "ERROR",
-    provider: providerConfig.provider,
-    model: providerConfig.models[0] || null,
-    summary: "Không thể hoàn tất AI Code Review.",
-    issues: [],
-    error: lastError,
+    reviewed: true,
+    state: latest.state || "COMMENTED",
+    inlineCount: inlineComments.length,
+    hasErrorBody: ERROR_BODY_PATTERN.test(String(latest.body || "")),
   };
-}
-
-async function runFullReviewChecks({
-  cwd,
-  baseRef,
-  pythonBin = "python",
-  enableAiReview = false,
-  requireAi = false,
-  prTitle = "",
-  headRef = "",
-  env = process.env,
-  endpoint = "",
-  model = "",
-  fetchImpl = globalThis.fetch,
-}) {
-  const report = runLocalReviewChecks({ cwd, baseRef, pythonBin });
-  if (enableAiReview) {
-    const aiReview = await runAiDiffReview({
-      cwd,
-      baseRef,
-      prTitle,
-      headRef,
-      env,
-      requireAi,
-      endpoint,
-      model,
-      fetchImpl,
-    });
-    report.aiReview = aiReview;
-    report.ok = report.ok && Boolean(aiReview.ok && (aiReview.verdict === "APPROVE" || aiReview.verdict === "SKIPPED"));
-  }
-  return report;
 }
 
 async function countUnresolvedCopilotThreads({ github, owner, repo, pullNumber }) {
@@ -580,7 +306,15 @@ async function upsertBranchReviewComment({ github, owner, repo, pullNumber, body
   return created?.data?.id ?? null;
 }
 
-function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThreads = 0 }) {
+function buildDecisionPayload({
+  pr,
+  owner,
+  repo,
+  report,
+  copilotReview = null,
+  unresolvedCopilotThreads = 0,
+  nativeGates = {},
+}) {
   if (!pr || pr.state !== "open" || pr.merged) {
     return { action: "skip", merged: false, comment: null, reason: "PR không còn mở hoặc đã merge." };
   }
@@ -599,6 +333,17 @@ function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThread
   const marker = markerForSha(sha);
   const blockers = [];
 
+  if (nativeGates?.codeql && nativeGates.codeql !== "success" && nativeGates.codeql !== "skipped") {
+    blockers.push(`- **GitHub CodeQL (Python/JS)** thất bại (\`${nativeGates.codeql}\`) — xem chi tiết tại tab Security / Checks của PR.`);
+  }
+  if (
+    nativeGates?.dependencyReview &&
+    nativeGates.dependencyReview !== "success" &&
+    nativeGates.dependencyReview !== "skipped"
+  ) {
+    blockers.push(`- **GitHub Dependency Review** phát hiện lỗi/lỗ hổng phụ thuộc (\`${nativeGates.dependencyReview}\`).`);
+  }
+
   for (const f of report?.findings || []) {
     const loc = f.line ? `\`${f.file}:${f.line}\`` : `\`${f.file}\``;
     blockers.push(`- **[${f.rule}]** ${loc}: ${f.message}`);
@@ -615,18 +360,16 @@ function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThread
   if (report?.checks?.nodeTests && !report.checks.nodeTests.ok) {
     blockers.push(`- **node --test thất bại:**\n\`\`\`\n${report.checks.nodeTests.output}\n\`\`\``);
   }
-  if (report?.aiReview) {
-    if (!report.aiReview.ok) {
-      blockers.push(`- **AI Code Review lỗi (${report.aiReview.error || "API error"}):** ${report.aiReview.summary}`);
-    } else if (!report.aiReview.skipped && report.aiReview.verdict !== "APPROVE") {
-      const label = [report.aiReview.provider, report.aiReview.model].filter(Boolean).join("/") || "AI";
-      blockers.push(`- **AI Code Review (\`${label}\`) yêu cầu chỉnh sửa:** ${report.aiReview.summary}`);
-      for (const issue of report.aiReview.issues || []) {
-        const loc = issue.line ? `\`${issue.file}:${issue.line}\`` : `\`${issue.file}\``;
-        blockers.push(`  - **[AI ${issue.severity}]** ${loc}: ${issue.comment}`);
-      }
-    }
+
+  if (copilotReview?.hasErrorBody) {
+    blockers.push(`- **GitHub Copilot Review** không thể hoàn tất review cho commit \`${shaLabel}\` — tạm dừng tự động merge.`);
+  } else if (copilotReview?.state === "CHANGES_REQUESTED" || (copilotReview?.inlineCount || 0) > 0) {
+    const details = [];
+    if (copilotReview.state === "CHANGES_REQUESTED") details.push("trạng thái `CHANGES_REQUESTED`");
+    if (copilotReview.inlineCount > 0) details.push(`**${copilotReview.inlineCount}** inline comment`);
+    blockers.push(`- **GitHub Copilot Review** phát hiện vấn đề (${details.join(", ")}) cần xử lý.`);
   }
+
   if (unresolvedCopilotThreads > 0) {
     blockers.push(`- Còn **${unresolvedCopilotThreads}** review thread của Copilot chưa được resolve.`);
   }
@@ -642,7 +385,7 @@ function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThread
         marker,
         `❌ **Branch PR Auto Review (\`${shaLabel}\` → \`${pr.base?.ref || "target"}\`) phát hiện vấn đề — tạm dừng merge:**`,
         blockers.join("\n"),
-        "Vui lòng sửa các mục trên và push commit mới để Action tự động review & merge lại.",
+        "Vui lòng sửa các mục trên và mở/cập nhật PR để Action tự động kiểm tra & merge lại.",
       ].join("\n\n"),
     };
   }
@@ -650,18 +393,20 @@ function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThread
   const lines = [
     marker,
     `✅ **Branch PR Auto Review OK** cho commit \`${shaLabel}\` → \`${pr.base?.ref || "target"}\` (${report?.changedFilesCount ?? 0} file thay đổi):`,
-    "- Static security & safety diff review: **0 vấn đề**",
-    "- `py_compile`, `node --check`, `pytest` & `node --test`: **Pass**",
   ];
-  if (report?.aiReview) {
-    if (report.aiReview.skipped) {
-      lines.push(`- AI Code Review: **Chưa bật** — ${report.aiReview.summary}`);
-    } else {
-      const label = [report.aiReview.provider, report.aiReview.model].filter(Boolean).join("/") || "AI";
-      lines.push(`- AI Code Review (\`${label}\`): **APPROVE** — ${report.aiReview.summary}`);
-    }
+  if (nativeGates?.codeql === "success") {
+    lines.push("- GitHub CodeQL (Python & JavaScript): **Pass**");
   }
-  lines.push("- Copilot review threads & mergeability: **Sạch**");
+  if (nativeGates?.dependencyReview === "success") {
+    lines.push("- GitHub Dependency Review: **Pass**");
+  }
+  lines.push("- Static security & trading-safety diff review: **0 vấn đề**");
+  lines.push("- `py_compile`, `node --check`, `pytest` & `node --test`: **Pass**");
+  lines.push(
+    copilotReview?.reviewed
+      ? "- GitHub Copilot Review: **OK (0 vấn đề)**"
+      : "- GitHub Copilot Review: **Sạch (0 thread chưa resolve)**",
+  );
   lines.push("Đang tự động squash-merge PR.");
 
   return {
@@ -671,9 +416,26 @@ function buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThread
   };
 }
 
-async function applyBranchPrReviewDecision({ github, context, core, pr, report, unresolvedCopilotThreads = 0 }) {
+async function applyBranchPrReviewDecision({
+  github,
+  context,
+  core,
+  pr,
+  report,
+  copilotReview = null,
+  unresolvedCopilotThreads = 0,
+  nativeGates = {},
+}) {
   const { owner, repo } = context.repo;
-  const decision = buildDecisionPayload({ pr, owner, repo, report, unresolvedCopilotThreads });
+  const decision = buildDecisionPayload({
+    pr,
+    owner,
+    repo,
+    report,
+    copilotReview,
+    unresolvedCopilotThreads,
+    nativeGates,
+  });
   if (decision.action === "skip") {
     core.info(`Bỏ qua PR #${pr?.number}: ${decision.reason}`);
     return decision;
@@ -722,19 +484,6 @@ function parseCliArgs(argv) {
     } else if (argv[i] === "--python" && argv[i + 1]) {
       args.python = argv[i + 1];
       i += 1;
-    } else if (argv[i] === "--ai") {
-      args.ai = true;
-    } else if (argv[i] === "--title" && argv[i + 1]) {
-      args.title = argv[i + 1];
-      i += 1;
-    } else if (argv[i] === "--head" && argv[i + 1]) {
-      args.head = argv[i + 1];
-      i += 1;
-    } else if (argv[i] === "--model" && argv[i + 1]) {
-      args.model = argv[i + 1];
-      i += 1;
-    } else if (argv[i] === "--require-ai") {
-      args.requireAi = true;
     }
   }
   return args;
@@ -742,28 +491,17 @@ function parseCliArgs(argv) {
 
 if (require.main === module) {
   const cli = parseCliArgs(process.argv.slice(2));
-  (async () => {
-    const report = await runFullReviewChecks({
-      cwd: process.cwd(),
-      baseRef: cli.base || "origin/main",
-      pythonBin: cli.python || "python",
-      enableAiReview: Boolean(cli.ai),
-      requireAi: Boolean(cli.requireAi || process.env.REQUIRE_AI_REVIEW === "true"),
-      prTitle: cli.title || "",
-      headRef: cli.head || "",
-      env: process.env,
-      model: cli.model || process.env.AI_REVIEW_MODEL || "",
-    });
-    const json = JSON.stringify(report, null, 2);
-    if (cli.out) {
-      fs.writeFileSync(cli.out, json, "utf8");
-    } else {
-      process.stdout.write(`${json}\n`);
-    }
-  })().catch((err) => {
-    process.stderr.write(`${err?.stack || err}\n`);
-    process.exit(1);
+  const report = runLocalReviewChecks({
+    cwd: process.cwd(),
+    baseRef: cli.base || "origin/main",
+    pythonBin: cli.python || "python",
   });
+  const json = JSON.stringify(report, null, 2);
+  if (cli.out) {
+    fs.writeFileSync(cli.out, json, "utf8");
+  } else {
+    process.stdout.write(`${json}\n`);
+  }
 }
 
 module.exports = {
@@ -772,12 +510,8 @@ module.exports = {
   isCopilotLogin,
   hasReviewedShaComment,
   auditDiffLines,
-  parseAiReviewResponse,
-  buildAiPrompt,
-  resolveAiProvider,
-  runAiDiffReview,
   runLocalReviewChecks,
-  runFullReviewChecks,
+  inspectCopilotReview,
   countUnresolvedCopilotThreads,
   buildDecisionPayload,
   applyBranchPrReviewDecision,
