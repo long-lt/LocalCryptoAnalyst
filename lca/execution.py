@@ -27,6 +27,12 @@ def entry_client_id(identity: str) -> str:
     return f"lca_{identity[:20]}"
 
 
+def exit_client_order_id(identity: str) -> str:
+    """Stable, Binance-safe ID used to recover a MARKET close after a lost response."""
+    digest = hashlib.sha256(f"exit:{identity}".encode("utf-8")).hexdigest()[:24]
+    return f"lca_x_{digest}"
+
+
 def _definitely_rejected(exc: Exception) -> bool:
     """True only when Binance answered with an explicit 4xx rejection of this request."""
     match = re.search(r"HTTP 4\d\d \((-\d+):", str(exc))
@@ -156,8 +162,9 @@ class PaperBroker:
         fee_bps: float | None = None,
         slippage_bps: float | None = None,
         client_id: str = "",
+        before_entry=None,
     ) -> dict:
-        _ = client_id
+        _ = client_id, before_entry
         sym = normalize_symbol(symbol)
         rules = await self._rules(sym)
         sign = 1 if direction == "LONG" else -1
@@ -215,8 +222,8 @@ class PaperBroker:
         exit_fee = fill * float(pos["quantity"]) * (float(fee_bps) / 10_000.0)
         return {"exit_price": fill, "exit_fee": exit_fee, "exchange_order_id": None}
 
-    async def reconcile(self, open_positions: list[dict]) -> dict:
-        _ = open_positions
+    async def reconcile(self, open_positions: list[dict], *, fee_bps: float = 5.0) -> dict:
+        _ = open_positions, fee_bps
         return {"mode": "paper", "synced": True, "exchange_closed": [], "balance": None}
 
 
@@ -553,6 +560,7 @@ class BinanceFuturesBroker:
         fee_bps: float | None = None,
         slippage_bps: float | None = None,
         client_id: str = "",
+        before_entry=None,
     ) -> dict:
         _ = slippage_bps
         if not self.entries_enabled:
@@ -569,6 +577,8 @@ class BinanceFuturesBroker:
 
         lev_int = max(1, int(round(float(leverage))))
         await self._set_margin_and_leverage(sym, lev_int)
+        if before_entry is not None:
+            before_entry()
 
         entry_side = "BUY" if direction == "LONG" else "SELL"
         exit_side = "SELL" if direction == "LONG" else "BUY"
@@ -717,6 +727,249 @@ class BinanceFuturesBroker:
                 warnings.append(f"SL mới {new_sl_id} đã hoạt động nhưng chưa hủy được SL cũ {old_sl_id}: {exc}")
         return {"stop": float(q_stop), "sl_order_id": new_sl_id, "warnings": warnings}
 
+    async def _summarize_close_order(
+        self, pos: dict, order: dict, expected_qty: float, fee_bps: float
+    ) -> dict | None:
+        """Confirm a close from the exact order's fills, not the account's latest arbitrary trade."""
+        symbol = normalize_symbol(pos["symbol"])
+        closing_side = "SELL" if pos["direction"] == "LONG" else "BUY"
+        order_id = order.get("orderId")
+        if order_id is None:
+            return None
+        if order.get("symbol") not in (None, symbol):
+            return None
+        if order.get("side") not in (None, closing_side):
+            return None
+        if str(order.get("status") or "").upper() != "FILLED":
+            return None
+
+        # Local quantities may contain floating-point subtraction residue after TP1.
+        # Keep tolerance below one lot, even for minimum-size positions.
+        rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(symbol))
+        tolerance = min(float(rules.step_size) * 0.01, float(expected_qty) * 1e-8)
+        executed = float(order.get("executedQty") or 0.0)
+        if not isfinite(executed) or executed <= 0 or abs(executed - expected_qty) > tolerance:
+            return None
+
+        trade_params: dict[str, object] = {
+            "symbol": symbol,
+            "orderId": int(order_id),
+            "limit": 1000,
+        }
+        raw_ts = order.get("updateTime") or order.get("time")
+        if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts > 0:
+            # Keep startTime/endTime within Binance's 7-day window without fromId.
+            half_window_ms = 3 * 86_400_000
+            trade_params["startTime"] = max(0, raw_ts - half_window_ms)
+            trade_params["endTime"] = raw_ts + half_window_ms
+        trades = await self.binance.signed("GET", "/fapi/v1/userTrades", **trade_params)
+        rows = [
+            row for row in (trades if isinstance(trades, list) else [])
+            if isinstance(row, dict)
+            and str(row.get("orderId")) == str(order_id)
+            and row.get("side") in (None, closing_side)
+            and _d(row.get("qty")) > 0
+            and _d(row.get("price")) > 0
+        ]
+        if not rows:
+            return None
+        total_qty = sum((_d(row.get("qty")) for row in rows), Decimal("0"))
+        if abs(float(total_qty) - float(expected_qty)) > tolerance:
+            return None
+        quote = sum(
+            (_d(row.get("qty")) * _d(row.get("price")) for row in rows),
+            Decimal("0"),
+        )
+        exit_price = float(quote / total_qty)
+        all_usdt_fee = all(
+            str(row.get("commissionAsset") or "USDT").upper() == "USDT"
+            for row in rows
+        )
+        if all_usdt_fee:
+            exit_fee = float(sum(
+                (_d(row.get("commission")) for row in rows), Decimal("0")
+            ))
+            fee_estimated = False
+        else:
+            # BNB-discounted commissions need an asset conversion; use configured bps
+            # explicitly as an estimate instead of misreading BNB as USDT.
+            exit_fee = exit_price * float(expected_qty) * (float(fee_bps) / 10_000.0)
+            fee_estimated = True
+        return {
+            "exit_price": exit_price,
+            "exit_fee": exit_fee,
+            "fee_estimated": fee_estimated,
+            "exchange_order_id": str(order_id),
+        }
+
+    async def _confirmed_close_execution(self, pos: dict, expected_qty: float, fee_bps: float) -> dict | None:
+        """Prove the close using our deterministic MARKET ID or this position's own SL/TP."""
+        symbol = normalize_symbol(pos["symbol"])
+        seen: set[str] = set()
+
+        async def _try_confirm(order: dict | None) -> dict | None:
+            if not isinstance(order, dict):
+                return None
+            oid = str(order.get("orderId") or "")
+            if not oid or oid in seen:
+                return None
+            seen.add(oid)
+            return await self._summarize_close_order(pos, order, expected_qty, fee_bps)
+
+        # Our own MARKET close remains recoverable if the response or SQLite write was lost.
+        # Confirm immediately so transient errors on SL/TP lookups cannot block a proven MARKET close.
+        close_cid = exit_client_order_id(str(pos["id"]))
+        try:
+            order = await self.binance.signed(
+                "GET", "/fapi/v1/order", symbol=symbol, origClientOrderId=close_cid
+            )
+            summary = await _try_confirm(order)
+            if summary is not None:
+                return summary
+        except DataError as exc:
+            if not _is_order_not_found(exc):
+                raise ExecutionError(f"Không truy vấn được lệnh đóng {symbol} theo client ID: {exc}") from exc
+
+        # A server-side SL/TP can close the position while the bot is offline.
+        for key in ("sl_order_id", "tp_order_id"):
+            stored_id = str(pos.get(key) or "")
+            if not stored_id:
+                continue
+            actual_order_id = stored_id
+            if stored_id.startswith("algo:"):
+                algo_id = stored_id.split(":", 1)[1]
+                try:
+                    algo = await self.binance.signed(
+                        "GET", "/fapi/v1/algoOrder", algoId=int(algo_id)
+                    )
+                except DataError as exc:
+                    if _is_order_not_found(exc):
+                        continue
+                    raise ExecutionError(f"Không đọc được Algo {algo_id} khi xác minh đóng lệnh: {exc}") from exc
+                actual_order_id = str((algo or {}).get("actualOrderId") or "")
+                if not actual_order_id:
+                    continue
+            try:
+                order = await self.binance.signed(
+                    "GET", "/fapi/v1/order", symbol=symbol, orderId=int(actual_order_id)
+                )
+                summary = await _try_confirm(order)
+                if summary is not None:
+                    return summary
+            except DataError as exc:
+                if not _is_order_not_found(exc):
+                    raise ExecutionError(f"Không truy vấn được order {actual_order_id}: {exc}") from exc
+
+        return None
+
+    async def _verify_position_stop(
+        self,
+        pos: dict,
+        algo_by_id: dict[str, dict],
+        plain_by_key: dict[tuple[str, str], dict],
+    ) -> tuple[str, str | None]:
+        """Return (state, detail) for the position's native protective stop."""
+        symbol = normalize_symbol(pos["symbol"])
+        stored_id = str(pos.get("sl_order_id") or "")
+        if not stored_id:
+            return "missing", f"{symbol}: thiếu sl_order_id trong SQLite"
+        expected_side = "SELL" if pos["direction"] == "LONG" else "BUY"
+        expected_qty = _d(pos.get("quantity"))
+
+        if stored_id.startswith("algo:"):
+            algo_id = stored_id.split(":", 1)[1]
+            row = algo_by_id.get(algo_id)
+            if row is None:
+                try:
+                    row = await self.binance.signed(
+                        "GET", "/fapi/v1/algoOrder", algoId=int(algo_id)
+                    )
+                except DataError as exc:
+                    if _is_order_not_found(exc):
+                        return "missing", f"{symbol}: không tìm thấy SL Algo {algo_id} trên sàn"
+                    return "unknown", f"{symbol}: không xác minh được SL Algo {algo_id}: {exc}"
+            status = str(row.get("algoStatus") or "UNKNOWN").upper()
+            if row.get("symbol") not in (None, symbol) or row.get("side") not in (None, expected_side):
+                return "invalid", f"{symbol}: SL Algo {algo_id} sai symbol/side"
+            order_type = str(row.get("orderType") or row.get("type") or "").upper()
+            if order_type and order_type not in ("STOP_MARKET", "STOP"):
+                return "invalid", f"{symbol}: Algo {algo_id} không phải Stop order ({order_type})"
+            if status != "NEW":
+                return "inactive", f"{symbol}: SL Algo {algo_id} ở trạng thái {status}"
+            rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(symbol))
+            close_position = row.get("closePosition") is True or str(row.get("closePosition")).lower() == "true"
+            reduce_only = row.get("reduceOnly") is True or str(row.get("reduceOnly")).lower() == "true"
+            if not (close_position or reduce_only):
+                return "invalid", f"{symbol}: SL Algo {algo_id} không có closePosition/reduceOnly"
+            if not close_position:
+                stop_qty = _d(row.get("quantity") if row.get("quantity") is not None else row.get("origQty"))
+                qty_tol = min(rules.step_size * Decimal("0.01"), expected_qty * Decimal("0.00000001"))
+                if stop_qty <= 0 or stop_qty + qty_tol < expected_qty:
+                    return (
+                        "invalid",
+                        f"{symbol}: SL Algo {algo_id} không đủ khối lượng bảo vệ ({stop_qty} < {expected_qty})",
+                    )
+            trigger = _d(row.get("triggerPrice"))
+            expected_stop = _d(pos.get("stop"))
+            if trigger <= 0 or expected_stop <= 0:
+                return "invalid", f"{symbol}: thiếu triggerPrice hoặc SL local để xác minh Algo {algo_id}"
+            if abs(trigger - expected_stop) > rules.tick_size:
+                return "invalid", f"{symbol}: trigger SL Algo {algo_id} ({trigger}) lệch SL local ({expected_stop})"
+            return "active", None
+
+        row = plain_by_key.get((symbol, stored_id))
+        if row is None:
+            try:
+                row = await self.binance.signed(
+                    "GET", "/fapi/v1/order", symbol=symbol, orderId=int(stored_id)
+                )
+            except DataError as exc:
+                if _is_order_not_found(exc):
+                    return "missing", f"{symbol}: không tìm thấy SL legacy {stored_id} trên sàn"
+                return "unknown", f"{symbol}: không xác minh được SL legacy {stored_id}: {exc}"
+        status = str(row.get("status") or "UNKNOWN").upper()
+        if status != "NEW":
+            return "inactive", f"{symbol}: SL legacy {stored_id} ở trạng thái {status}"
+        if row.get("symbol") not in (None, symbol) or row.get("side") not in (None, expected_side):
+            return "invalid", f"{symbol}: SL legacy {stored_id} sai symbol/side"
+        order_type = str(row.get("type") or "").upper()
+        if order_type and order_type not in ("STOP_MARKET", "STOP"):
+            return "invalid", f"{symbol}: legacy order {stored_id} không phải Stop order ({order_type})"
+        rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(symbol))
+        close_position = row.get("closePosition") is True or str(row.get("closePosition")).lower() == "true"
+        reduce_only = row.get("reduceOnly") is True or str(row.get("reduceOnly")).lower() == "true"
+        if not (close_position or reduce_only):
+            return "invalid", f"{symbol}: SL legacy {stored_id} không có closePosition/reduceOnly"
+        if not close_position:
+            stop_qty = _d(row.get("origQty") if row.get("origQty") is not None else row.get("quantity"))
+            qty_tol = min(rules.step_size * Decimal("0.01"), expected_qty * Decimal("0.00000001"))
+            if stop_qty <= 0 or stop_qty + qty_tol < expected_qty:
+                return (
+                    "invalid",
+                    f"{symbol}: SL legacy {stored_id} không đủ khối lượng bảo vệ ({stop_qty} < {expected_qty})",
+                )
+        stop_price = _d(row.get("stopPrice"))
+        expected_stop = _d(pos.get("stop"))
+        if stop_price <= 0 or expected_stop <= 0:
+            return "invalid", f"{symbol}: thiếu stopPrice hoặc SL local để xác minh legacy stop {stored_id}"
+        if abs(stop_price - expected_stop) > rules.tick_size:
+            return "invalid", f"{symbol}: stopPrice legacy {stored_id} lệch SL local"
+        return "active", None
+
+    async def _cancel_position_orders(self, pos: dict) -> list[str]:
+        """Cancel only the Algo/legacy order IDs persisted for this bot-owned position."""
+        warnings: list[str] = []
+        symbol = normalize_symbol(pos["symbol"])
+        for key in ("sl_order_id", "tp_order_id", "tp1_order_id"):
+            order_id = pos.get(key)
+            if not order_id:
+                continue
+            try:
+                await self._cancel_algo_or_legacy_order(symbol, str(order_id))
+            except ExecutionError as exc:
+                warnings.append(str(exc))
+        return warnings
+
     async def close_position(
         self,
         pos: dict,
@@ -732,11 +985,11 @@ class BinanceFuturesBroker:
         sym = normalize_symbol(pos["symbol"])
         cleanup_warnings: list[str] = []
         risk_rows = await self.binance.signed("GET", "/fapi/v2/positionRisk", symbol=sym)
-        raw_amt = 0.0
-        for row in risk_rows if isinstance(risk_rows, list) else []:
-            if row.get("symbol") == sym:
-                raw_amt = float(row.get("positionAmt") or 0.0)
-                break
+        row = next((r for r in risk_rows if isinstance(r, dict) and r.get("symbol") == sym), {})
+        amount = _d(row.get("positionAmt"), "NaN")
+        if not amount.is_finite():
+            raise ExecutionUnknown(f"Thiếu số lượng vị thế {sym} trên sàn; giữ nguyên lệnh bảo vệ")
+        raw_amt = float(amount)
         expected_sign = 1 if pos["direction"] == "LONG" else -1
         if raw_amt and raw_amt * expected_sign <= 0:
             raise ExecutionError(
@@ -744,55 +997,60 @@ class BinanceFuturesBroker:
             )
 
         amt = abs(raw_amt)
+        expected_qty = float(pos["quantity"])
         if amt <= 0:
-            # The exchange may already have closed the position. Clean up only this bot's known order IDs.
-            for key in ("sl_order_id", "tp_order_id", "tp1_order_id"):
-                order_id = pos.get(key)
-                if not order_id:
-                    continue
-                try:
-                    await self._cancel_algo_or_legacy_order(sym, str(order_id))
-                except ExecutionError as exc:
-                    cleanup_warnings.append(str(exc))
-            trades = await self.binance.signed("GET", "/fapi/v1/userTrades", symbol=sym, limit=5)
-            last_trade = trades[-1] if isinstance(trades, list) and trades else None
-            exit_price = float(last_trade["price"]) if last_trade else float(mark_price)
-            exit_fee = abs(float(last_trade.get("commission") or 0.0)) if last_trade else (
-                exit_price * float(pos["quantity"]) * (float(fee_bps) / 10_000.0)
-            )
-            return {
-                "exit_price": exit_price,
-                "exit_fee": exit_fee,
-                "exchange_order_id": None,
-                "warnings": cleanup_warnings,
-            }
+            confirmed = await self._confirmed_close_execution(pos, expected_qty, fee_bps)
+            cleanup_warnings.extend(await self._cancel_position_orders(pos))
+            if confirmed is None:
+                raise ExecutionUnknown(
+                    f"{sym} đã flat trên Binance nhưng không xác minh được fill đóng của vị thế {pos['id']}; "
+                    "đã hủy best-effort các lệnh bảo vệ thuộc bot, không ghi nhận PnL và không giả định giá thoát"
+                    + (f" · {'; '.join(cleanup_warnings)}" if cleanup_warnings else "")
+                )
+            if confirmed.get("fee_estimated"):
+                cleanup_warnings.append(
+                    "Phí thoát dùng ước lượng theo fee_bps vì commission được thu bằng tài sản không phải USDT"
+                )
+            return {**confirmed, "warnings": cleanup_warnings}
 
         rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(sym))
-        expected_qty = float(pos["quantity"])
-        tolerance = max(float(rules.step_size), expected_qty * 1e-6)
-        if abs(amt - expected_qty) > tolerance:
+        q_qty = rules.quantize_qty(amt)
+        tolerance = min(float(rules.step_size) * 0.01, expected_qty * 1e-8)
+        if q_qty <= 0 or abs(float(q_qty) - expected_qty) > tolerance or abs(amt - expected_qty) > tolerance:
             raise ExecutionError(
-                f"Khối lượng Binance {amt:g} {sym} lệch vị thế bot {expected_qty:g}; "
+                f"Khối lượng Binance {amt:g} {sym} (làm tròn {_fmt_dec(q_qty)}) lệch vị thế bot {expected_qty:g}; "
                 "không tự đóng để tránh tác động vị thế ngoài bot"
             )
-
-        q_qty = rules.quantize_qty(amt)
         exit_side = "SELL" if pos["direction"] == "LONG" else "BUY"
-        # Keep exchange protection in place until the reduce-only market exit is fully confirmed.
-        order = await self.binance.signed(
-            "POST",
-            "/fapi/v1/order",
-            symbol=sym,
-            side=exit_side,
-            type="MARKET",
-            quantity=_fmt_dec(q_qty),
-            reduceOnly="true",
-            newOrderRespType="RESULT",
-        )
+        close_cid = exit_client_order_id(str(pos["id"]))
+        try:
+            order = await self.binance.signed(
+                "POST",
+                "/fapi/v1/order",
+                symbol=sym,
+                side=exit_side,
+                type="MARKET",
+                quantity=_fmt_dec(q_qty),
+                reduceOnly="true",
+                newClientOrderId=close_cid,
+                newOrderRespType="RESULT",
+            )
+        except DataError as submit_error:
+            # A timeout can occur after Binance accepted the close. Recover by our stable ID;
+            # never submit a second MARKET close blindly.
+            try:
+                order = await self.binance.signed(
+                    "GET", "/fapi/v1/order", symbol=sym, origClientOrderId=close_cid
+                )
+            except DataError as lookup_error:
+                raise ExecutionUnknown(
+                    f"Không rõ trạng thái lệnh đóng {sym}; đã tra client ID nhưng chưa xác minh được: {lookup_error}"
+                ) from submit_error
+
         exit_price = float(order.get("avgPrice") or 0.0)
         exec_qty = float(order.get("executedQty") or 0.0)
         if exec_qty <= 0 or exit_price <= 0:
-            raise ExecutionError(
+            raise ExecutionUnknown(
                 f"Lệnh đóng {sym} chưa có khớp lệnh xác nhận; giữ nguyên SL/TP bảo vệ"
             )
         if abs(exec_qty - float(q_qty)) > tolerance:
@@ -800,32 +1058,54 @@ class BinanceFuturesBroker:
                 f"Lệnh đóng {sym} chỉ khớp {exec_qty:g}/{float(q_qty):g}; "
                 "vị thế chưa được đánh dấu đóng và SL/TP vẫn được giữ"
             )
+        confirmed = await self._summarize_close_order(pos, order, expected_qty, fee_bps)
+        if confirmed is None:
+            raise ExecutionUnknown(
+                f"Lệnh đóng {sym} đã báo khớp nhưng userTrades chưa xác nhận đủ fill; "
+                "giữ vị thế local để đối soát lại, không gửi lệnh đóng trùng"
+            )
 
-        for key in ("sl_order_id", "tp_order_id", "tp1_order_id"):
-            order_id = pos.get(key)
-            if not order_id:
-                continue
-            try:
-                await self._cancel_algo_or_legacy_order(sym, str(order_id))
-            except ExecutionError as exc:
-                cleanup_warnings.append(str(exc))
+        cleanup_warnings.extend(await self._cancel_position_orders(pos))
+        if confirmed.get("fee_estimated"):
+            cleanup_warnings.append(
+                "Phí thoát dùng ước lượng theo fee_bps vì commission được thu bằng tài sản không phải USDT"
+            )
+        return {**confirmed, "warnings": cleanup_warnings}
 
-        exit_fee = exit_price * exec_qty * (float(fee_bps) / 10_000.0)
-        return {
-            "exit_price": exit_price,
-            "exit_fee": exit_fee,
-            "exchange_order_id": str(order.get("orderId") or "") or None,
-            "warnings": cleanup_warnings,
-        }
-
-    async def reconcile(self, open_positions: list[dict]) -> dict:
+    async def available_balance(self) -> float:
+        """USDT the exchange will currently accept as margin. Raises rather than guessing."""
         self._assert_armed()
+        rows = await self.binance.signed("GET", "/fapi/v2/balance")
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict) and row.get("asset") == "USDT":
+                value = _d(row.get("availableBalance"), "-1")
+                if value.is_finite() and value >= 0:
+                    return float(value)
+        raise ExecutionError("Binance không trả số dư USDT khả dụng")
+
+    async def reconcile(self, open_positions: list[dict], *, fee_bps: float = 5.0) -> dict:
+        """Reconcile local positions, closing fills and native Binance protection."""
+        self._assert_armed()
+        await self._assert_one_way_mode()
         risk_rows = await self.binance.signed("GET", "/fapi/v2/positionRisk")
         balances = await self.binance.signed("GET", "/fapi/v2/balance")
+        open_algos = await self.binance.signed("GET", "/fapi/v1/openAlgoOrders")
+        open_orders = await self.binance.signed("GET", "/fapi/v1/openOrders")
+
+        if not isinstance(risk_rows, list) or any(not isinstance(row, dict) for row in risk_rows):
+            raise ExecutionError("Phản hồi positionRisk của Binance không đúng định dạng danh sách")
         by_symbol = {
-            row["symbol"]: row
-            for row in (risk_rows if isinstance(risk_rows, list) else [])
-            if isinstance(row, dict) and row.get("symbol")
+            row["symbol"]: row for row in risk_rows
+            if row.get("symbol")
+        }
+        algo_by_id = {
+            str(row.get("algoId")): row for row in (open_algos if isinstance(open_algos, list) else [])
+            if isinstance(row, dict) and row.get("algoId") is not None
+        }
+        plain_by_id = {
+            (normalize_symbol(row["symbol"]), str(row.get("orderId"))): row
+            for row in (open_orders if isinstance(open_orders, list) else [])
+            if isinstance(row, dict) and row.get("symbol") and row.get("orderId") is not None
         }
         usdt_bal = next(
             (b for b in (balances if isinstance(balances, list) else []) if b.get("asset") == "USDT"),
@@ -836,16 +1116,121 @@ class BinanceFuturesBroker:
             "available": float(usdt_bal.get("availableBalance") or 0.0),
         } if usdt_bal else None
 
+        managed = [
+            pos for pos in open_positions
+            if pos.get("execution_mode", self.mode) == self.mode
+        ]
+        local_by_symbol: dict[str, list[dict]] = {}
+        for pos in managed:
+            local_by_symbol.setdefault(normalize_symbol(pos["symbol"]), []).append(pos)
+
+        issues: list[str] = []
+        position_mismatches: list[dict] = []
+        unprotected_positions: list[dict] = []
+        unverified_closes: list[dict] = []
         exchange_closed = []
-        for pos in open_positions:
-            sym = pos["symbol"]
-            row = by_symbol.get(sym) or {}
-            amt = abs(float(row.get("positionAmt") or 0.0))
-            if amt == 0.0:
-                trades = await self.binance.signed("GET", "/fapi/v1/userTrades", symbol=sym, limit=5)
-                last_trade = trades[-1] if isinstance(trades, list) and trades else None
-                exit_price = float(last_trade["price"]) if last_trade else float(pos["entry"])
-                exchange_closed.append({"pos_id": pos["id"], "symbol": sym, "exit_price": exit_price})
+        for symbol, local_rows in local_by_symbol.items():
+            if len(local_rows) > 1:
+                detail = f"{symbol}: có {len(local_rows)} vị thế local cùng một hợp đồng"
+                issues.append(detail)
+                position_mismatches.append({"symbol": symbol, "reason": "duplicate_local_positions"})
+                continue
+
+            pos = local_rows[0]
+            exchange = by_symbol.get(symbol) or {}
+            amount = _d(exchange.get("positionAmt"), "NaN")
+            if not amount.is_finite():
+                issues.append(f"{symbol}: thiếu số lượng vị thế trên sàn; giữ nguyên lệnh bảo vệ")
+                position_mismatches.append({"symbol": symbol, "reason": "missing_position_amount"})
+                continue
+            signed_amount = float(amount)
+            expected_sign = 1 if pos["direction"] == "LONG" else -1
+            if abs(signed_amount) <= 0.0:
+                confirmed = await self._confirmed_close_execution(pos, float(pos["quantity"]), fee_bps)
+                cleanup_warnings = await self._cancel_position_orders(pos)
+                if confirmed is None:
+                    detail = (
+                        f"{symbol}: sàn đang flat nhưng không tìm được lệnh thoát và đủ closing fills "
+                        "thuộc vị thế bot; đã hủy best-effort lệnh bảo vệ bot và cần đối soát thủ công"
+                    )
+                    issues.append(detail)
+                    issues.extend(cleanup_warnings)
+                    unverified_closes.append({
+                        "pos_id": pos["id"], "symbol": symbol,
+                        "reason": detail, "warnings": cleanup_warnings,
+                    })
+                else:
+                    if confirmed.get("fee_estimated"):
+                        confirmed.setdefault("warnings", []).append(
+                            "Phí thoát dùng ước lượng theo fee_bps do commission không phải USDT"
+                        )
+                    confirmed.setdefault("warnings", []).extend(cleanup_warnings)
+                    issues.extend(cleanup_warnings)
+                    exchange_closed.append({"pos_id": pos["id"], "symbol": symbol, **confirmed})
+                continue
+
+            rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(symbol))
+            expected_qty = float(pos["quantity"])
+            actual_qty = abs(signed_amount)
+            tolerance = max(float(rules.step_size), expected_qty * 1e-6)
+            reason = None
+            if signed_amount * expected_sign <= 0:
+                reason = "position_side_mismatch"
+            elif abs(actual_qty - expected_qty) > tolerance:
+                reason = "position_quantity_mismatch"
+            if reason:
+                detail = (
+                    f"{symbol}: Binance positionAmt={signed_amount:g}, local={expected_sign * expected_qty:g}; "
+                    "không tự đóng vì có thể gồm vị thế/lệnh ngoài bot"
+                )
+                issues.append(detail)
+                position_mismatches.append({
+                    "symbol": symbol, "reason": reason,
+                    "exchange_position_amt": signed_amount, "local_quantity": expected_sign * expected_qty,
+                })
+                continue
+
+            stop_state, stop_detail = await self._verify_position_stop(pos, algo_by_id, plain_by_id)
+            if stop_state != "active":
+                detail = stop_detail or f"{symbol}: không xác minh được Stop Loss native đang hoạt động"
+                issues.append(detail)
+                unprotected_positions.append({
+                    "pos_id": pos["id"], "symbol": symbol, "stop_state": stop_state, "detail": detail,
+                })
+
+        tracked_symbols = set(local_by_symbol)
+        untracked_exchange_positions = []
+        for symbol, row in by_symbol.items():
+            amount = float(row.get("positionAmt") or 0.0)
+            if abs(amount) > 0 and symbol not in tracked_symbols:
+                item = {
+                    "symbol": symbol,
+                    "positionAmt": amount,
+                    "entryPrice": float(row.get("entryPrice") or 0.0),
+                    "unrealizedProfit": float(row.get("unRealizedProfit") or 0.0),
+                }
+                untracked_exchange_positions.append(item)
+                issues.append(
+                    f"{symbol}: phát hiện vị thế Binance không được quản lý trong SQLite; không tự can thiệp"
+                )
+
+        saved_algo_ids = {
+            str(pos.get(key) or "").split(":", 1)[1]
+            for pos in managed for key in ("sl_order_id", "tp_order_id", "tp1_order_id")
+            if str(pos.get(key) or "").startswith("algo:")
+        }
+        orphan_algo_orders = []
+        for algo_id, row in algo_by_id.items():
+            client_id = str(row.get("clientAlgoId") or "")
+            if client_id.startswith("lca_") and algo_id not in saved_algo_ids:
+                orphan_algo_orders.append({
+                    "algo_id": algo_id, "symbol": row.get("symbol"),
+                    "client_algo_id": client_id, "status": row.get("algoStatus"),
+                })
+                issues.append(
+                    f"Algo order {algo_id} ({row.get('symbol', 'unknown')}) mang clientAlgoId của bot "
+                    "nhưng không thuộc vị thế local đang mở"
+                )
 
         active_exchange = [
             {
@@ -859,8 +1244,18 @@ class BinanceFuturesBroker:
         ]
         return {
             "mode": self.mode,
-            "synced": True,
+            "synced": not issues,
+            "entries_blocked": bool(issues),
+            "issues": issues,
             "exchange_closed": exchange_closed,
+            "unverified_closes": unverified_closes,
+            "position_mismatches": position_mismatches,
+            "unprotected_positions": unprotected_positions,
+            "untracked_exchange_positions": untracked_exchange_positions,
+            "orphan_algo_orders": orphan_algo_orders,
             "balance": balance_summary,
             "exchange_positions": active_exchange,
+            "open_algo_orders": len(algo_by_id),
+            "open_legacy_orders": len(plain_by_id),
+            "managed_local_positions": len(managed),
         }

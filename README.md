@@ -20,10 +20,13 @@ Bot giao dịch **Binance USDⓈ-M Futures** chạy cục bộ theo kiến trúc
      - `paper` (mặc định): Mô phỏng trượt giá (`PAPER_SLIPPAGE_BPS`), làm tròn tick/lot theo `SymbolRules` của sàn.
      - `testnet` / `live` (`BinanceFuturesBroker`): Ký HMAC-SHA256 (`Binance.signed()`), thiết lập isolated margin & đòn bẩy, đặt lệnh vào `MARKET`, và đặt SL/TP/TP1 conditional qua Binance Algo Service (`POST /fapi/v1/algoOrder`). Lệnh mới được đọc lại để xác minh trạng thái `NEW`; TP1 chỉ được ghi nhận sau khi đối soát Algo order, actual order và `userTrades` để lấy khối lượng/giá/phí khớp thực tế.
      - Khi dời SL, bot đặt và xác minh SL mới trước, sau đó mới hủy SL cũ. Nếu hủy SL cũ chưa xác nhận được, bot giữ SL mới đang hoạt động và phát cảnh báo thay vì làm mất lớp bảo vệ.
-     - Khi đóng vị thế, bot chỉ hủy các order ID thuộc vị thế do bot quản lý; không hủy toàn bộ lệnh thủ công khác trên cùng symbol. Vị thế lệch khối lượng/chiều so với Binance bị từ chối tự đóng để tránh can thiệp nhầm vị thế ngoài bot.
+     - Khi đóng vị thế, bot dùng `newClientOrderId` xác định để truy hồi lệnh MARKET nếu mất phản hồi; chỉ ghi nhận giá/phí thoát sau khi order FILLED và `userTrades` xác nhận đủ khối lượng. Bot chỉ hủy order ID thuộc vị thế mình quản lý, không hủy toàn bộ lệnh thủ công trên symbol.
+     - REST reconciliation kiểm tra `positionRisk`, Algo/legacy open orders và SL native; phát hiện vị thế ngoài bot, sai chiều/khối lượng, SL mất/sai giá và Algo mồ côi. Trạng thái không khớp sẽ khóa entry; bot không tự đóng vị thế không rõ chủ sở hữu.
+     - Private User Data Stream (`ALGO_UPDATE`, `ACCOUNT_UPDATE`, `ORDER_TRADE_UPDATE`) kích hoạt REST reconciliation sớm. ListenKey được keepalive và reconnect; entry chỉ được mở khóa khi reconciliation sạch và private stream đã kết nối lại.
      - Adapter yêu cầu Binance One-way Mode trước khi vào lệnh, dời SL hoặc đóng lệnh; Hedge Mode hiện bị chặn rõ ràng vì chiến lược chưa truyền `positionSide` cho từng leg.
      - Các vị thế được tạo trước khi chuyển sang Algo Service vẫn có thể hủy order ID cũ thông qua fallback legacy `DELETE /fapi/v1/order`.
    - **Fail-closed mặc định:** `EXECUTION_MODE=paper` và `LIVE_TRADING_ARMED=false`. **Lệnh vào mới ở `live` hiện bị chặn hoàn toàn**; `testnet` chỉ mở khi đặt `ALLOW_TESTNET_ENTRIES=true`. Đóng lệnh và quản lý SL của vị thế đang mở vẫn hoạt động.
+   - **Cỡ lệnh trên sàn:** tính trên số nhỏ hơn giữa tiền mặt local và số dư USDT khả dụng của Binance; không đọc được số dư thì không vào lệnh.
    - **Ý định lệnh:** ở `testnet`/`live`, bot ghi vào DB trước khi gửi lệnh `MARKET`, tra theo `clientOrderId` khi mất phản hồi và không gửi lại. Lệnh khớp mà không có vị thế local được đóng `reduceOnly`; nếu khối lượng trên sàn không khớp, mã đó bị chặn để kiểm tra thủ công.
    - **Risk Guard & Kill Switch (`risk.py`):** Kiểm tra giới hạn lỗ ngày, chuỗi thua, exposure, số vị thế mở và **Gate 0 Emergency Kill Switch** (`POST /api/trader/kill-switch`) để đóng vị thế và khóa mở lệnh khẩn cấp.
 
@@ -117,6 +120,7 @@ lca/
 ├── store.py               # SQLite WAL persistence & idempotent migrations
 ├── structure.py           # BOS, CHOCH, Liquidity Sweep detection
 ├── trader.py              # Paper/Live position lifecycle, TP1/BE & exchange reconciliation
+├── user_stream.py          # Binance USD-M private User Data Stream, listenKey keepalive/reconnect
 ├── trader_backup.py       # Wallet & trade backup export/restore helpers
 └── web/                   # Cockpit UI 5 tab (HTML/CSS/JS thuần)
 ```
@@ -128,4 +132,4 @@ lca/
 for f in lca/web/*.js; do node --check "$f"; done
 ```
 
-Bộ kiểm thử hiện tại xác nhận **144 passed** (`pytest`) và toàn bộ 6 tệp JS trong `lca/web/` đều hợp lệ cú pháp (`node --check`).
+Chạy bộ kiểm thử bằng lệnh trên trước khi đưa thay đổi vào vận hành. Các test mới bao phủ REST reconciliation, xác minh closing fills, native SL, User Data Stream và khóa entry khi mất đồng bộ; CI sẽ là nguồn xác nhận trạng thái sau khi push nhánh.

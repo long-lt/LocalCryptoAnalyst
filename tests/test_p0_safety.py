@@ -184,9 +184,9 @@ def test_unprotected_entry_with_failed_rollback_is_unknown():
 
 def fill_tp1(venue, pos):
     algo = venue.algos[pos["tp1_order_id"].split(":")[1]]
-    algo.update(algoStatus="FINISHED", actualOrderId="501")
-    venue.orders["501"] = {"orderId": 501, "status": "FILLED", "executedQty": "0.5", "avgPrice": "110"}
-    venue.user_trades = [{"orderId": 501, "qty": "0.5", "commission": "0.02", "price": "110"}]
+    algo.update(algoStatus="FINISHED", actualOrderId="9001")
+    venue.orders["9001"] = {"orderId": 9001, "status": "FILLED", "executedQty": "0.5", "avgPrice": "110"}
+    venue.user_trades = [{"orderId": 9001, "qty": "0.5", "commission": "0.02", "price": "110"}]
     venue.position_amt = 0.5
 
 
@@ -245,6 +245,9 @@ def test_failed_breakeven_move_is_retried(tmp_path, monkeypatch, mark_after, clo
 
 class FlakyBroker:
     mode = "testnet"
+
+    async def available_balance(self):
+        return 1000.0
 
     def __init__(self, bad):
         self.bad, self.attempts = bad, []
