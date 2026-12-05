@@ -133,3 +133,25 @@ def test_trade_notifications_follow_actual_paper_fills(tmp_path):
             receipts = [store.get(row["id"])["payload"] for row in store.history("alert", 5)]
             assert all(r["status"] == "sent" and r["channel"] == "trader" for r in receipts)
     asyncio.run(exercise())
+
+
+def test_watcher_tracks_open_positions_outside_entry_watchlist(tmp_path):
+    from unittest.mock import Mock
+    from lca.monitor import watch_entries
+
+    settings = Settings(db=tmp_path / "wallet.db")
+    store = Store(settings.db)
+    store.list_positions = Mock(return_value=[{"symbol": "ETHUSDT"}])
+    quotes = Mock()
+    trader = SimpleNamespace(sync_positions=AsyncMock(), process_pending=AsyncMock(side_effect=asyncio.CancelledError))
+
+    async def exercise():
+        try:
+            await watch_entries(trader, store, settings, ("BTCUSDT",), {}, quotes)
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(exercise())
+    store.list_positions.assert_called_once_with(status="OPEN")
+    quotes.set_symbols.assert_called_once_with(("BTCUSDT", "ETHUSDT"))
+    assert trader.process_pending.await_args.args[1] == ("BTCUSDT",)

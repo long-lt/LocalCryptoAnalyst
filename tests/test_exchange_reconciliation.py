@@ -68,3 +68,23 @@ def test_reconcile_accepts_a_live_native_stop_with_matching_price():
     assert report["synced"] is True
     assert report["entries_blocked"] is False
     assert report["unprotected_positions"] == []
+
+
+@pytest.mark.parametrize("rows", [[], [{"symbol": "BTCUSDT"}]])
+def test_missing_position_data_preserves_stop_and_local_position(rows):
+    from lca.execution import ExecutionUnknown
+
+    class MissingPosition(FakeBinance):
+        async def signed(self, method, route, **params):
+            if route.endswith("/positionRisk"):
+                return rows
+            return await super().signed(method, route, **params)
+
+    venue = MissingPosition()
+    broker = _broker(venue)
+    pos = {"id": "p", "symbol": "BTCUSDT", "quantity": 1, "direction": "LONG", "sl_order_id": "algo:700"}
+    report = asyncio.run(broker.reconcile([pos]))
+    assert report["entries_blocked"] and not report["exchange_closed"]
+    with pytest.raises(ExecutionUnknown):
+        asyncio.run(broker.close_position(pos, mark_price=100, reason="MANUAL", fee_bps=5))
+    assert all(method != "DELETE" for method, _, _ in venue.calls)

@@ -147,7 +147,8 @@ async def watch_entries(trader, store, settings, symbols, status, live_quotes=No
             eff = _load_effective_settings(settings, store)
             active_symbols = eff.watchlist() if symbols is None else symbols
             if live_quotes is not None and hasattr(live_quotes, "set_symbols"):
-                live_quotes.set_symbols(active_symbols)
+                open_symbols = (pos["symbol"] for pos in store.list_positions(status="OPEN"))
+                live_quotes.set_symbols((*active_symbols, *open_symbols))
             if hasattr(trader, "consume_exchange_reconcile_request") and await trader.consume_exchange_reconcile_request():
                 try:
                     await trader.reconcile_exchange(settings=eff)

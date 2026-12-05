@@ -739,10 +739,12 @@ class BinanceFuturesBroker:
         if str(order.get("status") or "").upper() != "FILLED":
             return None
 
+        # Local quantities may contain floating-point subtraction residue after TP1.
+        # Keep tolerance below one lot, even for minimum-size positions.
         rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(symbol))
-        tolerance = max(float(rules.step_size), float(expected_qty) * 1e-6)
+        tolerance = min(float(rules.step_size) * 0.01, float(expected_qty) * 1e-8)
         executed = float(order.get("executedQty") or 0.0)
-        if executed <= 0 or abs(executed - float(expected_qty)) > tolerance:
+        if not isfinite(executed) or executed <= 0 or abs(executed - expected_qty) > tolerance:
             return None
 
         trades = await self.binance.signed(
@@ -944,11 +946,11 @@ class BinanceFuturesBroker:
         sym = normalize_symbol(pos["symbol"])
         cleanup_warnings: list[str] = []
         risk_rows = await self.binance.signed("GET", "/fapi/v2/positionRisk", symbol=sym)
-        raw_amt = 0.0
-        for row in risk_rows if isinstance(risk_rows, list) else []:
-            if row.get("symbol") == sym:
-                raw_amt = float(row.get("positionAmt") or 0.0)
-                break
+        row = next((r for r in risk_rows if isinstance(r, dict) and r.get("symbol") == sym), {})
+        amount = _d(row.get("positionAmt"), "NaN")
+        if not amount.is_finite():
+            raise ExecutionUnknown(f"Thiếu số lượng vị thế {sym} trên sàn; giữ nguyên lệnh bảo vệ")
+        raw_amt = float(amount)
         expected_sign = 1 if pos["direction"] == "LONG" else -1
         if raw_amt and raw_amt * expected_sign <= 0:
             raise ExecutionError(
@@ -1095,7 +1097,12 @@ class BinanceFuturesBroker:
 
             pos = local_rows[0]
             exchange = by_symbol.get(symbol) or {}
-            signed_amount = float(exchange.get("positionAmt") or 0.0)
+            amount = _d(exchange.get("positionAmt"), "NaN")
+            if not amount.is_finite():
+                issues.append(f"{symbol}: thiếu số lượng vị thế trên sàn; giữ nguyên lệnh bảo vệ")
+                position_mismatches.append({"symbol": symbol, "reason": "missing_position_amount"})
+                continue
+            signed_amount = float(amount)
             expected_sign = 1 if pos["direction"] == "LONG" else -1
             if abs(signed_amount) <= 0.0:
                 confirmed = await self._confirmed_close_execution(pos, float(pos["quantity"]), fee_bps)

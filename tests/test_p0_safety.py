@@ -246,6 +246,9 @@ def test_failed_breakeven_move_is_retried(tmp_path, monkeypatch, mark_after, clo
 class FlakyBroker:
     mode = "testnet"
 
+    async def available_balance(self):
+        return 1000.0
+
     def __init__(self, bad):
         self.bad, self.attempts = bad, []
 
