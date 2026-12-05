@@ -5,6 +5,7 @@ import pytest
 
 from lca.binance import Binance
 from lca.user_stream import decode_user_event, user_stream_url
+from tests.test_algo_execution import FakeBinance, _broker
 
 
 def test_usdm_private_stream_uses_current_mainnet_and_testnet_paths():

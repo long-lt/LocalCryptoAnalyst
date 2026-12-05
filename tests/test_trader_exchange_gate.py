@@ -30,6 +30,7 @@ def test_trader_locks_entries_on_exchange_mismatch_and_unlocks_only_after_clean_
         assert blocked["entries_blocked"] is True
         assert trader._exchange_entries_blocked is True
         # A clean REST result does not unlock entries while a required private stream is offline.
+        broker.report = {"synced": True, "entries_blocked": False, "issues": [], "exchange_closed": []}
         trader.enable_user_stream_gate()
         clean_but_offline = await trader.reconcile_exchange()
         assert clean_but_offline["entries_blocked"] is True
