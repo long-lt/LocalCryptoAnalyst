@@ -2,9 +2,10 @@ from bisect import bisect_left
 from math import isfinite
 
 from .binance import INTERVALS
+from .sleeves import sleeve_profile
 from .technicals import confluence_for_plan
 
-METHOD_VERSION = "decision-1.2.0"
+METHOD_VERSION = "decision-1.3.0"
 
 
 MIN_AUTO_TRADE_RR = 1.5
@@ -74,29 +75,34 @@ def _compute_tp1(
     stop: float,
     target: float,
     levels: dict | None = None,
+    *,
+    tp1_r_multiple: float = 1.0,
 ) -> float | None:
     sign = 1 if direction == "LONG" else -1
     risk = sign * (entry - stop)
     reward = sign * (target - entry)
     if not (isfinite(risk) and isfinite(reward) and risk > 0 and reward > 0):
         return None
+    min_r = max(0.5, float(tp1_r_multiple or 1.0))
     if levels:
         candidates = []
         for val in levels.values():
             if isinstance(val, (int, float)) and isfinite(val) and val > 0:
                 dist = sign * (val - entry)
-                if 1.0 * risk <= dist <= 0.75 * reward:
+                if min_r * risk <= dist <= 0.75 * reward:
                     candidates.append((dist, float(val)))
         if candidates:
             _, best = min(candidates, key=lambda item: item[0])
             return round(best, 8)
-    if reward > risk:
-        return round(entry + sign * risk, 8)
+    if reward > min_r * risk:
+        return round(entry + sign * min_r * risk, 8)
     return round(entry + sign * 0.5 * reward, 8)
 
 
-def plans(snapshot, minimum_rr, regime=None):
+def plans(snapshot, minimum_rr, regime=None, *, sleeve: str | None = None):
     minimum_rr = minimum_fill_rr(minimum_rr, regime)
+    profile = sleeve_profile(sleeve)
+    tp1_mult = float(profile.get("tp1_r_multiple", 1.0))
     frames = snapshot["timeframes"]
     micro = frames["15m"]["indicators"]
     price = micro["close"]
@@ -148,7 +154,7 @@ def plans(snapshot, minimum_rr, regime=None):
         reward, target_key, target = chosen
         rr = reward / risk
         kind = "retest" if broken else "breakout"
-        tp1 = _compute_tp1(direction, entry, stop, target, levels)
+        tp1 = _compute_tp1(direction, entry, stop, target, levels, tp1_r_multiple=tp1_mult)
         condition = (
             f"Next 15m candle tests {entry:g} and closes {'above' if sign > 0 else 'below'} it; fill at live mark price if R/R >= {minimum_rr:g}."
             if broken else
@@ -227,7 +233,7 @@ def plans(snapshot, minimum_rr, regime=None):
             else:
                 continue
             rr = reward / risk
-            tp1 = _compute_tp1(direction, entry, stop, target, levels)
+            tp1 = _compute_tp1(direction, entry, stop, target, levels, tp1_r_multiple=tp1_mult)
             tol = round(0.35 * risk, 8)
             hold_level = round(entry - sign * tol, 8)
             condition = (
@@ -301,11 +307,13 @@ def eligible_deterministic_plans(
     *,
     strict_mode: bool = True,
     futures_oi_mark_filter: bool = False,
+    sleeve: str | None = None,
 ) -> tuple[dict[str, dict], list[str], list[str]]:
-    """Filter proposals by regime, strict 4H rules, and Futures checks without picking one yet."""
+    """Filter proposals by regime, sleeve-aware trend alignment, and Futures checks."""
     if not proposals:
         return {}, [], ["Không có kế hoạch đủ điều kiện R/R"]
 
+    profile = sleeve_profile(sleeve)
     regime = (regime_state or {}).get("regime") or "UNKNOWN"
     if not (regime_state or {}).get("tradable", False):
         reasons = list((regime_state or {}).get("reasons") or [f"Regime {regime} chặn mở vị thế mới"])
@@ -316,7 +324,10 @@ def eligible_deterministic_plans(
     if strict_mode and regime == "RANGE":
         return {}, notes, ["Deterministic strict: đứng ngoài trong trạng thái RANGE"]
 
-    t4h = ((((market or {}).get("timeframes") or {}).get("4h") or {}).get("indicators") or {}).get("trend")
+    frames = (market or {}).get("timeframes") or {}
+    t4h = ((frames.get("4h") or {}).get("indicators") or {}).get("trend")
+    t1h = ((frames.get("1h") or {}).get("indicators") or {}).get("trend")
+    req_4h = bool(profile.get("require_4h_trend", True))
     eligible: dict[str, dict] = {}
     for pid, plan in proposals.items():
         kind = plan.get("trigger_kind")
@@ -325,9 +336,14 @@ def eligible_deterministic_plans(
             if kind == "breakout":
                 notes.append(f"Loại {pid}: chế độ strict chặn breakout")
                 continue
-            if (direction == "LONG" and t4h != "BULLISH") or (direction == "SHORT" and t4h != "BEARISH"):
-                notes.append(f"Loại {pid}: thiếu đồng thuận xu hướng 4H ({t4h or '—'})")
-                continue
+            if req_4h:
+                if (direction == "LONG" and t4h != "BULLISH") or (direction == "SHORT" and t4h != "BEARISH"):
+                    notes.append(f"Loại {pid}: thiếu đồng thuận xu hướng 4H ({t4h or '—'})")
+                    continue
+            else:
+                if (direction == "LONG" and t1h != "BULLISH") or (direction == "SHORT" and t1h != "BEARISH"):
+                    notes.append(f"Loại {pid}: thiếu đồng thuận xu hướng 1H cho rổ {profile['label']} ({t1h or '—'})")
+                    continue
         ok_fut, fut_blocks, fut_notes = evaluate_futures_filters(
             plan, market, strict_oi_mark=futures_oi_mark_filter
         )
@@ -351,14 +367,16 @@ def select_deterministic_plan(
     *,
     strict_mode: bool = True,
     futures_oi_mark_filter: bool = False,
+    sleeve: str | None = None,
 ) -> tuple[str | None, dict | None, list[str], list[str]]:
-    """Select the highest-priority deterministic plan after regime, 4H, and Futures gates."""
+    """Select the highest-priority deterministic plan after regime, sleeve trend, and Futures gates."""
     eligible, notes, blocks = eligible_deterministic_plans(
         proposals,
         regime_state,
         market,
         strict_mode=strict_mode,
         futures_oi_mark_filter=futures_oi_mark_filter,
+        sleeve=sleeve,
     )
     if not eligible:
         return None, None, notes, blocks
@@ -381,6 +399,7 @@ def decide_deterministic(
     strict_mode: bool = True,
     futures_oi_mark_filter: bool = False,
     forecast: dict | None = None,
+    sleeve: str | None = None,
 ) -> dict:
     """Produce a locked deterministic trading decision without LLM intervention."""
     unresolved = list(issues)
@@ -395,7 +414,7 @@ def decide_deterministic(
 
     plan_id, plan, notes, blocks = select_deterministic_plan(
         proposals, regime_state, market,
-        strict_mode=strict_mode, futures_oi_mark_filter=futures_oi_mark_filter,
+        strict_mode=strict_mode, futures_oi_mark_filter=futures_oi_mark_filter, sleeve=sleeve,
     )
     if not plan_id or not plan:
         return {
@@ -464,11 +483,14 @@ def signal_quality(result: dict) -> dict:
     futures = ((result or {}).get("snapshot") or {}).get("futures") or {}
     attempts = (result or {}).get("attempts") or []
     mode = (result or {}).get("decision_mode") or decision.get("decision_source") or ""
+    sleeve = (result or {}).get("sleeve") or ((result or {}).get("policy") or {}).get("sleeve")
+    profile = sleeve_profile(sleeve)
 
     total = 0.0
     if direction in ("LONG", "SHORT"):
         expected_trend = "BULLISH" if direction == "LONG" else "BEARISH"
-        for tf, full_pts, mixed_pts in (("4h", 20, 8), ("1h", 15, 6), ("1d", 10, 4), ("15m", 5, 2)):
+        tf_weights = profile["tf_weights"]
+        for tf, (full_pts, mixed_pts) in tf_weights.items():
             trend = ((frames.get(tf) or {}).get("indicators") or {}).get("trend")
             if trend == expected_trend:
                 total += full_pts
@@ -512,10 +534,37 @@ def signal_quality(result: dict) -> dict:
             if (direction == "LONG" and taker >= 0.5) or (direction == "SHORT" and taker <= 0.5):
                 total += 1
 
-        confluence = confluence_for_plan(direction, decision.get("entry"), (result or {}).get("snapshot"))
+        confluence = confluence_for_plan(direction, decision.get("entry"), (result or {}).get("snapshot"), sleeve=sleeve)
         total += confluence["score_delta"]
+
+        rotation = (result or {}).get("rotation")
+        rotation_delta = 0
+        rotation_note = None
+        if isinstance(rotation, dict) and rotation.get("phase") and sleeve:
+            phase = rotation["phase"]
+            if direction == "LONG":
+                if phase == "ALT_ROTATION" and sleeve == "trend":
+                    rotation_delta = 4
+                    rotation_note = "Dòng tiền ALT_ROTATION ủng hộ mở rộng rổ Coin Trend"
+                elif phase == "BTC_LEAD" and sleeve == "long_term":
+                    rotation_delta = 4
+                    rotation_note = "Dòng tiền BTC_LEAD ủng hộ rổ Coin Top"
+                elif phase == "BTC_LEAD" and sleeve in ("alt_meme", "high_risk"):
+                    rotation_delta = -3
+                    rotation_note = "Cảnh báo BTC_LEAD: BTC đang hút dòng tiền, thận trọng LONG Meme/High-Risk"
+                elif phase == "RISK_OFF" and sleeve in ("trend", "alt_meme", "high_risk"):
+                    rotation_delta = -5
+                    rotation_note = "Cảnh báo RISK_OFF: dòng tiền vĩ mô đang phòng thủ, hạn chế LONG rủi ro cao"
+                elif phase == "EUPHORIA" and sleeve in ("alt_meme", "high_risk"):
+                    rotation_note = "Thị trường EUPHORIA: chốt TP1 sớm và rút lãi về Coin Top / USDT"
+            elif direction == "SHORT" and phase == "RISK_OFF":
+                rotation_delta = 3
+                rotation_note = "Dòng tiền RISK_OFF ủng hộ vị thế SHORT thuận xu hướng"
+        total += rotation_delta
     else:
-        confluence = {"score_delta": 0, "supporting": [], "warnings": []}
+        confluence = {"score_delta": 0, "supporting": [], "warnings": [], "sleeve": profile["key"], "profile": profile["label"]}
+        rotation_delta = 0
+        rotation_note = None
 
     score = max(0, min(100, int(round(total))))
     conf = decision.get("confidence")
@@ -539,4 +588,13 @@ def signal_quality(result: dict) -> dict:
     else:
         review_status = "PENDING"
 
-    return {"score": score, "label": label, "review_status": review_status, "confluence": confluence}
+    return {
+        "score": score,
+        "label": label,
+        "review_status": review_status,
+        "confluence": confluence,
+        "sleeve": profile["key"],
+        "sleeve_profile": profile["label"],
+        "rotation_delta": rotation_delta,
+        "rotation_note": rotation_note,
+    }

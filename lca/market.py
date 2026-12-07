@@ -22,6 +22,89 @@ def _finite_float(value, default=None):
     return num if math.isfinite(num) else default
 
 
+def compute_market_rotation(rows: list[dict], market_breadth: dict | None = None) -> dict:
+    """Classify cross-market capital rotation using real Binance USDT perpetual tickers (BTC, ETH/BTC, breadth, funding)."""
+    by_sym = {r["symbol"]: r for r in rows if isinstance(r, dict) and r.get("symbol")}
+    btc = by_sym.get("BTCUSDT")
+    eth = by_sym.get("ETHUSDT")
+    btc_chg = _finite_float((btc or {}).get("change_pct"))
+    eth_chg = _finite_float((eth or {}).get("change_pct"))
+    btc_price = _finite_float((btc or {}).get("last_price"))
+    eth_price = _finite_float((eth or {}).get("last_price"))
+    eth_btc_ratio = round(eth_price / btc_price, 6) if (btc_price and btc_price > 0 and eth_price and eth_price > 0) else None
+    eth_vs_btc_pct = round(eth_chg - btc_chg, 2) if (btc_chg is not None and eth_chg is not None) else None
+
+    breadth = market_breadth or {}
+    total = int(breadth.get("total_active") or len(rows) or 0)
+    gainers = int(breadth.get("gainers_count") or sum(1 for r in rows if (r.get("change_pct") or 0) > 0))
+    gainers_ratio = round(gainers / total, 3) if total > 0 else None
+    avg_chg = _finite_float(breadth.get("avg_change_pct"), default=0.0)
+
+    liquid = [r for r in rows if (r.get("quote_volume") or 0) >= 10_000_000.0]
+    liq_pool = liquid or rows
+    hot_alts = sum(1 for r in liq_pool if (r.get("change_pct") or 0) >= 5.0)
+    hot_alt_ratio = round(hot_alts / len(liq_pool), 3) if liq_pool else 0.0
+
+    fund_vals = [r["funding_rate"] for r in liq_pool if isinstance(r.get("funding_rate"), (int, float)) and math.isfinite(r["funding_rate"])]
+    avg_funding = round(sum(fund_vals) / len(fund_vals), 6) if fund_vals else None
+
+    phase = "NEUTRAL"
+    label = "Trung tính (Phân hóa)"
+    favored_sleeves = ["long_term", "trend"]
+    guidance = "Dòng tiền đang phân hóa, ưu tiên chọn lọc kèo có hợp lưu cao ở Coin Top và Coin Trend."
+
+    if (btc_chg is not None and btc_chg <= -2.5) or (gainers_ratio is not None and gainers_ratio < 0.30 and (avg_chg or 0.0) <= -2.0):
+        phase = "RISK_OFF"
+        label = "Phòng thủ (Risk-Off)"
+        favored_sleeves = ["long_term"]
+        guidance = "Dòng tiền rút khỏi tài sản rủi ro; tránh mở LONG ngược xu hướng ở Trend/Meme, ưu tiên phòng thủ hoặc SHORT thuận xu hướng."
+    elif (
+        gainers_ratio is not None
+        and gainers_ratio >= 0.72
+        and hot_alt_ratio >= 0.25
+        and ((avg_funding is not None and avg_funding >= 0.00025) or (eth_vs_btc_pct is not None and eth_vs_btc_pct >= 2.0))
+    ):
+        phase = "EUPHORIA"
+        label = "Hưng phấn (Sóng Meme / High-Beta)"
+        favored_sleeves = ["trend", "alt_meme", "high_risk"]
+        guidance = "Dòng tiền đầu cơ hưng phấn; đánh ngắn ở Meme/High-Risk nhưng chốt TP1 sớm và rút lãi quay về Coin Top / USDT."
+    elif (
+        btc_chg is not None
+        and btc_chg >= -1.0
+        and eth_vs_btc_pct is not None
+        and eth_vs_btc_pct >= 0.8
+        and gainers_ratio is not None
+        and gainers_ratio >= 0.55
+    ):
+        phase = "ALT_ROTATION"
+        label = "Xoay dòng tiền sang Altcoin (Giữa sóng)"
+        favored_sleeves = ["trend", "long_term"]
+        guidance = "ETH/BTC mạnh hơn và độ rộng thị trường tích cực — thuận lợi nhất cho rổ Coin Trend."
+    elif (
+        btc_chg is not None
+        and btc_chg >= 1.0
+        and ((eth_vs_btc_pct is not None and eth_vs_btc_pct <= -0.5) or (gainers_ratio is not None and gainers_ratio < 0.50))
+    ):
+        phase = "BTC_LEAD"
+        label = "BTC Dẫn Sóng (Đầu sóng)"
+        favored_sleeves = ["long_term"]
+        guidance = "Dòng tiền tập trung vào BTC/Coin Top; hạn chế fomo Meme/Altcoin yếu hơn BTC."
+
+    return {
+        "phase": phase,
+        "label": label,
+        "favored_sleeves": favored_sleeves,
+        "guidance": guidance,
+        "btc_change_pct": btc_chg,
+        "eth_change_pct": eth_chg,
+        "eth_btc_ratio": eth_btc_ratio,
+        "eth_vs_btc_pct": eth_vs_btc_pct,
+        "gainers_ratio": gainers_ratio,
+        "hot_alt_ratio": hot_alt_ratio,
+        "avg_funding_rate": avg_funding,
+    }
+
+
 def build_market_movers(tickers, premiums=None, exchange_info=None, watchlist=(), limit=12) -> dict:
     """Rank active Binance USDT perpetual futures by trend, 24h gainers, losers, volume, and funding."""
     active_perps = None
@@ -126,11 +209,13 @@ def build_market_movers(tickers, premiums=None, exchange_info=None, watchlist=()
     neg_rows = [r for r in pool if r["change_pct"] < 0]
     fund_rows = [r for r in pool if r["funding_rate"] is not None]
 
+    rotation = compute_market_rotation(rows, market_breadth)
     return {
         "venue": VENUE,
         "as_of": time.time_ns() // 1_000_000,
         "watchlist": list(watch_list),
         "market_breadth": market_breadth,
+        "rotation": rotation,
         "trending": sorted(pool, key=lambda r: (r["trend_score"], r["quote_volume"]), reverse=True)[:limit],
         "gainers": sorted(pos_rows or pool, key=lambda r: (r["change_pct"], r["quote_volume"]), reverse=True)[:limit],
         "losers": sorted(neg_rows or pool, key=lambda r: (r["change_pct"], -r["quote_volume"]))[:limit],
@@ -200,3 +285,8 @@ class Market:
         except DataError:
             exchange_info = None
         return build_market_movers(tickers, premiums=premiums, exchange_info=exchange_info, watchlist=watchlist, limit=limit)
+
+    async def rotation(self) -> dict:
+        """Compute live cross-market rotation context from cached Binance 24h tickers and funding premiums."""
+        data = await self.movers(limit=5)
+        return data["rotation"]
