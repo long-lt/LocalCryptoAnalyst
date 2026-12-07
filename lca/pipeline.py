@@ -28,6 +28,7 @@ METHOD_TITLES = {
 }
 
 DETERMINISTIC_VERSION = "deterministic-2.0.0"
+_SLEEVE_UNSET = object()
 
 
 class Pipeline:
@@ -36,24 +37,27 @@ class Pipeline:
         self.store = store
         self.agent_council = agent_council
 
-    async def analyze(self, symbol, settings, universe=None, on_step=None, *, periodic=False, sleeve=None, rotation=None):
+    async def analyze(self, symbol, settings, universe=None, on_step=None, *, periodic=False, sleeve=_SLEEVE_UNSET, rotation=None):
         _ = periodic
         symbol = analysis_symbol(symbol)
         session = uuid4().hex
         return await self._analyze(symbol, settings, universe, on_step, session=session, sleeve=sleeve, rotation=rotation)
 
-    async def _analyze(self, symbol, settings, universe, on_step, *, session, sleeve=None, rotation=None):
+    async def _analyze(self, symbol, settings, universe, on_step, *, session, sleeve=_SLEEVE_UNSET, rotation=None):
         trace = []
-        active_sleeve = sleeve
-        if active_sleeve is None and hasattr(self.store, "get_sleeves"):
-            try:
-                stored_sleeves = self.store.get_sleeves()
-                if stored_sleeves:
-                    s_key, s_cfg = sleeve_for_symbol(stored_sleeves, symbol)
-                    if s_key and s_cfg and s_cfg.get("enabled"):
-                        active_sleeve = s_key
-            except Exception:
-                active_sleeve = None
+        if sleeve is _SLEEVE_UNSET:
+            active_sleeve = None
+            if hasattr(self.store, "get_sleeves"):
+                try:
+                    stored_sleeves = self.store.get_sleeves()
+                    if stored_sleeves:
+                        s_key, s_cfg = sleeve_for_symbol(stored_sleeves, symbol)
+                        if s_key and s_cfg and s_cfg.get("enabled"):
+                            active_sleeve = s_key
+                except Exception:
+                    active_sleeve = None
+        else:
+            active_sleeve = sleeve
         profile = sleeve_profile(active_sleeve)
 
         def emit(step_id, title, kind, status, summary="", details=None, duration_ms=None):

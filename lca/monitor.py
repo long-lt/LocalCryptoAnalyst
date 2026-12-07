@@ -61,13 +61,13 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
     signals_sent = 0
     deduplicated = 0
     pending_signals = 0
-    sleeves_cfg = store.get_sleeves() if hasattr(store, "get_sleeves") else None
     rotation_ctx = None
     if selected and hasattr(market, "rotation"):
         try:
             rotation_ctx = await market.rotation()
         except Exception:
             rotation_ctx = None
+    sleeves_cfg = store.get_sleeves() if hasattr(store, "get_sleeves") else None
 
     for sym in selected:
         try:
@@ -82,7 +82,9 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
                         "min_rr": max(settings.min_rr, sleeve_cfg["min_rr"]),
                     })
             options = {}
-            if sym_sleeve:
+            if isinstance(pipeline, Pipeline):
+                options["sleeve"] = sym_sleeve
+            elif sym_sleeve:
                 options["sleeve"] = sym_sleeve
             if rotation_ctx:
                 options["rotation"] = rotation_ctx
