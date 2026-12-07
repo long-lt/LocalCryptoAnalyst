@@ -30,7 +30,7 @@ async def funding_events(client, symbol, start, end):
     return events
 
 
-async def reconcile_wallet(client, store, through):
+async def reconcile_wallet(client, store, through, *, lock=None, on_updated=None):
     # Allow five minutes for newly settled events to appear in exchange history.
     cutoff = through - 300_000
     with store.connection() as db:
@@ -42,14 +42,14 @@ async def reconcile_wallet(client, store, through):
     errors = []
     for pos in positions:
         try:
-            await _reconcile_position(client, store, pos, cutoff)
+            await _reconcile_position(client, store, pos, cutoff, lock=lock, on_updated=on_updated)
         except DataError as exc:
             errors.append(f"{pos['symbol']} ({pos['id']}): {exc}")
     if errors:
         raise DataError(" | ".join(errors))
 
 
-async def _reconcile_position(client, store, pos, cutoff):
+async def _reconcile_position(client, store, pos, cutoff, *, lock=None, on_updated=None):
     start = (pos["funding_checked_at"] or pos["opened_at"]) + 1
     end = min(cutoff, pos["closed_at"] or cutoff)
     events = await funding_events(client, pos["symbol"], start, end)
@@ -59,6 +59,7 @@ async def _reconcile_position(client, store, pos, cutoff):
         raise DataError("Thiếu lịch sử funding cho " + pos["symbol"])
     sign = -1 if pos["direction"] == "LONG" else 1
     keys = pos.keys() if hasattr(pos, "keys") else pos
+    tp1_hit = int(pos["tp1_hit"] or 0) if "tp1_hit" in keys else 0
     tp1_hit_at = pos["tp1_hit_at"] if "tp1_hit_at" in keys else None
     init_qty = pos["initial_quantity"] if ("initial_quantity" in keys and pos["initial_quantity"]) else pos["quantity"]
     delta = sum(
@@ -66,11 +67,30 @@ async def _reconcile_position(client, store, pos, cutoff):
         for at, rate, mark in events
     )
     fallbacks = sum(mark is None for _, _, mark in events)
-    with store.connection() as db:
-        updated = db.execute("""
-            UPDATE trader_positions SET funding_checked_at=?, funding_net=funding_net+?,
-                funding_fallbacks=funding_fallbacks+?, realized_pnl=realized_pnl+?
-            WHERE id=? AND opened_at=? AND funding_checked_at IS ? AND (closed_at IS NULL OR closed_at>=?)
-        """, (end, delta, fallbacks, delta, pos["id"], pos["opened_at"], pos["funding_checked_at"], end))
-        if updated.rowcount:
-            db.execute("UPDATE trader_account SET cash=cash+? WHERE id=1", (delta,))
+
+    def _apply() -> int:
+        with store.connection() as db:
+            updated = db.execute("""
+                UPDATE trader_positions SET funding_checked_at=?, funding_net=funding_net+?,
+                    funding_fallbacks=funding_fallbacks+?, realized_pnl=realized_pnl+?
+                WHERE id=? AND opened_at=? AND funding_checked_at IS ?
+                    AND quantity=? AND COALESCE(tp1_hit, 0)=?
+                    AND (closed_at IS NULL OR closed_at>=?)
+            """, (
+                end, delta, fallbacks, delta,
+                pos["id"], pos["opened_at"], pos["funding_checked_at"],
+                pos["quantity"], tp1_hit, end,
+            ))
+            if updated.rowcount:
+                db.execute("UPDATE trader_account SET cash=cash+? WHERE id=1", (delta,))
+            return updated.rowcount
+
+    if lock is not None:
+        async with lock:
+            changed = _apply()
+            if changed and callable(on_updated):
+                on_updated()
+    else:
+        changed = _apply()
+        if changed and callable(on_updated):
+            on_updated()

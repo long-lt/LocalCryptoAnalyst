@@ -21,7 +21,7 @@ from .agents import AgentCouncil, LLMClient
 from .archive import CandleArchive
 from .backtest import Backtester, BacktestSpec
 from .binance import Binance, DataError, INTERVALS, MAINNET_URL, TESTNET_URL, VENUE, analysis_symbol
-from .config import Settings
+from .config import LOCAL_HOSTS, Settings
 from .decision import plans
 from .live import LIVE_BASE_URL, LiveQuotes, TESTNET_LIVE_BASE_URL
 from .market import Market, TIMEFRAMES
@@ -115,6 +115,27 @@ class SettingsRequest(BaseModel):
     ai_max_revisions: int | None = None
 
 
+    @field_validator("ollama_url")
+    @classmethod
+    def safe_ollama_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        host = (urlsplit(value.strip()).hostname or "").lower()
+        if host not in LOCAL_HOSTS:
+            raise ValueError("OLLAMA_URL qua API chỉ cho phép localhost / 127.0.0.1")
+        return value
+
+    @field_validator("openai_base_url")
+    @classmethod
+    def safe_openai_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        host = (urlsplit(value.strip()).hostname or "").lower()
+        if host not in ({"api.openai.com"} | LOCAL_HOSTS):
+            raise ValueError("OPENAI_BASE_URL qua API chỉ cho phép api.openai.com hoặc localhost")
+        return value
+
+
 def create_app(config=None, transport=None, binance_interval=0.45):
     @asynccontextmanager
     async def lifespan(app):
@@ -143,7 +164,11 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             ws_base = TESTNET_LIVE_BASE_URL if eff.execution_mode == "testnet" else LIVE_BASE_URL
             state.live = LiveQuotes(symbols=(*eff.watchlist(), *open_syms), binance=state.binance, base_url=ws_base)
             state.broker = build_broker(http, state.binance, eff)
-            state.trader = Trader(state.binance, state.store, state.telegram, live_quotes=state.live, broker=state.broker, archive=state.archive)
+            state.trader = Trader(
+                state.binance, state.store, state.telegram,
+                live_quotes=state.live, broker=state.broker, archive=state.archive,
+                require_initial_reconcile=(transport is None),
+            )
             live_task = asyncio.create_task(state.live.run()) if transport is None else None
             user_stream_task = None
             if transport is None and state.broker.mode != "paper":
@@ -323,11 +348,12 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 "server_time": remote,
                 "clock_offset_ms": remote - time.time_ns() // 1_000_000,
             }
-        except (DataError, ValueError, KeyError, TypeError) as exc:
+        except (DataError, ValueError, KeyError, TypeError):
+            log.warning("Binance connectivity check failed", exc_info=True)
             binance = {
                 "status": "unavailable",
                 "base_url": state.binance.base_url,
-                "detail": str(exc) if isinstance(exc, DataError) else "Timestamp Binance không hợp lệ",
+                "detail": "Binance Futures API tạm thời không khả dụng",
             }
         live_snap = state.live.snapshot()
         live_health = live_snap.get("health") or {}
@@ -700,8 +726,11 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         except ValidationError as exc:
             raise HTTPException(422, "Tệp sao lưu Trader không hợp lệ hoặc sai phiên bản") from exc
         if not preview:
-            state.store.restore_trader(backup)
-            state.trader.invalidate_cache()
+            if getattr(state.trader.broker, "mode", "paper") != "paper":
+                raise HTTPException(409, "Chỉ cho phép khôi phục sao lưu Trader ở chế độ Paper")
+            async with state.trader._exec_lock:
+                state.store.restore_trader(backup)
+                state.trader.invalidate_cache()
         return backup.summary()
 
     def _valid_ws_origin(websocket: WebSocket) -> bool:

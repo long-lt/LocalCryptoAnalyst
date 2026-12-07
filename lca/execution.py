@@ -459,7 +459,6 @@ class BinanceFuturesBroker:
         ]
         if not matched:
             return None
-        actual_fee = sum(abs(float(trade.get("commission") or 0.0)) for trade in matched)
         actual_qty_dec = sum((_d(trade.get("qty")) for trade in matched), Decimal("0"))
         if actual_qty_dec <= 0:
             return None
@@ -472,6 +471,14 @@ class BinanceFuturesBroker:
             raise ExecutionError(
                 f"Khối lượng TP1 khớp ({actual_qty:g}) lớn hơn vị thế nội bộ ({float(pos['quantity']):g})"
             )
+        all_usdt_fee = all(
+            str(trade.get("commissionAsset") or "USDT").upper() == "USDT"
+            for trade in matched
+        )
+        if all_usdt_fee:
+            actual_fee = sum(abs(float(trade.get("commission") or 0.0)) for trade in matched)
+        else:
+            actual_fee = float(avg_price) * actual_qty * (float(fee_bps) / 10_000.0)
         return {
             "fill_price": float(avg_price),
             "closed_qty": min(actual_qty, float(pos["quantity"])),
@@ -629,14 +636,15 @@ class BinanceFuturesBroker:
             except ExecutionError as cancel_exc:
                 cleanup_error = cancel_exc
             # Fail-safe: never leave a naked live position without a protective stop-loss.
+            expected_close_qty = rules.quantize_qty(exec_qty)
             try:
-                await self.binance.signed(
+                close_resp = await self.binance.signed(
                     "POST",
                     "/fapi/v1/order",
                     symbol=sym,
                     side=exit_side,
                     type="MARKET",
-                    quantity=_fmt_dec(rules.quantize_qty(exec_qty)),
+                    quantity=_fmt_dec(expected_close_qty),
                     reduceOnly="true",
                     newOrderRespType="RESULT",
                 )
@@ -644,12 +652,20 @@ class BinanceFuturesBroker:
                 raise ExecutionUnknown(
                     f"NGUY HIỂM: Lỗi đặt Algo SL {sym} ({exc}) VÀ đóng khẩn thất bại ({close_exc})"
                 ) from close_exc
+            closed_qty = _d((close_resp or {}).get("executedQty")) if isinstance(close_resp, dict) else Decimal("0")
+            close_status = str((close_resp or {}).get("status") or "").upper() if isinstance(close_resp, dict) else ""
+            bad_status = bool(close_status) and close_status != "FILLED"
+            if closed_qty < expected_close_qty or bad_status:
+                raise ExecutionUnknown(
+                    f"NGUY HIỂM: Lỗi đặt Algo SL {sym} ({exc}); lệnh đóng khẩn chưa khớp đủ "
+                    f"(status={close_status or 'UNKNOWN'}, filled={_fmt_dec(closed_qty)}/{_fmt_dec(expected_close_qty)})"
+                ) from exc
             if cleanup_error is not None:
                 raise ExecutionError(
                     f"Đã đóng khẩn {sym} sau lỗi SL nhưng không xác minh/hủy được Algo theo client ID: {cleanup_error}"
                 ) from cleanup_error
             raise ExecutionError(
-                f"Không đặt/xác minh được Algo SL trên sàn ({exc}); đã gửi đóng khẩn vị thế {sym}"
+                f"Không đặt/xác minh được Algo SL trên sàn ({exc}); đã đóng khẩn vị thế {sym}"
             ) from exc
 
         tp_client_id = _algo_client_id("tp", entry_identity)
