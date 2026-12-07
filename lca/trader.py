@@ -12,8 +12,9 @@ from .decision import MIN_AUTO_TRADE_RR, checked_fill_rr, evaluate_confirmation_
 from .execution import ExecutionError, ExecutionUnknown, PaperBroker, entry_client_id
 from .indicators import normalize
 from .live import STALE_MS
+from .portfolio_risk import btc_baseline_return, compute_quant_metrics, evaluate_portfolio_risk
 from .risk import evaluate_circuit_breaker, evaluate_trade_intent
-from .sleeves import compute_sleeve_metrics, sleeve_for_symbol
+from .sleeves import active_sleeve_symbols, compute_sleeve_metrics, sleeve_for_symbol
 
 ENTRY_INTERVAL_MS = INTERVALS["15m"]
 DISLOCATED_MAX_AGE_MS = 2 * ENTRY_INTERVAL_MS
@@ -51,12 +52,13 @@ def decide_sizing(payload: dict, decision: dict, account: dict | None = None) ->
 
 
 class Trader:
-    def __init__(self, binance, store, telegram=None, *, live_quotes, broker=None):
+    def __init__(self, binance, store, telegram=None, *, live_quotes, broker=None, archive=None):
         self.binance = binance
         self.store = store
         self.telegram = telegram
         self.live_quotes = live_quotes
         self.broker = broker if broker is not None else PaperBroker(binance, slippage_bps=0.0)
+        self.archive = archive
         self._entry_checks = {}
         self._exit_checks = {}
         self._exchange_checks = {}
@@ -622,6 +624,21 @@ class Trader:
                 closed_agg=closed_agg,
                 now_ms=opened_at,
             )["items"][sleeve_key]
+        portfolio_risk = None
+        if self.archive is not None:
+            active_syms = active_sleeve_symbols(sleeves_cfg) if sleeves_cfg else ANALYSIS_SYMBOLS
+            if symbol not in active_syms:
+                active_syms = (*active_syms, symbol)
+            open_syms = [p["symbol"] for p in valued if p.get("symbol")]
+            portfolio_risk = evaluate_portfolio_risk(
+                self.archive,
+                active_syms,
+                correlation_symbols=open_syms,
+                target_symbol=symbol,
+                direction=direction,
+                open_positions=valued,
+                now_ms=opened_at,
+            )
         risk_check = evaluate_trade_intent(
             payload,
             {**decision, "entry": entry, "stop": stop, "target": target, "risk_reward": rr},
@@ -632,6 +649,7 @@ class Trader:
             now_ms=opened_at,
             sleeve=sleeve_cfg,
             sleeve_state=sleeve_state,
+            portfolio_risk=portfolio_risk,
         )
         if not risk_check["approved"]:
             reason_text = "; ".join(risk_check["reasons"])
@@ -1307,6 +1325,46 @@ class Trader:
             ),
             "configured": sleeves_cfg is not None,
         }
+        all_closed_metrics = (
+            self.store.closed_positions_for_metrics()
+            if hasattr(self.store, "closed_positions_for_metrics") else closed_positions
+        )
+        period_times = [
+            t for p in (*all_closed_metrics, *open_positions)
+            for t in (p.get("opened_at"), p.get("closed_at"))
+            if isinstance(t, int) and t > 0
+        ]
+        period_start = min(period_times) if period_times else None
+        btc_base = (
+            btc_baseline_return(self.archive, start_ms=period_start, now_ms=now)
+            if self.archive is not None else None
+        )
+        quant_metrics = compute_quant_metrics(
+            account["initial_capital"],
+            equity,
+            all_closed_metrics,
+            btc_baseline_return_pct=btc_base,
+            valuation_complete=valuation_complete,
+        )
+        portfolio_risk_state = None
+        if self.archive is not None:
+            active_syms = active_sleeve_symbols(sleeves_cfg) if sleeves_cfg else ANALYSIS_SYMBOLS
+            open_syms = [p["symbol"] for p in open_positions if p.get("symbol")]
+            pr = evaluate_portfolio_risk(
+                self.archive,
+                active_syms,
+                correlation_symbols=open_syms,
+                open_positions=open_positions,
+                now_ms=now,
+            )
+            portfolio_risk_state = {
+                "version": pr["version"],
+                "risk_multiplier": pr["risk_multiplier"],
+                "block_speculative": pr["block_speculative"],
+                "reasons": pr["reasons"],
+                "turbulence": pr["turbulence"],
+                "top_correlated_pairs": pr["top_correlated_pairs"],
+            }
 
         live_prices = {p["symbol"]: p.get("mark_price") for p in open_positions if p.get("mark_price") is not None}
         live_health = None
@@ -1339,6 +1397,8 @@ class Trader:
             "account": account,
             "circuit_breaker": circuit_breaker,
             "sleeves": sleeves_summary,
+            "quant_metrics": quant_metrics,
+            "portfolio_risk": portfolio_risk_state,
             "live_prices": live_prices,
             "summary": {
                 "equity": equity,

@@ -204,6 +204,7 @@ def evaluate_trade_intent(
     now_ms: int | None = None,
     sleeve: dict | None = None,
     sleeve_state: dict | None = None,
+    portfolio_risk: dict | None = None,
 ) -> dict:
     """Run all deterministic Risk Engine checks and return approval + Decimal sizing."""
     open_positions = list(open_positions or [])
@@ -231,6 +232,9 @@ def evaluate_trade_intent(
         for r in sleeve_state.get("blocked_reasons") or ():
             if r not in reasons:
                 reasons.append(r)
+    if isinstance(portfolio_risk, dict):
+        if portfolio_risk.get("block_speculative") and sleeve_key in ("alt_meme", "high_risk"):
+            reasons.append("Portfolio Turbulence EXTREME chặn mở lệnh mới cho rổ Coin rác / Mạo hiểm")
 
     # Gate 3: Open position count
     if len(open_positions) >= MAX_OPEN_POSITIONS:
@@ -300,6 +304,16 @@ def evaluate_trade_intent(
         leverage = max(Decimal("1.0"), min(leverage, Decimal("2.0")))
     elif regime_mult < Decimal("1.0"):
         risk_pct = max(Decimal("0.25"), _q2(risk_pct * regime_mult))
+
+    if isinstance(portfolio_risk, dict):
+        pr_mult = _dec(portfolio_risk.get("risk_multiplier"), "1.0")
+        if Decimal("0") < pr_mult < Decimal("1"):
+            risk_pct = _q2(risk_pct * pr_mult)
+            if risk_pct < Decimal("0.10"):
+                reasons.append("Ngân sách rủi ro sau điều chỉnh Turbulence/Tương quan giảm dưới ngưỡng 0.10%")
+        turb_state = ((portfolio_risk.get("turbulence") or {}).get("state") or "").upper()
+        if turb_state == "EXTREME":
+            leverage = max(Decimal("1.0"), min(leverage, Decimal("2.0")))
 
     if max_leverage < Decimal("1"):
         reasons.append("Đòn bẩy tối đa cấu hình nhỏ hơn 1x")
