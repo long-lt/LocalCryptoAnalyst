@@ -174,7 +174,9 @@ class Pipeline:
                 " · ".join(regime_state.get("reasons") or ()),
                 details=regime_state,
             )
-            proposals, selector_notes = filter_plans_by_regime(raw_proposals, regime_state, market, settings.min_rr)
+            proposals, selector_notes = filter_plans_by_regime(
+                raw_proposals, regime_state, market, settings.min_rr, sleeve=active_sleeve
+            )
             style = settings.trading_style
             if style != "intraday":
                 proposals = {key: plan for key, plan in proposals.items() if plan["trigger_kind"] == style}

@@ -38,7 +38,10 @@ def compute_market_rotation(rows: list[dict], market_breadth: dict | None = None
     total = int(breadth.get("total_active") or len(rows) or 0)
     gainers = int(breadth.get("gainers_count") or sum(1 for r in rows if (r.get("change_pct") or 0) > 0))
     gainers_ratio = round(gainers / total, 3) if total > 0 else None
-    avg_chg = _finite_float(breadth.get("avg_change_pct"), default=0.0)
+    avg_chg = _finite_float(breadth.get("avg_change_pct"))
+    if avg_chg is None:
+        chg_vals = [v for r in rows if (v := _finite_float(r.get("change_pct"))) is not None]
+        avg_chg = round(sum(chg_vals) / len(chg_vals), 2) if chg_vals else 0.0
 
     liquid = [r for r in rows if (r.get("quote_volume") or 0) >= 10_000_000.0]
     liq_pool = liquid or rows

@@ -63,7 +63,7 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
     pending_signals = 0
     sleeves_cfg = store.get_sleeves() if hasattr(store, "get_sleeves") else None
     rotation_ctx = None
-    if hasattr(market, "rotation"):
+    if selected and hasattr(market, "rotation"):
         try:
             rotation_ctx = await market.rotation()
         except Exception:

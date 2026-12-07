@@ -536,13 +536,15 @@ def compute_sleeve_metrics(
                     f"Rổ '{cfg['label']}' chạm trần lỗ ngày {float(_q2(daily_loss_pct)):g}% ≥ {float(daily_limit):g}%"
                 )
 
+        open_tp1_realized = sum((_dec(p.get("tp1_realized_pnl")) for p in s_open), Decimal("0"))
+        effective_realized = total_realized + open_tp1_realized
         realized_roi_pct = (
-            float(_q2((total_realized / allocated_capital) * Decimal("100")))
+            float(_q2((effective_realized / allocated_capital) * Decimal("100")))
             if allocated_capital > 0 else 0.0
         )
         profit_sweep = None
         if key in ("alt_meme", "high_risk") and allocated_capital > 0 and realized_roi_pct >= 15.0:
-            suggested_sweep = float(_q2(total_realized * Decimal("0.5")))
+            suggested_sweep = float(_q2(effective_realized * Decimal("0.5")))
             profit_sweep = {
                 "recommended": True,
                 "realized_roi_pct": realized_roi_pct,

@@ -612,6 +612,14 @@ class Trader:
                 f"Mã {symbol} chưa được gán vào rổ vốn nào trong cấu hình phân bổ vốn",
                 terminal=True,
             )
+        signal_sleeve = (record.get("payload") or {}).get("sleeve") or (
+            ((record.get("payload") or {}).get("policy") or {}).get("sleeve")
+        )
+        if sleeve_key is not None and signal_sleeve is not None and signal_sleeve != sleeve_key:
+            raise EntryBlocked(
+                f"Mã {symbol} đã chuyển từ rổ '{signal_sleeve}' sang '{sleeve_key}', cần phân tích lại trước khi mở lệnh",
+                terminal=True,
+            )
         sleeve_state = None
         if sleeve_cfg is not None and sleeve_key is not None:
             closed_agg = (

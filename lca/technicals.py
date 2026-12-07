@@ -609,8 +609,14 @@ def format_technicals_summary(frames: dict | None) -> str:
     if isinstance(fvg, dict):
         parts.append(f"FVG {fvg['direction']} {fvg['low']:g}–{fvg['high']:g}")
 
-    rdiv = t4h.get("rsi_divergence") or t1h.get("rsi_divergence")
-    if isinstance(rdiv, dict) and rdiv.get("state") in ("BULLISH_DIV", "BEARISH_DIV"):
+    rdiv = next(
+        (
+            d for d in (t4h.get("rsi_divergence"), t1h.get("rsi_divergence"))
+            if isinstance(d, dict) and d.get("state") in ("BULLISH_DIV", "BEARISH_DIV")
+        ),
+        None,
+    )
+    if rdiv:
         parts.append(f"RSI {rdiv['state']}")
 
     pats = (t15.get("patterns") or {}).get("patterns") or (t1h.get("patterns") or {}).get("patterns") or []

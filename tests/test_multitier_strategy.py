@@ -2,10 +2,12 @@
 from lca.decision import eligible_deterministic_plans, plans, signal_quality
 from lca.indicators import Candle
 from lca.market import compute_market_rotation
+from lca.regime import filter_plans_by_regime
 from lca.sleeves import compute_sleeve_metrics, default_sleeves, sleeve_profile
 from lca.technicals import (
     confluence_for_plan,
     fair_value_gaps,
+    format_technicals_summary,
     rsi_divergence,
     volume_profile_vpvr,
 )
@@ -235,3 +237,45 @@ def test_phase3_profit_sweep_alert_for_high_risk_and_alt_meme():
     assert sweep["target_sleeve"] == "long_term"
     assert metrics["items"]["long_term"]["profit_sweep"] is None
     assert sleeve_profile("alt_meme")["use_fibonacci"] is False
+
+
+def test_coderabbit_fixes_summary_rdiv_breadth_tp1_roi_and_high_vol_regime():
+    # 1. format_technicals_summary picks 1H RSI divergence when 4H is NONE
+    frames = {
+        "4h": {"technicals": {"rsi_divergence": {"state": "NONE", "rsi_latest": 50.0}}},
+        "1h": {"technicals": {"rsi_divergence": {"state": "BULLISH_DIV", "rsi_latest": 35.0}}},
+        "15m": {"technicals": {}},
+    }
+    assert "RSI BULLISH_DIV" in format_technicals_summary(frames)
+
+    # 2. compute_market_rotation derives avg_chg from rows when market_breadth is omitted
+    rows_broad_drop = [
+        {"symbol": "BTCUSDT", "last_price": 98000.0, "change_pct": -1.5, "quote_volume": 1e9, "funding_rate": 0.0},
+        {"symbol": "ETHUSDT", "last_price": 3200.0, "change_pct": -4.0, "quote_volume": 1e9, "funding_rate": 0.0},
+        {"symbol": "SOLUSDT", "last_price": 180.0, "change_pct": -5.0, "quote_volume": 5e8, "funding_rate": 0.0},
+        {"symbol": "DOGEUSDT", "last_price": 0.1, "change_pct": -6.0, "quote_volume": 5e8, "funding_rate": 0.0},
+    ]
+    assert compute_market_rotation(rows_broad_drop)["phase"] == "RISK_OFF"
+
+    # 3. compute_sleeve_metrics includes open position tp1_realized_pnl in ROI & profit_sweep
+    sleeves = default_sleeves()
+    closed = [{"sleeve": "alt_meme", "symbol": "DOGEUSDT", "realized_pnl": 220.0, "closed_at": 1_700_000_000_000}]
+    open_pos = [{"sleeve": "alt_meme", "symbol": "WIFUSDT", "margin": 100.0, "tp1_realized_pnl": 6.0, "entry": 1.0, "stop": 0.9, "quantity": 100.0}]
+    m = compute_sleeve_metrics(sleeves, {"cash": 9_900.0}, open_positions=open_pos, closed_positions=closed, now_ms=1_700_000_100_000)
+    assert m["items"]["alt_meme"]["realized_roi_pct"] >= 15.0
+    assert m["items"]["alt_meme"]["profit_sweep"]["recommended"] is True
+    assert m["items"]["alt_meme"]["profit_sweep"]["suggested_sweep_usdt"] == 113.0
+
+    # 4. filter_plans_by_regime honors 1H alignment for high_risk / alt_meme in HIGH_VOLATILITY
+    props = {"long-pullback": {"direction": "LONG", "trigger_kind": "pullback", "risk_reward": 2.2}}
+    reg = {"regime": "HIGH_VOLATILITY", "tradable": True, "risk_multiplier": 0.6}
+    mkt = {
+        "timeframes": {
+            "4h": {"indicators": {"trend": "MIXED"}, "structure": {"bias": "RANGE"}},
+            "1h": {"indicators": {"trend": "BULLISH"}, "structure": {"bias": "UPTREND"}},
+        }
+    }
+    el_top, _ = filter_plans_by_regime(props, reg, mkt, 1.8, sleeve="long_term")
+    el_hr, _ = filter_plans_by_regime(props, reg, mkt, 1.8, sleeve="high_risk")
+    assert el_top == {}
+    assert "long-pullback" in el_hr
