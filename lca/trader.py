@@ -612,12 +612,16 @@ class Trader:
                 f"Mã {symbol} chưa được gán vào rổ vốn nào trong cấu hình phân bổ vốn",
                 terminal=True,
             )
-        signal_sleeve = (record.get("payload") or {}).get("sleeve") or (
-            ((record.get("payload") or {}).get("policy") or {}).get("sleeve")
-        )
-        if sleeve_key is not None and signal_sleeve is not None and signal_sleeve != sleeve_key:
+        payload = record.get("payload") or {}
+        policy = payload.get("policy") or {}
+        # Legacy records created before sleeve-aware analysis lack the "sleeve" key altogether;
+        # new records always write "sleeve" explicitly (None if unassigned/disabled at analysis time).
+        has_sleeve_meta = ("sleeve" in payload) or ("sleeve" in policy)
+        signal_sleeve = payload.get("sleeve") if "sleeve" in payload else policy.get("sleeve")
+        if sleeve_key is not None and has_sleeve_meta and signal_sleeve != sleeve_key:
+            prev_label = signal_sleeve or "chưa gán rổ"
             raise EntryBlocked(
-                f"Mã {symbol} đã chuyển từ rổ '{signal_sleeve}' sang '{sleeve_key}', cần phân tích lại trước khi mở lệnh",
+                f"Mã {symbol} đã chuyển từ '{prev_label}' sang rổ '{sleeve_key}', cần phân tích lại theo bộ chỉ báo mới trước khi mở lệnh",
                 terminal=True,
             )
         sleeve_state = None
