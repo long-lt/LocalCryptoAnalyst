@@ -30,6 +30,7 @@ from .notifications import Telegram
 from .pipeline import Pipeline
 from .regime import detect_regime, filter_plans_by_regime
 from .risk import evaluate_circuit_breaker
+from .sleeves import active_sleeve_symbols, compute_sleeve_metrics, validate_sleeves
 from .store import Store
 from .trader import Trader, TraderConfigRequest
 from .user_stream import BinanceUserStream
@@ -82,6 +83,12 @@ class KillSwitchRequest(BaseModel):
     active: bool
     close_positions: bool = True
     reason: str = Field(default="Manual Kill Switch", min_length=1, max_length=200)
+
+
+class SleevesUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sleeves: dict[str, dict]
+    sync_watchlist: bool = True
 
 
 class SettingsRequest(BaseModel):
@@ -408,6 +415,52 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             closed_stats=state.store.closed_stats(now),
             now_ms=now,
         )
+
+    @app.get("/api/sleeves")
+    async def get_sleeves():
+        open_positions = await state.trader.value_open_positions()
+        now = time.time_ns() // 1_000_000
+        stored = state.store.get_sleeves()
+        return {
+            **compute_sleeve_metrics(
+                stored,
+                state.store.trader_account(),
+                open_positions,
+                closed_agg=state.store.sleeve_closed_stats(now),
+                now_ms=now,
+            ),
+            "configured": stored is not None,
+        }
+
+    @app.put("/api/sleeves")
+    async def update_sleeves(req: SleevesUpdateRequest):
+        try:
+            validated = validate_sleeves(req.sleeves)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        async with state.trader._exec_lock:
+            state.store.save_sleeves(validated)
+            if req.sync_watchlist:
+                syms = active_sleeve_symbols(validated)
+                if syms:
+                    current_saved = state.store.settings()
+                    state.store.save_settings({**current_saved, "watchlist_symbols": ",".join(syms)})
+                    if hasattr(state.live, "set_symbols"):
+                        open_syms = [p["symbol"] for p in state.store.list_positions(status="OPEN")]
+                        state.live.set_symbols((*syms, *open_syms))
+            state.store.add_log("SYSTEM", "RISK", "Đã cập nhật cấu hình phân bổ vốn 4 rổ chiến lược")
+        open_positions = await state.trader.value_open_positions()
+        now = time.time_ns() // 1_000_000
+        return {
+            **compute_sleeve_metrics(
+                validated,
+                state.store.trader_account(),
+                open_positions,
+                closed_agg=state.store.sleeve_closed_stats(now),
+                now_ms=now,
+            ),
+            "configured": True,
+        }
 
     @app.post("/api/archive/{symbol}/futures/{source}")
     async def archive_futures(symbol: str, source: Literal["funding", "oi", "mark"], start: int, end: int):

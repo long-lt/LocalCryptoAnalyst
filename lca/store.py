@@ -44,6 +44,11 @@ class Store:
                 CREATE TABLE IF NOT EXISTS local_settings (
                     id INTEGER PRIMARY KEY CHECK(id = 1), payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS capital_sleeves (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    payload TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS skill_flags (
                     name TEXT PRIMARY KEY, enabled INTEGER NOT NULL
                 );
@@ -167,7 +172,8 @@ class Store:
                                    ("close_analysis_id", "TEXT"), ("close_note", "TEXT"),
                                    ("execution_mode", "TEXT NOT NULL DEFAULT 'paper'"),
                                    ("exchange_order_id", "TEXT"), ("sl_order_id", "TEXT"),
-                                   ("tp_order_id", "TEXT"), ("tp1_order_id", "TEXT")):
+                                   ("tp_order_id", "TEXT"), ("tp1_order_id", "TEXT"),
+                                   ("sleeve", "TEXT")):
                 if name not in position_columns:
                     db.execute(f"ALTER TABLE trader_positions ADD COLUMN {name} {sql_type}")
             if "funding_checked_at" not in position_columns:
@@ -291,6 +297,65 @@ class Store:
     def set_telegram_offset(self, update_id):
         with self.connection() as db:
             db.execute("INSERT OR REPLACE INTO telegram_state VALUES (1, ?)", (int(update_id),))
+
+    def get_sleeves(self) -> dict | None:
+        with self.connection() as db:
+            row = db.execute("SELECT payload FROM capital_sleeves WHERE id=1").fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def save_sleeves(self, sleeves: dict) -> dict:
+        now = time.time_ns() // 1_000_000
+        raw = json.dumps(sleeves, ensure_ascii=False, allow_nan=False)
+        with self.connection() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO capital_sleeves(id, payload, updated_at) VALUES (1, ?, ?)",
+                (raw, now),
+            )
+        return sleeves
+
+    def sleeve_closed_stats(self, now_ms: int) -> list[dict]:
+        from decimal import Decimal, InvalidOperation
+
+        day_start = now_ms - now_ms % 86_400_000
+        grouped: dict[tuple[str | None, str], dict] = {}
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT sleeve, symbol, realized_pnl, closed_at FROM trader_positions WHERE status='CLOSED'"
+            ).fetchall()
+        for row in rows:
+            key = (row["sleeve"], row["symbol"])
+            bucket = grouped.get(key)
+            if bucket is None:
+                bucket = {
+                    "sleeve": row["sleeve"],
+                    "symbol": row["symbol"],
+                    "closed_count": 0,
+                    "wins": 0,
+                    "total_realized": Decimal("0"),
+                    "realized_today": Decimal("0"),
+                }
+                grouped[key] = bucket
+            bucket["closed_count"] += 1
+            raw_pnl = row["realized_pnl"]
+            try:
+                pnl = Decimal(str(raw_pnl)) if raw_pnl is not None else Decimal("0")
+                if not pnl.is_finite():
+                    pnl = Decimal("0")
+            except (InvalidOperation, ValueError, TypeError):
+                pnl = Decimal("0")
+            if pnl > 0:
+                bucket["wins"] += 1
+            bucket["total_realized"] += pnl
+            if (row["closed_at"] or 0) >= day_start:
+                bucket["realized_today"] += pnl
+        return [
+            {
+                **bucket,
+                "total_realized": str(bucket["total_realized"]),
+                "realized_today": str(bucket["realized_today"]),
+            }
+            for bucket in grouped.values()
+        ]
 
     def get_notification_tracker(self, tracker_key: str) -> dict | None:
         with self.connection() as db:
@@ -619,8 +684,8 @@ class Store:
                     planned_entry, planned_rr, tp1,
                     initial_quantity, initial_stop, initial_margin, initial_risk_amount,
                     strategy, confidence_score, confidence_label,
-                    execution_mode, exchange_order_id, sl_order_id, tp_order_id, tp1_order_id
-                ) VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    execution_mode, exchange_order_id, sl_order_id, tp_order_id, tp1_order_id, sleeve
+                ) VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 pos_id, pos["analysis_id"], pos["symbol"], pos["direction"],
                 pos["entry"], pos["stop"], pos["target"], pos["quantity"],
@@ -633,6 +698,7 @@ class Store:
                 pos.get("strategy"), pos.get("confidence_score"), pos.get("confidence_label"),
                 pos.get("execution_mode", "paper"), pos.get("exchange_order_id"),
                 pos.get("sl_order_id"), pos.get("tp_order_id"), pos.get("tp1_order_id"),
+                pos.get("sleeve"),
             ))
         return self.get_position(pos_id)
 

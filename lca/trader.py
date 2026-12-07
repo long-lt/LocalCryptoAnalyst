@@ -13,6 +13,7 @@ from .execution import ExecutionError, ExecutionUnknown, PaperBroker, entry_clie
 from .indicators import normalize
 from .live import STALE_MS
 from .risk import evaluate_circuit_breaker, evaluate_trade_intent
+from .sleeves import compute_sleeve_metrics, sleeve_for_symbol
 
 ENTRY_INTERVAL_MS = INTERVALS["15m"]
 DISLOCATED_MAX_AGE_MS = 2 * ENTRY_INTERVAL_MS
@@ -602,6 +603,25 @@ class Trader:
         if any(opened_at - p["mark_event_at_live"] > STALE_MS for p in valued):
             raise EntryBlocked("Mark price của vị thế đang mở đã cũ")
         history = self.store.closed_stats(opened_at)
+        sleeves_cfg = self.store.get_sleeves() if hasattr(self.store, "get_sleeves") else None
+        sleeve_key, sleeve_cfg = sleeve_for_symbol(sleeves_cfg, symbol) if sleeves_cfg else (None, None)
+        if sleeves_cfg is not None and sleeve_cfg is None:
+            raise EntryBlocked(
+                f"Mã {symbol} chưa được gán vào rổ vốn nào trong cấu hình phân bổ vốn",
+                terminal=True,
+            )
+        sleeve_state = None
+        if sleeve_cfg is not None and sleeve_key is not None:
+            closed_agg = (
+                self.store.sleeve_closed_stats(opened_at)
+                if hasattr(self.store, "sleeve_closed_stats") else None
+            )
+            sleeve_state = compute_sleeve_metrics(
+                sleeves_cfg, account, valued,
+                closed_positions=None if closed_agg is not None else self.store.list_positions(status="CLOSED"),
+                closed_agg=closed_agg,
+                now_ms=opened_at,
+            )["items"][sleeve_key]
         risk_check = evaluate_trade_intent(
             payload,
             {**decision, "entry": entry, "stop": stop, "target": target, "risk_reward": rr},
@@ -610,6 +630,8 @@ class Trader:
             closed_stats=history,
             minimum_rr=minimum_rr,
             now_ms=opened_at,
+            sleeve=sleeve_cfg,
+            sleeve_state=sleeve_state,
         )
         if not risk_check["approved"]:
             reason_text = "; ".join(risk_check["reasons"])
@@ -763,6 +785,7 @@ class Trader:
                 "sl_order_id": exec_res.get("sl_order_id"),
                 "tp_order_id": exec_res.get("tp_order_id"),
                 "tp1_order_id": exec_res.get("tp1_order_id"),
+                "sleeve": sleeve_key,
             }, risk_pct=risk_pct, fee_bps=account["fee_bps"], force=force)
         except Exception as exc:
             persist_error = exc
@@ -1270,6 +1293,20 @@ class Trader:
         count = history["closed_count"]
         win_rate = history["wins"] / count * 100 if count else None
         circuit_breaker = evaluate_circuit_breaker(account, open_positions, closed_stats=history, now_ms=now)
+        sleeves_cfg = self.store.get_sleeves() if hasattr(self.store, "get_sleeves") else None
+        sleeve_closed_agg = (
+            self.store.sleeve_closed_stats(now)
+            if hasattr(self.store, "sleeve_closed_stats") else None
+        )
+        sleeves_summary = {
+            **compute_sleeve_metrics(
+                sleeves_cfg, account, open_positions,
+                closed_positions=None if sleeve_closed_agg is not None else closed_positions,
+                closed_agg=sleeve_closed_agg,
+                now_ms=now,
+            ),
+            "configured": sleeves_cfg is not None,
+        }
 
         live_prices = {p["symbol"]: p.get("mark_price") for p in open_positions if p.get("mark_price") is not None}
         live_health = None
@@ -1301,6 +1338,7 @@ class Trader:
             "live_health": live_health,
             "account": account,
             "circuit_breaker": circuit_breaker,
+            "sleeves": sleeves_summary,
             "live_prices": live_prices,
             "summary": {
                 "equity": equity,

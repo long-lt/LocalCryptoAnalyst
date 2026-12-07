@@ -1463,3 +1463,55 @@ td button, .skill-row button {
 @media (max-width: 640px) {
   #movers-search { width: 100%; }
 }
+
+.sleeves-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+.sleeve-card {
+  border: 1px solid var(--border, #2a3140);
+  border-radius: 10px;
+  padding: 0.75rem 0.85rem;
+  background: rgba(255, 255, 255, 0.02);
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+.sleeve-card.is-off {
+  opacity: 0.55;
+}
+.sleeve-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.sleeve-meta, .sleeve-rules, .sleeve-syms {
+  font-size: 0.82rem;
+  color: var(--muted, #9aa4b2);
+}
+.sleeve-syms {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text, #e6edf3);
+}
+.sleeve-warn {
+  font-size: 0.8rem;
+  color: #f87171;
+}
+.sleeves-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+.sleeve-editor-row {
+  border: 1px solid var(--border, #2a3140);
+  border-radius: 8px;
+  padding: 0.65rem 0.8rem;
+}
+.sleeve-editor-row legend {
+  font-weight: 600;
+  padding: 0 0.35rem;
+}
