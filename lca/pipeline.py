@@ -11,14 +11,16 @@ from .decision import (
 )
 from .market import Market, TIMEFRAMES
 from .regime import detect_regime, filter_plans_by_regime
+from .sleeves import sleeve_for_symbol, sleeve_profile
 from .technicals import format_technicals_summary
 
 METHOD_TITLES = {
     "trend": "Xu hướng đa khung",
     "momentum": "Động lượng và khối lượng",
     "structure": "Cấu trúc giá",
-    "technicals": "Fibo, Mẫu nến & CVD",
+    "technicals": "VPVR, Fibo, FVG, RSI & CVD",
     "regime": "Trạng thái thị trường",
+    "rotation": "Dòng tiền luân chuyển (BTC / ETH-BTC)",
     "futures": "Dữ liệu Futures",
     "plans": "Lập và lọc kịch bản",
     "ai": "AI Agent (Phân tích & Phản biện)",
@@ -26,6 +28,7 @@ METHOD_TITLES = {
 }
 
 DETERMINISTIC_VERSION = "deterministic-2.0.0"
+_SLEEVE_UNSET = object()
 
 
 class Pipeline:
@@ -34,14 +37,33 @@ class Pipeline:
         self.store = store
         self.agent_council = agent_council
 
-    async def analyze(self, symbol, settings, universe=None, on_step=None, *, periodic=False):
+    async def analyze(self, symbol, settings, universe=None, on_step=None, *, periodic=False, sleeve=_SLEEVE_UNSET, rotation=None):
         _ = periodic
         symbol = analysis_symbol(symbol)
         session = uuid4().hex
-        return await self._analyze(symbol, settings, universe, on_step, session=session)
+        return await self._analyze(symbol, settings, universe, on_step, session=session, sleeve=sleeve, rotation=rotation)
 
-    async def _analyze(self, symbol, settings, universe, on_step, *, session):
+    async def _analyze(self, symbol, settings, universe, on_step, *, session, sleeve=_SLEEVE_UNSET, rotation=None):
         trace = []
+        if sleeve is _SLEEVE_UNSET:
+            active_sleeve = None
+            if hasattr(self.store, "get_sleeves"):
+                try:
+                    stored_sleeves = self.store.get_sleeves()
+                    if stored_sleeves:
+                        s_key, s_cfg = sleeve_for_symbol(stored_sleeves, symbol)
+                        if s_key and s_cfg and s_cfg.get("enabled"):
+                            active_sleeve = s_key
+                            if hasattr(settings, "model_copy"):
+                                settings = settings.model_copy(update={
+                                    "trading_style": s_cfg["trading_style"],
+                                    "min_rr": max(settings.min_rr, s_cfg["min_rr"]),
+                                })
+                except Exception:
+                    active_sleeve = None
+        else:
+            active_sleeve = sleeve
+        profile = sleeve_profile(active_sleeve)
 
         def emit(step_id, title, kind, status, summary="", details=None, duration_ms=None):
             entry = next((item for item in trace if item["id"] == step_id), None)
@@ -91,12 +113,19 @@ class Pipeline:
             "agent_session": session,
             "symbol": symbol,
             "venue": VENUE,
+            "sleeve": active_sleeve,
+            "sleeve_profile": profile["label"],
             "snapshot": None,
             "model": "Deterministic Core",
             "decision_mode": "deterministic",
             "started_at": time.time_ns() // 1_000_000,
             "prompt_version": DETERMINISTIC_VERSION,
-            "policy": {"min_rr": settings.min_rr, "trading_style": settings.trading_style},
+            "policy": {
+                "min_rr": settings.min_rr,
+                "trading_style": settings.trading_style,
+                "sleeve": active_sleeve,
+                "sleeve_profile": profile["label"],
+            },
             "attempts": [],
             "summary": None,
             "timeframes": TIMEFRAMES,
@@ -136,8 +165,15 @@ class Pipeline:
             method("regime", "running")
             regime_state = detect_regime(market)
             method("regime", "done", regime_state["regime"])
+
+            if isinstance(rotation, dict) and rotation.get("phase"):
+                result["rotation"] = rotation
+                eth_vs_btc = rotation.get("eth_vs_btc_pct")
+                eb_txt = f" · ETH/BTC {eth_vs_btc:+.2f}%" if isinstance(eth_vs_btc, (int, float)) else ""
+                method("rotation", "done", f"{rotation['phase']} ({rotation['label']}){eb_txt}")
+
             method("plans", "running")
-            raw_proposals = plans(market, settings.min_rr, regime_state["regime"])
+            raw_proposals = plans(market, settings.min_rr, regime_state["regime"], sleeve=active_sleeve)
             result["regime"] = regime_state
             emit(
                 "regime",
@@ -147,7 +183,9 @@ class Pipeline:
                 " · ".join(regime_state.get("reasons") or ()),
                 details=regime_state,
             )
-            proposals, selector_notes = filter_plans_by_regime(raw_proposals, regime_state, market, settings.min_rr)
+            proposals, selector_notes = filter_plans_by_regime(
+                raw_proposals, regime_state, market, settings.min_rr, sleeve=active_sleeve
+            )
             style = settings.trading_style
             if style != "intraday":
                 proposals = {key: plan for key, plan in proposals.items() if plan["trigger_kind"] == style}
@@ -194,6 +232,7 @@ class Pipeline:
             market,
             strict_mode=strict_mode,
             futures_oi_mark_filter=fut_filter,
+            sleeve=active_sleeve,
         )
         det_ready = not issues and bool(eligible_proposals)
         emit(
@@ -246,6 +285,7 @@ class Pipeline:
                             issues,
                             strict_mode=strict_mode,
                             futures_oi_mark_filter=fut_filter,
+                            sleeve=active_sleeve,
                         )
                         decision["selector_notes"] = [
                             *list(decision.get("selector_notes") or []),
@@ -267,6 +307,7 @@ class Pipeline:
                             issues,
                             strict_mode=strict_mode,
                             futures_oi_mark_filter=fut_filter,
+                            sleeve=active_sleeve,
                         )
                         decision["decision_source"] = "ai_agent"
                         result["decision_mode"] = "ai_agent"
@@ -280,6 +321,7 @@ class Pipeline:
                     issues,
                     strict_mode=strict_mode,
                     futures_oi_mark_filter=fut_filter,
+                    sleeve=active_sleeve,
                 )
                 result["summary"] = deterministic_summary(symbol, decision, regime_state, market)
         else:
@@ -291,6 +333,7 @@ class Pipeline:
                 issues,
                 strict_mode=strict_mode,
                 futures_oi_mark_filter=fut_filter,
+                sleeve=active_sleeve,
             )
             result["summary"] = deterministic_summary(symbol, decision, regime_state, market)
 

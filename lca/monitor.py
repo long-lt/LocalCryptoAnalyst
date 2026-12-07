@@ -61,19 +61,33 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
     signals_sent = 0
     deduplicated = 0
     pending_signals = 0
+    rotation_ctx = None
+    if selected and hasattr(market, "rotation"):
+        try:
+            rotation_ctx = await market.rotation()
+        except Exception:
+            rotation_ctx = None
     sleeves_cfg = store.get_sleeves() if hasattr(store, "get_sleeves") else None
 
     for sym in selected:
         try:
             sym_settings = settings
+            sym_sleeve = None
             if sleeves_cfg:
-                _, sleeve_cfg = sleeve_for_symbol(sleeves_cfg, sym)
+                s_key, sleeve_cfg = sleeve_for_symbol(sleeves_cfg, sym)
                 if sleeve_cfg and sleeve_cfg.get("enabled") and hasattr(settings, "model_copy"):
+                    sym_sleeve = s_key
                     sym_settings = settings.model_copy(update={
                         "trading_style": sleeve_cfg["trading_style"],
                         "min_rr": max(settings.min_rr, sleeve_cfg["min_rr"]),
                     })
             options = {}
+            if isinstance(pipeline, Pipeline):
+                options["sleeve"] = sym_sleeve
+            elif sym_sleeve:
+                options["sleeve"] = sym_sleeve
+            if rotation_ctx:
+                options["rotation"] = rotation_ctx
             if progress is not None:
                 current = {"symbol": sym, "step": "Đang lấy dữ liệu"}
                 progress["current"] = current

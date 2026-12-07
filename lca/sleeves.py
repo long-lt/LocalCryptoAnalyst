@@ -78,6 +78,147 @@ DEFAULT_SLEEVES: dict[str, dict] = {
     },
 }
 
+DEFAULT_ANALYSIS_PROFILE: dict = {
+    "key": None,
+    "label": "Mặc định (Đa khung)",
+    "use_fibonacci": True,
+    "fibo_timeframes": ("1h", "4h"),
+    "fibo_weight": 1.0,
+    "use_vpvr": False,
+    "vpvr_timeframes": (),
+    "vpvr_weight": 0.0,
+    "use_fvg": False,
+    "fvg_timeframes": (),
+    "fvg_weight": 0.0,
+    "use_rsi_div": False,
+    "rsi_div_timeframes": (),
+    "rsi_div_weight": 0.0,
+    "use_volume_spike": False,
+    "volume_spike_ratio": 1.8,
+    "volume_spike_weight": 0.0,
+    "use_sweep": False,
+    "sweep_weight": 0.0,
+    "cvd_weight": 1.0,
+    "candle_weight": 1.0,
+    "require_4h_trend": True,
+    "tp1_r_multiple": 1.0,
+    "tf_weights": {"4h": (20, 8), "1h": (15, 6), "1d": (10, 4), "15m": (5, 2)},
+}
+
+SLEEVE_PROFILES: dict[str, dict] = {
+    "long_term": {
+        "key": "long_term",
+        "label": "Coin Top (Dài hạn · D1/4H · VPVR & Fibo)",
+        "use_fibonacci": True,
+        "fibo_timeframes": ("4h", "1d"),
+        "fibo_weight": 1.2,
+        "use_vpvr": True,
+        "vpvr_timeframes": ("1d", "4h"),
+        "vpvr_weight": 1.2,
+        "use_fvg": False,
+        "fvg_timeframes": (),
+        "fvg_weight": 0.0,
+        "use_rsi_div": False,
+        "rsi_div_timeframes": (),
+        "rsi_div_weight": 0.0,
+        "use_volume_spike": False,
+        "volume_spike_ratio": 2.0,
+        "volume_spike_weight": 0.0,
+        "use_sweep": True,
+        "sweep_weight": 0.8,
+        "cvd_weight": 1.0,
+        "candle_weight": 1.0,
+        "require_4h_trend": True,
+        "tp1_r_multiple": 1.0,
+        "tf_weights": {"1d": (18, 7), "4h": (20, 8), "1h": (10, 4), "15m": (2, 1)},
+    },
+    "trend": {
+        "key": "trend",
+        "label": "Coin Trend (Sóng 4H/1H · FVG, RSI Div & Dòng tiền)",
+        "use_fibonacci": True,
+        "fibo_timeframes": ("1h", "4h"),
+        "fibo_weight": 1.0,
+        "use_vpvr": True,
+        "vpvr_timeframes": ("4h", "1h"),
+        "vpvr_weight": 1.0,
+        "use_fvg": True,
+        "fvg_timeframes": ("4h", "1h"),
+        "fvg_weight": 1.0,
+        "use_rsi_div": True,
+        "rsi_div_timeframes": ("4h", "1h"),
+        "rsi_div_weight": 1.0,
+        "use_volume_spike": True,
+        "volume_spike_ratio": 1.8,
+        "volume_spike_weight": 1.0,
+        "use_sweep": True,
+        "sweep_weight": 1.0,
+        "cvd_weight": 1.0,
+        "candle_weight": 1.0,
+        "require_4h_trend": True,
+        "tp1_r_multiple": 1.0,
+        "tf_weights": {"4h": (20, 8), "1h": (16, 6), "1d": (9, 4), "15m": (5, 2)},
+    },
+    "alt_meme": {
+        "key": "alt_meme",
+        "label": "Coin Rác / Meme (Bỏ Fibo · Volume Spike, Sweep & CVD)",
+        "use_fibonacci": False,
+        "fibo_timeframes": (),
+        "fibo_weight": 0.0,
+        "use_vpvr": False,
+        "vpvr_timeframes": (),
+        "vpvr_weight": 0.0,
+        "use_fvg": False,
+        "fvg_timeframes": (),
+        "fvg_weight": 0.0,
+        "use_rsi_div": False,
+        "rsi_div_timeframes": (),
+        "rsi_div_weight": 0.0,
+        "use_volume_spike": True,
+        "volume_spike_ratio": 1.8,
+        "volume_spike_weight": 1.5,
+        "use_sweep": True,
+        "sweep_weight": 1.5,
+        "cvd_weight": 1.5,
+        "candle_weight": 1.0,
+        "require_4h_trend": False,
+        "tp1_r_multiple": 0.75,
+        "tf_weights": {"1h": (20, 8), "15m": (16, 6), "4h": (10, 4), "1d": (4, 2)},
+    },
+    "high_risk": {
+        "key": "high_risk",
+        "label": "Mạo hiểm (Bỏ Fibo · Volume Spike, Sweep, FVG ngắn)",
+        "use_fibonacci": False,
+        "fibo_timeframes": (),
+        "fibo_weight": 0.0,
+        "use_vpvr": False,
+        "vpvr_timeframes": (),
+        "vpvr_weight": 0.0,
+        "use_fvg": True,
+        "fvg_timeframes": ("1h", "15m"),
+        "fvg_weight": 1.0,
+        "use_rsi_div": False,
+        "rsi_div_timeframes": (),
+        "rsi_div_weight": 0.0,
+        "use_volume_spike": True,
+        "volume_spike_ratio": 1.7,
+        "volume_spike_weight": 1.4,
+        "use_sweep": True,
+        "sweep_weight": 1.4,
+        "cvd_weight": 1.4,
+        "candle_weight": 1.0,
+        "require_4h_trend": False,
+        "tp1_r_multiple": 0.8,
+        "tf_weights": {"1h": (18, 7), "15m": (14, 6), "4h": (13, 5), "1d": (5, 2)},
+    },
+}
+
+
+def sleeve_profile(sleeve_key: str | None) -> dict:
+    """Return the indicator/scoring profile for a capital sleeve (or default if None/unknown)."""
+    if sleeve_key and sleeve_key in SLEEVE_PROFILES:
+        return SLEEVE_PROFILES[sleeve_key]
+    return DEFAULT_ANALYSIS_PROFILE
+
 
 def _dec(value, default: str = "0") -> Decimal:
     if value is None:
@@ -395,8 +536,29 @@ def compute_sleeve_metrics(
                     f"Rổ '{cfg['label']}' chạm trần lỗ ngày {float(_q2(daily_loss_pct)):g}% ≥ {float(daily_limit):g}%"
                 )
 
+        open_tp1_realized = sum((_dec(p.get("tp1_realized_pnl")) for p in s_open), Decimal("0"))
+        effective_realized = total_realized + open_tp1_realized
+        realized_roi_pct = (
+            float(_q2((effective_realized / allocated_capital) * Decimal("100")))
+            if allocated_capital > 0 else 0.0
+        )
+        profit_sweep = None
+        if key in ("alt_meme", "high_risk") and allocated_capital > 0 and realized_roi_pct >= 15.0:
+            suggested_sweep = float(_q2(effective_realized * Decimal("0.5")))
+            profit_sweep = {
+                "recommended": True,
+                "realized_roi_pct": realized_roi_pct,
+                "suggested_sweep_usdt": suggested_sweep,
+                "target_sleeve": "long_term",
+                "message": (
+                    f"Rổ '{cfg['label']}' đã đạt lãi thực hiện +{realized_roi_pct:g}% "
+                    f"— nên rút ~{suggested_sweep:g} USDT (50% lãi) về Coin Top (Dài hạn) hoặc USDT."
+                ),
+            }
+
         items[key] = {
             **cfg,
+            "profile": sleeve_profile(key)["label"],
             "state": state,
             "allowed": len(blocked_reasons) == 0,
             "blocked_reasons": blocked_reasons,
@@ -412,6 +574,8 @@ def compute_sleeve_metrics(
             "daily_pnl": float(_q2(daily_pnl)),
             "daily_loss_pct": float(_q2(daily_loss_pct)),
             "total_realized_pnl": float(_q2(total_realized)),
+            "realized_roi_pct": realized_roi_pct,
+            "profit_sweep": profit_sweep,
             "closed_count": closed_count,
             "win_rate": win_rate,
         }

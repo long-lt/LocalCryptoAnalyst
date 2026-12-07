@@ -11,6 +11,7 @@ from statistics import fmean, median, pstdev
 
 from .decision import minimum_fill_rr
 from .indicators import exponential
+from .sleeves import sleeve_profile
 from .structure import BIAS_DOWNTREND, BIAS_RANGE, BIAS_UPTREND
 
 REGIME_VERSION = "regime-1.1.0"
@@ -267,13 +268,22 @@ def detect_regime(snapshot: dict) -> dict:
     }
 
 
-def filter_plans_by_regime(proposals: dict, regime_state: dict, market: dict, min_rr: float) -> tuple[dict, list[str]]:
+def filter_plans_by_regime(
+    proposals: dict,
+    regime_state: dict,
+    market: dict,
+    min_rr: float,
+    *,
+    sleeve: str | None = None,
+) -> tuple[dict, list[str]]:
     """Deterministic Strategy Eligibility Selector (§7.5).
 
     Filters candidate plans according to the active market regime before the LLM sees them.
     """
     if not proposals:
         return {}, []
+    profile = sleeve_profile(sleeve)
+    req_4h = bool(profile.get("require_4h_trend", True))
     regime = (regime_state or {}).get("regime") or "UNKNOWN"
     metrics = (regime_state or {}).get("metrics") or {}
     frames = (market or {}).get("timeframes") or {}
@@ -310,9 +320,15 @@ def filter_plans_by_regime(proposals: dict, regime_state: dict, market: dict, mi
                 notes.append(f"Dropped {pid}: low ADX ({adx:.1f}) in RANGE increases fakeout risk")
                 continue
         elif regime == "HIGH_VOLATILITY":
-            if kind == "pullback" and ((direction == "LONG" and t4h != "BULLISH") or (direction == "SHORT" and t4h != "BEARISH")):
-                notes.append(f"Dropped {pid}: HIGH_VOLATILITY blocks pullback lacking 4H trend alignment")
-                continue
+            if kind == "pullback":
+                if req_4h:
+                    if (direction == "LONG" and t4h != "BULLISH") or (direction == "SHORT" and t4h != "BEARISH"):
+                        notes.append(f"Dropped {pid}: HIGH_VOLATILITY blocks pullback lacking 4H trend alignment")
+                        continue
+                else:
+                    if (direction == "LONG" and t1h != "BULLISH") or (direction == "SHORT" and t1h != "BEARISH"):
+                        notes.append(f"Dropped {pid}: HIGH_VOLATILITY blocks pullback lacking 1H trend alignment")
+                        continue
             req_rr = minimum_fill_rr(min_rr, regime)
             if rr < req_rr:
                 notes.append(f"Dropped {pid}: HIGH_VOLATILITY requires R/R >= {req_rr:g} (got {rr:.2f})")

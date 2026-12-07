@@ -92,12 +92,59 @@ function renderMoversTabs() {
   }));
 }
 
+const SLEEVE_LABELS_VI = {
+  long_term: "Coin Top",
+  trend: "Coin Trend",
+  alt_meme: "Meme",
+  high_risk: "Mạo hiểm",
+};
+
+function renderRotationBar(rot) {
+  const bar = $("market-rotation-bar");
+  if (!bar) return;
+  if (!rot || !rot.phase) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  bar.hidden = false;
+  const phaseBadgeCls = {
+    BTC_LEAD: "skill",
+    ALT_ROTATION: "done",
+    EUPHORIA: "blocked",
+    RISK_OFF: "error",
+    NEUTRAL: "",
+  }[rot.phase] || "";
+
+  const head = el("div", null, "rotation-head");
+  const titleWrap = el("div", null, "rotation-title");
+  titleWrap.append(
+    el("span", "Dòng tiền luân chuyển", "rotation-kicker"),
+    el("span", `${rot.phase} · ${rot.label || ""}`, `badge ${phaseBadgeCls}`),
+  );
+  const favored = (rot.favored_sleeves || []).map((k) => SLEEVE_LABELS_VI[k] || k).join(" · ");
+  const favoredEl = el("span", favored ? `Ưu tiên: ${favored}` : "", "rotation-favored");
+  head.append(titleWrap, favoredEl);
+
+  const metrics = el("div", null, "rotation-metrics");
+  const parts = [];
+  if (rot.btc_change_pct != null) parts.push(`BTC 24h: ${signedDec(rot.btc_change_pct, 2, "%")}`);
+  if (rot.eth_vs_btc_pct != null) parts.push(`ETH/BTC 24h: ${signedDec(rot.eth_vs_btc_pct, 2, "%")}`);
+  if (rot.gainers_ratio != null) parts.push(`Độ rộng tăng: ${dec(rot.gainers_ratio * 100, 1)}%`);
+  if (rot.avg_funding_rate != null) parts.push(`Funding TB: ${signedDec(rot.avg_funding_rate * 100, 4, "%")}`);
+  metrics.textContent = parts.join(" · ");
+
+  const guide = el("div", rot.guidance || "", "rotation-guidance");
+  bar.replaceChildren(head, metrics, guide);
+}
+
 function renderMovers() {
   renderMoversTabs();
   const host = $("movers-table");
   const breadthEl = $("movers-breadth");
   if (!host) return;
   if (!moversData) {
+    renderRotationBar(null);
     if (moversLoading) {
       host.replaceChildren(skeletonBlock(5));
     } else {
@@ -109,6 +156,7 @@ function renderMovers() {
   if (breadthEl) {
     breadthEl.textContent = `Thị trường USDT Perp: ${num(b.total_active)} cặp · Tăng ${num(b.gainers_count)} / Giảm ${num(b.losers_count)} · TB 24h ${signedDec(b.avg_change_pct, 2, "%")} · Tổng Vol 24h ${fmtCompactUsd(b.total_quote_volume)}`;
   }
+  renderRotationBar(moversData.rotation);
   const q = moversQuery.trim().toUpperCase();
   const list = (moversData[moversTab] || []).filter((item) => !q || item.symbol.includes(q));
   host.replaceChildren(table(

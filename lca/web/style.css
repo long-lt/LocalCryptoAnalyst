@@ -1500,6 +1500,62 @@ td button, .skill-row button {
   font-size: 0.8rem;
   color: #f87171;
 }
+.sleeve-profile {
+  font-size: 0.78rem;
+  color: var(--accent, #58a6ff);
+  margin-top: 2px;
+}
+.sleeve-sweep {
+  font-size: 0.79rem;
+  color: var(--green, #4ec898);
+  background: var(--green-dim, rgba(78, 200, 152, 0.1));
+  border: 1px solid rgba(78, 200, 152, 0.35);
+  border-radius: 6px;
+  padding: 5px 8px;
+  margin-top: 4px;
+}
+.rotation-bar {
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line, #2a3140);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.rotation-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.rotation-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rotation-kicker {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text, #e6edf3);
+}
+.rotation-favored {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent, #58a6ff);
+}
+.rotation-metrics {
+  font-size: 0.8rem;
+  color: var(--muted, #9aa4b2);
+  font-variant-numeric: tabular-nums;
+}
+.rotation-guidance {
+  font-size: 0.82rem;
+  color: var(--text, #e6edf3);
+}
 .sleeves-editor-list {
   display: flex;
   flex-direction: column;
