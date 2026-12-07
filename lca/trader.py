@@ -313,39 +313,42 @@ class Trader:
             self.store.add_log(pos["symbol"], "RISK", warning, level="WARN")
         return {**pos, **updated}, None
 
+    async def _flush_pending_order_cleanups(self):
+        cancel_fn = getattr(self.broker, "_cancel_algo_or_legacy_order", None)
+        if cancel_fn is None or not self._pending_order_cleanups:
+            return
+        still_pending: set[tuple[str, str]] = set()
+        for sym_c, oid_c in list(self._pending_order_cleanups):
+            try:
+                await cancel_fn(sym_c, oid_c)
+            except DataError as exc:
+                still_pending.add((sym_c, oid_c))
+                self._report_once(("cleanup", sym_c, oid_c), sym_c, f"Chưa hủy được lệnh cũ {oid_c}: {exc}")
+        self._pending_order_cleanups = still_pending
+
     async def reconcile_exchange(self, settings=None):
         async with self._exec_lock:
             is_exchange = self.broker.mode != "paper"
             started_seq = self._exchange_reconcile_seq
-            try:
-                open_positions = self.store.list_positions(status="OPEN")
-                # Book real TP1 executions before comparing local and exchange position quantities.
-                if is_exchange:
-                    for raw in open_positions:
-                        if raw.get("execution_mode", self.broker.mode) == self.broker.mode:
-                            await self._book_filled_tp1(raw, settings=settings)
-                    open_positions = self.store.list_positions(status="OPEN")
-                report = await self.broker.reconcile(
-                    open_positions,
-                    fee_bps=self.store.trader_account()["fee_bps"],
-                )
-            except Exception:
-                if is_exchange:
-                    self._exchange_entries_blocked = True
-                raise
-
             previous_block = self._exchange_entries_blocked
             if is_exchange:
-                cancel_fn = getattr(self.broker, "_cancel_algo_or_legacy_order", None)
-                if cancel_fn is not None and self._pending_order_cleanups:
-                    still_pending: set[tuple[str, str]] = set()
-                    for sym_c, oid_c in list(self._pending_order_cleanups):
-                        try:
-                            await cancel_fn(sym_c, oid_c)
-                        except DataError as exc:
-                            still_pending.add((sym_c, oid_c))
-                            self._report_once(("cleanup", sym_c, oid_c), sym_c, f"Chưa hủy được lệnh cũ {oid_c}: {exc}")
-                    self._pending_order_cleanups = still_pending
+                # Close the entry gate before applying or notifying any report; unlock only on clean completion.
+                self._exchange_entries_blocked = True
+                await self._flush_pending_order_cleanups()
+
+            open_positions = self.store.list_positions(status="OPEN")
+            # Book real TP1 executions before comparing local and exchange position quantities.
+            if is_exchange:
+                for raw in open_positions:
+                    if raw.get("execution_mode", self.broker.mode) == self.broker.mode:
+                        await self._book_filled_tp1(raw, settings=settings)
+                open_positions = self.store.list_positions(status="OPEN")
+            report = await self.broker.reconcile(
+                open_positions,
+                fee_bps=self.store.trader_account()["fee_bps"],
+            )
+
+            if is_exchange:
                 for item_c in report.get("pending_order_cleanups") or ():
                     sym_c = item_c.get("symbol")
                     oid_c = item_c.get("order_id")
@@ -429,6 +432,7 @@ class Trader:
             return {
                 **report,
                 "synced_closed": len(closed_events),
+                "pending_order_cleanups_count": len(self._pending_order_cleanups),
                 "entries_blocked": self._exchange_entries_blocked if is_exchange else False,
             }
 

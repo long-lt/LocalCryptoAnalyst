@@ -160,9 +160,18 @@ async def watch_entries(trader, store, settings, symbols, status, live_quotes=No
                 reconcile_backoff = 1.0
             if reconcile_needed and time.monotonic() >= reconcile_retry_after:
                 try:
-                    await trader.reconcile_exchange(settings=eff)
-                    reconcile_needed = False
-                    reconcile_backoff = 1.0
+                    rec_report = await trader.reconcile_exchange(settings=eff)
+                    pending_cleanups = isinstance(rec_report, dict) and (
+                        bool(rec_report.get("pending_order_cleanups_count"))
+                        or bool(rec_report.get("pending_order_cleanups"))
+                    )
+                    if pending_cleanups:
+                        reconcile_needed = True
+                        reconcile_retry_after = time.monotonic() + reconcile_backoff
+                        reconcile_backoff = min(reconcile_backoff * 2.0, 30.0)
+                    else:
+                        reconcile_needed = False
+                        reconcile_backoff = 1.0
                 except Exception:
                     log.exception("Private User Data event reconciliation failed")
                     reconcile_retry_after = time.monotonic() + reconcile_backoff
