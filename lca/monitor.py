@@ -310,7 +310,7 @@ async def main():
         telegram = Telegram(http, store)
         pipeline = Pipeline(market, store, agent_council=AgentCouncil(LLMClient(http, store)))
         broker = build_broker(http, client, base)
-        trader = Trader(client, store, telegram, live_quotes=LocalLiveQuotes(http), broker=broker)
+        trader = Trader(client, store, telegram, live_quotes=LocalLiveQuotes(http), broker=broker, archive=market.archive)
 
         await run_automation(fixed, store, market, pipeline, telegram, base, trader, {},
                              interval=args.interval, once=args.once)

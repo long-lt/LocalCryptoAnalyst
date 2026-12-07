@@ -28,9 +28,10 @@ from .market import Market, TIMEFRAMES
 from .monitor import build_broker, run_automation
 from .notifications import Telegram
 from .pipeline import Pipeline
+from .portfolio_risk import btc_baseline_return, compute_quant_metrics, evaluate_portfolio_risk
 from .regime import detect_regime, filter_plans_by_regime
 from .risk import evaluate_circuit_breaker
-from .sleeves import active_sleeve_symbols, compute_sleeve_metrics, validate_sleeves
+from .sleeves import SLEEVE_ORDER, active_sleeve_symbols, compute_sleeve_metrics, sleeve_for_symbol, validate_sleeves
 from .store import Store
 from .trader import Trader, TraderConfigRequest
 from .user_stream import BinanceUserStream
@@ -142,7 +143,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             ws_base = TESTNET_LIVE_BASE_URL if eff.execution_mode == "testnet" else LIVE_BASE_URL
             state.live = LiveQuotes(symbols=(*eff.watchlist(), *open_syms), binance=state.binance, base_url=ws_base)
             state.broker = build_broker(http, state.binance, eff)
-            state.trader = Trader(state.binance, state.store, state.telegram, live_quotes=state.live, broker=state.broker)
+            state.trader = Trader(state.binance, state.store, state.telegram, live_quotes=state.live, broker=state.broker, archive=state.archive)
             live_task = asyncio.create_task(state.live.run()) if transport is None else None
             user_stream_task = None
             if transport is None and state.broker.mode != "paper":
@@ -415,6 +416,64 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             closed_stats=state.store.closed_stats(now),
             now_ms=now,
         )
+
+    @app.get("/api/risk/portfolio")
+    async def risk_portfolio():
+        now = time.time_ns() // 1_000_000
+        account = state.store.trader_account()
+        open_positions = await state.trader.value_open_positions()
+        stored_sleeves = state.store.get_sleeves()
+        active_syms = active_sleeve_symbols(stored_sleeves) if stored_sleeves else settings().watchlist()
+        pr = evaluate_portfolio_risk(state.archive, active_syms, open_positions=open_positions, now_ms=now)
+
+        all_closed = state.store.closed_positions_for_metrics()
+        first_closed_at = min((p["closed_at"] for p in all_closed if p.get("closed_at")), default=None)
+        btc_base = btc_baseline_return(state.archive, start_ms=first_closed_at, now_ms=now)
+
+        valuation_complete = all(p.get("unrealized_pnl") is not None for p in open_positions)
+        if valuation_complete:
+            used_margin = sum(float(p["margin"]) for p in open_positions)
+            price_pnl = sum(float(p.get("price_pnl", p["unrealized_pnl"])) for p in open_positions)
+            cur_eq = account["cash"] + used_margin + price_pnl
+        else:
+            cur_eq = None
+
+        quant_metrics = compute_quant_metrics(
+            account["initial_capital"],
+            cur_eq,
+            all_closed,
+            btc_baseline_return_pct=btc_base,
+        )
+        sleeves_data = compute_sleeve_metrics(
+            stored_sleeves,
+            account,
+            open_positions,
+            closed_agg=state.store.sleeve_closed_stats(now),
+            now_ms=now,
+        )
+        sleeve_quant = {}
+        for key in SLEEVE_ORDER:
+            s_item = sleeves_data["items"][key]
+            s_closed = [
+                p for p in all_closed
+                if (p.get("sleeve") or sleeve_for_symbol(sleeves_data["items"], p.get("symbol", ""))[0]) == key
+            ]
+            s_eq = s_item["allocated_capital"] + float(s_item.get("unrealized_pnl") or 0.0)
+            sleeve_quant[key] = compute_quant_metrics(
+                s_item["allocated_capital"] or 1.0,
+                s_eq,
+                s_closed,
+                btc_baseline_return_pct=btc_base,
+            )
+
+        return {
+            "version": pr["version"],
+            "turbulence": pr["turbulence"],
+            "top_correlated_pairs": pr["top_correlated_pairs"],
+            "correlation_matrix": pr["correlation_matrix"],
+            "quant_metrics": quant_metrics,
+            "sleeve_metrics": sleeve_quant,
+        }
 
     @app.get("/api/sleeves")
     async def get_sleeves():

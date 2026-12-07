@@ -133,6 +133,7 @@ function renderTrader(data) {
   }));
 
   if (data.sleeves) renderSleeves(data.sleeves);
+  renderQuantAndPortfolioRisk(data.quant_metrics, data.portfolio_risk);
 
   const liveMap = data.live_prices || {};
   $("trader-open").replaceChildren(table(
@@ -455,6 +456,56 @@ function renderSleeves(sleeves) {
   if (!sleevesEditorInitialized || !$("trader-sleeves-editor")?.open) {
     renderSleevesEditor(sleeves);
     sleevesEditorInitialized = true;
+  }
+}
+
+function renderQuantAndPortfolioRisk(quant, prisk) {
+  const host = $("trader-quant-metrics");
+  const badgeEl = $("trader-turbulence-badge");
+  const summaryEl = $("trader-quant-summary");
+  const corrEl = $("trader-corr-note");
+  if (!host) return;
+
+  const turb = prisk?.turbulence || {};
+  const state = turb.state || "NORMAL";
+  if (badgeEl) {
+    const cls = state === "EXTREME" ? "error" : state === "ELEVATED" ? "blocked" : "done";
+    const label = turb.value != null ? `Turbulence: ${state} (${dec(turb.value, 2)} · P${dec(turb.percentile, 0)})` : `Turbulence: ${state}`;
+    badgeEl.textContent = label;
+    badgeEl.className = `badge ${cls}`;
+  }
+
+  const q = quant || {};
+  if (summaryEl) {
+    if (turb.status === "ok") {
+      summaryEl.textContent = `Đo nhiễu loạn trên ${turb.symbols_used?.length || 0} mã (${turb.samples || 0} nến 1H) · Hệ số rủi ro: ${dec(prisk?.risk_multiplier ?? 1, 2)}x.`;
+    } else {
+      summaryEl.textContent = "Đang tích lũy đủ lịch sử nến 1H để tính Turbulence & ma trận tương quan đa mã.";
+    }
+  }
+
+  const cards = [
+    ["Sharpe / Sortino", `${q.sharpe_ratio == null ? "—" : dec(q.sharpe_ratio, 2)} / ${q.sortino_ratio == null ? "—" : dec(q.sortino_ratio, 2)}`, ""],
+    ["Max Drawdown", `${dec(q.max_drawdown_pct ?? 0, 2)}% (-${dec(q.max_drawdown_usdt ?? 0, 2)} USDT)`, (q.max_drawdown_pct || 0) > 0 ? "down" : ""],
+    ["Profit Factor / Expectancy", `${q.profit_factor == null ? "—" : dec(q.profit_factor, 2)} · ${q.expectancy_usdt == null ? "—" : signedDec(q.expectancy_usdt, 2) + " USDT"}`, (q.expectancy_usdt || 0) >= 0 ? "up" : "down"],
+    ["Alpha vs BTC (Buy&Hold)", q.alpha_vs_btc_pct == null ? "—" : `${signedDec(q.alpha_vs_btc_pct, 2, "%")} (BTC ${signedDec(q.btc_baseline_return_pct, 2, "%")})`, q.alpha_vs_btc_pct == null ? "" : signedCls(q.alpha_vs_btc_pct)],
+  ];
+  host.replaceChildren(...cards.map(([label, val, cls]) => {
+    const box = el("div", null, "metric");
+    box.append(el("span", label), el("strong", val, cls || ""));
+    return box;
+  }));
+
+  if (corrEl) {
+    const pairs = prisk?.top_correlated_pairs || [];
+    if (pairs.length) {
+      const pairTxt = pairs.map((p) => `${p.a}↔${p.b}: ${dec(p.correlation, 2)}`).join(" · ");
+      corrEl.textContent = `Cặp tương quan cao (≥0.75): ${pairTxt}. Risk Engine tự giảm khối lượng khi mở thêm lệnh cùng chiều.`;
+    } else {
+      corrEl.textContent = turb.status === "ok"
+        ? "Chưa có cặp nào vượt ngưỡng tương quan cao (0.75) trong cửa sổ hiện tại."
+        : "";
+    }
   }
 }
 

@@ -357,6 +357,14 @@ class Store:
             for bucket in grouped.values()
         ]
 
+    def closed_positions_for_metrics(self) -> list[dict]:
+        with self.connection() as db:
+            rows = db.execute(
+                "SELECT id, symbol, sleeve, realized_pnl, closed_at FROM trader_positions "
+                "WHERE status='CLOSED' ORDER BY closed_at ASC, rowid ASC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
     def get_notification_tracker(self, tracker_key: str) -> dict | None:
         with self.connection() as db:
             row = db.execute(
