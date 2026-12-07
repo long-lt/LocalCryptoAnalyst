@@ -249,3 +249,47 @@ def test_kill_switch_closes_positions_blocks_entries_and_persists(tmp_path):
         assert off.status_code == 200
         assert off.json()["kill_switch"] is False
         assert off.json()["circuit_breaker"]["state"] == "ACTIVE"
+
+
+def test_evaluate_trade_intent_kill_switch_returns_consistent_schema():
+    from lca.risk import evaluate_trade_intent
+
+    result = evaluate_trade_intent(
+        payload={"regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0}},
+        decision={"entry": 100.0, "stop": 98.0, "target": 106.0, "risk_reward": 3.0},
+        account={
+            "cash": 1000.0,
+            "risk_profile": "balanced",
+            "kill_switch": True,
+            "kill_switch_reason": "Emergency halt",
+        },
+        open_positions=[],
+    )
+    assert result["approved"] is False
+    assert "circuit_breaker" in result
+    assert result["circuit_breaker"]["state"] == "KILL_SWITCH"
+    assert any("Emergency halt" in reason for reason in result["reasons"])
+
+
+def test_monitor_cli_uses_testnet_market_url_in_testnet_mode(tmp_path, monkeypatch):
+    import sys
+    from lca import monitor
+    from lca.binance import TESTNET_URL
+
+    captured = {}
+
+    class DummyBinance:
+        def __init__(self, http, base_url=None, **kwargs):
+            captured["base_url"] = base_url
+
+    async def fake_run_automation(*args, **kwargs):
+        captured["ran"] = True
+
+    monkeypatch.setattr(sys, "argv", ["lca.monitor", "--once"])
+    monkeypatch.setattr(monitor.Settings, "load", classmethod(lambda cls: Settings(db=tmp_path / "m.db", execution_mode="testnet")))
+    monkeypatch.setattr(monitor, "Binance", DummyBinance)
+    monkeypatch.setattr(monitor, "run_automation", fake_run_automation)
+
+    asyncio.run(monitor.main())
+    assert captured["ran"] is True
+    assert captured["base_url"] == TESTNET_URL

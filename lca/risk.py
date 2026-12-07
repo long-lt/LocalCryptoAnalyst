@@ -244,22 +244,9 @@ def evaluate_trade_intent(
 
     if bool((account or {}).get("kill_switch")):
         return {
-            "allowed": False,
-            "state": "KILL_SWITCH",
-            "kill_switch": True,
-            "reasons": [(account or {}).get("kill_switch_reason") or "Kill Switch đang kích hoạt — chặn toàn bộ lệnh mới"],
-            "valuation_complete": True,
-            "equity": float(_q2(_dec((account or {}).get("cash"), "0"))),
-            "daily_pnl": 0.0,
-            "daily_loss_pct": 0.0,
-            "daily_loss_limit_pct": float(limits["daily_loss_limit_pct"]),
-            "losing_streak": 0,
-            "open_count": len(open_positions),
-            "max_open_positions": MAX_OPEN_POSITIONS,
-            "open_risk_amount": 0.0,
-            "open_risk_pct": 0.0,
-            "max_open_risk_pct": float(limits["max_open_risk_pct"]),
-            "version": RISK_ENGINE_VERSION,
+            "approved": False,
+            "reasons": reasons or [(account or {}).get("kill_switch_reason") or "Kill Switch đang kích hoạt — chặn toàn bộ lệnh mới"],
+            "circuit_breaker": cb,
         }
     max_risk_pct = _dec((account or {}).get("max_risk_pct"), str(limits["max_risk_pct"]))
     max_leverage = _dec((account or {}).get("max_leverage"), str(limits["max_leverage"]))
