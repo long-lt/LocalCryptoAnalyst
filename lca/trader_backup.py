@@ -87,6 +87,7 @@ class BackupPosition(BackupRow):
     sl_order_id: str | None = None
     tp_order_id: str | None = None
     tp1_order_id: str | None = None
+    sleeve: str | None = None
 
 
 class TraderBackup(BackupRow):

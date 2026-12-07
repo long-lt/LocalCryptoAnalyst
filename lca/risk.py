@@ -202,11 +202,15 @@ def evaluate_trade_intent(
     closed_stats: dict | None = None,
     minimum_rr: float = 1.5,
     now_ms: int | None = None,
+    sleeve: dict | None = None,
+    sleeve_state: dict | None = None,
 ) -> dict:
     """Run all deterministic Risk Engine checks and return approval + Decimal sizing."""
     open_positions = list(open_positions or [])
     closed_positions = list(closed_positions or [])
     reasons = []
+    sleeve_key = sleeve.get("key") if isinstance(sleeve, dict) else None
+    sleeve_label = (sleeve.get("label") or sleeve_key or "") if isinstance(sleeve, dict) else ""
 
     # Gate 1: Regime Gate (fail-closed when regime metadata is missing, DISLOCATED, or UNKNOWN)
     regime_state = (payload or {}).get("regime")
@@ -214,11 +218,19 @@ def evaluate_trade_intent(
     if not regime_name or regime_name in ("DISLOCATED", "UNKNOWN"):
         regime_name = regime_name or "UNKNOWN"
         reasons.append(f"Regime Gate chặn: thị trường ở trạng thái {regime_name}")
+    elif isinstance(sleeve, dict):
+        allowed_regimes = sleeve.get("allowed_regimes") or ()
+        if allowed_regimes and regime_name not in allowed_regimes:
+            reasons.append(f"Rổ '{sleeve_label}' không giao dịch ở trạng thái {regime_name}")
 
-    # Gate 2: Circuit Breaker Gate
+    # Gate 2: Circuit Breaker Gate (global + per-sleeve isolation)
     cb = evaluate_circuit_breaker(account, open_positions, closed_positions, now_ms=now_ms, closed_stats=closed_stats)
     if not cb["allowed"]:
         reasons.extend(cb["reasons"])
+    if isinstance(sleeve_state, dict) and not sleeve_state.get("allowed", True):
+        for r in sleeve_state.get("blocked_reasons") or ():
+            if r not in reasons:
+                reasons.append(r)
 
     # Gate 3: Open position count
     if len(open_positions) >= MAX_OPEN_POSITIONS:
@@ -231,10 +243,12 @@ def evaluate_trade_intent(
     stop_distance = abs(entry - stop)
     reward_distance = abs(target - entry)
     if entry <= 0 or stop <= 0 or stop_distance <= 0:
-        return {"approved": False, "reasons": reasons + ["Entry hoặc SL không hợp lệ"], "circuit_breaker": cb}
+        return {"approved": False, "reasons": reasons + ["Entry hoặc SL không hợp lệ"], "circuit_breaker": cb, "sleeve": sleeve_key}
 
     rr = _dec(decision.get("risk_reward")) if decision.get("risk_reward") else (reward_distance / stop_distance)
     min_rr_dec = _dec(minimum_fill_rr(minimum_rr, regime_name))
+    if isinstance(sleeve, dict) and sleeve.get("min_rr") is not None:
+        min_rr_dec = max(min_rr_dec, _dec(sleeve.get("min_rr"), "1.5"))
     if rr < min_rr_dec:
         reasons.append(f"R/R {float(_q2(rr)):g} thấp hơn ngưỡng tối thiểu {float(min_rr_dec):g}")
 
@@ -247,17 +261,25 @@ def evaluate_trade_intent(
             "approved": False,
             "reasons": reasons or [(account or {}).get("kill_switch_reason") or "Kill Switch đang kích hoạt — chặn toàn bộ lệnh mới"],
             "circuit_breaker": cb,
+            "sleeve": sleeve_key,
         }
-    max_risk_pct = _dec((account or {}).get("max_risk_pct"), str(limits["max_risk_pct"]))
-    max_leverage = _dec((account or {}).get("max_leverage"), str(limits["max_leverage"]))
+    if isinstance(sleeve, dict):
+        max_risk_pct = _dec(sleeve.get("max_risk_pct"), str(limits["max_risk_pct"]))
+        max_leverage = _dec(sleeve.get("max_leverage"), str(limits["max_leverage"]))
+    else:
+        max_risk_pct = _dec((account or {}).get("max_risk_pct"), str(limits["max_risk_pct"]))
+        max_leverage = _dec((account or {}).get("max_leverage"), str(limits["max_leverage"]))
 
     # Deterministic sizing driven solely by R/R, risk profile, regime, and volatility
     # (decoupled from uncalibrated LLM self-reported confidence).
     base_risk = Decimal("1.5") if rr >= Decimal("2.5") else Decimal("1.0")
     base_lev = Decimal("3.0") if rr >= Decimal("2.5") else Decimal("2.0")
-
-    risk_pct = min(max_risk_pct, _q2(base_risk * limits["scale"]))
-    leverage = min(max_leverage, base_lev)
+    if isinstance(sleeve, dict):
+        risk_pct = min(max_risk_pct, _q2(max(base_risk, max_risk_pct)))
+        leverage = min(max_leverage, max(base_lev, max_leverage))
+    else:
+        risk_pct = min(max_risk_pct, _q2(base_risk * limits["scale"]))
+        leverage = min(max_leverage, base_lev)
 
     stop_pct = stop_distance / entry
     f15 = (((payload or {}).get("snapshot") or {}).get("timeframes") or {}).get("15m") or {}
@@ -298,19 +320,30 @@ def evaluate_trade_intent(
     fee_rate = _dec((account or {}).get("fee_bps"), "5.0") / Decimal("10000")
     if cash <= 0:
         reasons.append("Vốn khả dụng không đủ để mở lệnh mới")
-        return {"approved": False, "reasons": reasons, "circuit_breaker": cb}
+        return {"approved": False, "reasons": reasons, "circuit_breaker": cb, "sleeve": sleeve_key}
 
     sizing_base = equity if equity > 0 else cash
+    sleeve_available = None
+    if isinstance(sleeve_state, dict):
+        sleeve_allocated = _dec(sleeve_state.get("allocated_capital"), "0")
+        sleeve_available = _dec(sleeve_state.get("available_capital"), "0")
+        if sleeve_allocated <= 0 or sleeve_available <= 0:
+            reasons.append(f"Vốn khả dụng trong rổ '{sleeve_label}' không đủ để mở lệnh mới")
+            return {"approved": False, "reasons": reasons, "circuit_breaker": cb, "sleeve": sleeve_key}
+        sizing_base = min(sizing_base, sleeve_allocated)
+
     risk_amount = sizing_base * (risk_pct / Decimal("100"))
     qty_by_risk = risk_amount / stop_distance
-    # Giới hạn ký quỹ mỗi vị thế tối đa 33% equity (hoặc cash còn lại) để không chiếm toàn bộ ví cho 1 mã khi SL hẹp
+    # Giới hạn ký quỹ mỗi vị thế tối đa 33% equity (và không vượt vốn khả dụng của rổ)
     per_pos_margin_cap = min(cash, (equity * Decimal("0.33")) if equity > 0 else cash)
+    if sleeve_available is not None:
+        per_pos_margin_cap = min(per_pos_margin_cap, sleeve_available)
     max_notional = (per_pos_margin_cap * leverage) / (Decimal("1") + fee_rate * leverage)
     max_qty = max_notional / entry
     quantity = _q8(min(qty_by_risk, max_qty))
     if quantity <= 0:
         reasons.append("Khối lượng tính theo Decimal bằng 0")
-        return {"approved": False, "reasons": reasons, "circuit_breaker": cb}
+        return {"approved": False, "reasons": reasons, "circuit_breaker": cb, "sleeve": sleeve_key}
 
     actual_risk_amount = _q2(quantity * stop_distance)
     notional = quantity * entry
@@ -318,6 +351,8 @@ def evaluate_trade_intent(
     entry_fee = _q2(notional * fee_rate)
     if margin + entry_fee > cash:
         reasons.append("Vốn khả dụng không đủ cho ký quỹ và phí vào lệnh")
+    if sleeve_available is not None and margin + entry_fee > sleeve_available:
+        reasons.append(f"Ký quỹ và phí vượt vốn khả dụng trong rổ '{sleeve_label}'")
 
     return {
         "approved": len(reasons) == 0,
@@ -329,6 +364,7 @@ def evaluate_trade_intent(
         "entry_fee": float(entry_fee),
         "risk_amount": float(actual_risk_amount),
         "regime": regime_name,
+        "sleeve": sleeve_key,
         "circuit_breaker": cb,
         "version": RISK_ENGINE_VERSION,
     }

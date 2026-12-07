@@ -19,6 +19,7 @@ from .live import LocalLiveQuotes
 from .market import Market
 from .notifications import Telegram
 from .pipeline import Pipeline
+from .sleeves import sleeve_for_symbol
 from .store import Store
 from .trader import Trader
 
@@ -60,9 +61,18 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
     signals_sent = 0
     deduplicated = 0
     pending_signals = 0
+    sleeves_cfg = store.get_sleeves() if hasattr(store, "get_sleeves") else None
 
     for sym in selected:
         try:
+            sym_settings = settings
+            if sleeves_cfg:
+                _, sleeve_cfg = sleeve_for_symbol(sleeves_cfg, sym)
+                if sleeve_cfg and sleeve_cfg.get("enabled") and hasattr(settings, "model_copy"):
+                    sym_settings = settings.model_copy(update={
+                        "trading_style": sleeve_cfg["trading_style"],
+                        "min_rr": sleeve_cfg["min_rr"],
+                    })
             options = {}
             if progress is not None:
                 current = {"symbol": sym, "step": "Đang lấy dữ liệu"}
@@ -78,7 +88,7 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
                     current["output"] = step.get("summary", "")
 
                 options["on_step"] = update_step
-            result = await pipeline.analyze(sym, settings, universe=universe, periodic=True, **options)
+            result = await pipeline.analyze(sym, sym_settings, universe=universe, periodic=True, **options)
             scanned += bool(result.get("snapshot"))
             candidates += bool(result.get("plans"))
             analyzed += bool(result.get("snapshot"))

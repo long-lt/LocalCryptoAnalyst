@@ -86,6 +86,28 @@
       <div id="trader-risk-guard" class="notice-strip" hidden></div>
       <p id="trader-status" class="status trader-banner-status" role="status"></p>
       <div class="metrics grid-4" id="trader-stats"></div>
+      <article id="trader-sleeves-card" aria-label="Phân bổ vốn theo chiến lược">
+        <div class="panel-header">
+          <div>
+            <h2>Phân bổ vốn (4 rổ chiến lược)</h2>
+            <p id="trader-sleeves-summary" class="sub-line">Đang tải cấu hình phân bổ vốn…</p>
+          </div>
+          <span id="trader-sleeves-badge" class="badge">Mặc định</span>
+        </div>
+        <div class="sleeves-grid" id="trader-sleeves-grid"></div>
+        <details id="trader-sleeves-editor" class="workspace-details">
+          <summary>Chỉnh tỷ lệ vốn, danh sách coin &amp; giới hạn rủi ro từng rổ</summary>
+          <p class="panel-note">Tổng tỷ lệ các rổ đang bật tối đa 100% (phần dư giữ làm dự phòng). Mỗi mã coin chỉ thuộc 1 rổ đang bật để tránh xung đột vị thế trên Binance Futures.</p>
+          <form id="sleeves-form">
+            <div id="sleeves-form-rows" class="sleeves-editor-list"></div>
+            <div class="form-actions">
+              <label class="check"><input type="checkbox" id="sleeves-sync-watchlist" checked> Đồng bộ danh sách theo dõi theo 4 rổ</label>
+              <button type="submit">Lưu phân bổ vốn</button>
+            </div>
+          </form>
+          <p id="sleeves-status" class="status" role="status"></p>
+        </details>
+      </article>
       <article>
         <h2>Vị thế đang mở</h2>
         <div id="trader-open"></div>
