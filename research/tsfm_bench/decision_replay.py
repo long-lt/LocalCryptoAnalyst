@@ -62,12 +62,22 @@ class _HistoricalSeries:
                     futures_rows = db.execute(
                         "SELECT source, at, value FROM futures_history_v2 WHERE network='mainnet' AND symbol=?",
                         (symbol,),
-                    )
+                    ).fetchall()
+                    if not futures_rows and "futures_history" in tables:
+                        has_legacy_futures = db.execute(
+                            "SELECT 1 FROM futures_history WHERE symbol=? LIMIT 1",
+                            (symbol,),
+                        ).fetchone()
+                        if has_legacy_futures:
+                            raise ValueError(
+                                f"Legacy unpartitioned futures history found for {symbol}; "
+                                "re-sync mainnet futures data into futures_history_v2 before replay"
+                            )
                 elif "futures_history" in tables:
                     futures_rows = db.execute(
                         "SELECT source, at, value FROM futures_history WHERE symbol=?",
                         (symbol,),
-                    )
+                    ).fetchall()
                 else:
                     futures_rows = ()
                 for source, at, value in futures_rows:

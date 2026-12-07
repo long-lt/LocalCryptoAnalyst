@@ -378,3 +378,14 @@ def test_futures_archive_partitions_networks_and_replay_reports_legacy_candles(t
             )
     with pytest.raises(ValueError, match="re-sync mainnet candles into contract_candles_v2"):
         _HistoricalSeries(tmp_path, "BTCUSDT", store.path)
+
+    # Legacy-only futures_history alongside empty futures_history_v2 raises explicit re-sync guidance
+    legacy_fut_store = Store(tmp_path / "legacy_futures.db")
+    FuturesArchive(legacy_fut_store, network="mainnet")  # creates empty futures_history_v2
+    with legacy_fut_store.connection() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS futures_history(
+            symbol TEXT NOT NULL, source TEXT NOT NULL, at INTEGER NOT NULL, value REAL NOT NULL,
+            PRIMARY KEY(symbol,source,at)) WITHOUT ROWID""")
+        db.execute("INSERT INTO futures_history VALUES(?,?,?,?)", ("BTCUSDT", "funding", 1000, 0.0001))
+    with pytest.raises(ValueError, match="re-sync mainnet futures data into futures_history_v2"):
+        _HistoricalSeries(tmp_path, "BTCUSDT", legacy_fut_store.path)
