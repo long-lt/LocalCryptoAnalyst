@@ -55,16 +55,59 @@ class _HistoricalSeries:
             uri = Path(archive_db).resolve().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as db:
                 db.execute("BEGIN")
-                for source, at, value in db.execute(
-                    "SELECT source, at, value FROM futures_history WHERE symbol=?", (symbol,)
-                ):
+                tables = {
+                    row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                if "futures_history_v2" in tables:
+                    futures_rows = db.execute(
+                        "SELECT source, at, value FROM futures_history_v2 WHERE network='mainnet' AND symbol=?",
+                        (symbol,),
+                    ).fetchall()
+                    if not futures_rows and "futures_history" in tables:
+                        has_legacy_futures = db.execute(
+                            "SELECT 1 FROM futures_history WHERE symbol=? LIMIT 1",
+                            (symbol,),
+                        ).fetchone()
+                        if has_legacy_futures:
+                            raise ValueError(
+                                f"Legacy unpartitioned futures history found for {symbol}; "
+                                "re-sync mainnet futures data into futures_history_v2 before replay"
+                            )
+                elif "futures_history" in tables:
+                    futures_rows = db.execute(
+                        "SELECT source, at, value FROM futures_history WHERE symbol=?",
+                        (symbol,),
+                    ).fetchall()
+                else:
+                    futures_rows = ()
+                for source, at, value in futures_rows:
                     points[source][at] = value
                 for tf in TIMEFRAMES:
                     if not (data_dir / f"{symbol}-{tf}.json.gz").exists():
-                        self.raw[tf] = [json.loads(raw) for (raw,) in db.execute(
-                            "SELECT raw FROM contract_candles WHERE symbol=? AND interval=? ORDER BY opened",
-                            (symbol, tf))]
+                        if "contract_candles_v2" in tables:
+                            query = (
+                                "SELECT raw FROM contract_candles_v2 "
+                                "WHERE network='mainnet' AND symbol=? AND interval=? ORDER BY opened"
+                            )
+                        elif "contract_candles" in tables:
+                            query = (
+                                "SELECT raw FROM contract_candles "
+                                "WHERE symbol=? AND interval=? ORDER BY opened"
+                            )
+                        else:
+                            raise ValueError(f"Missing archived candles for {symbol} {tf}")
+                        self.raw[tf] = [json.loads(raw) for (raw,) in db.execute(query, (symbol, tf))]
                         if not self.raw[tf]:
+                            if "contract_candles_v2" in tables and "contract_candles" in tables:
+                                has_legacy = db.execute(
+                                    "SELECT 1 FROM contract_candles WHERE symbol=? AND interval=? LIMIT 1",
+                                    (symbol, tf),
+                                ).fetchone()
+                                if has_legacy:
+                                    raise ValueError(
+                                        f"Legacy unpartitioned candles found for {symbol} {tf}; "
+                                        "re-sync mainnet candles into contract_candles_v2 before replay"
+                                    )
                             raise ValueError(f"Missing archived candles for {symbol} {tf}")
         for tf in TIMEFRAMES:
             if tf not in self.raw:

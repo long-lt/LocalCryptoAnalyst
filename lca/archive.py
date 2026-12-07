@@ -5,27 +5,34 @@ from .binance import DataError, INTERVALS, analysis_symbol
 from .indicators import normalize
 
 
+VALID_NETWORKS = ("mainnet", "testnet")
+
+
 class CandleArchive:
-    def __init__(self, store):
+    def __init__(self, store, *, network: str = "mainnet"):
+        if network not in VALID_NETWORKS:
+            raise ValueError(f"Mạng archive không hợp lệ: {network}")
         self.store = store
+        self.network = network
         with store.connection() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS contract_candles(
-                symbol TEXT NOT NULL, interval TEXT NOT NULL, opened INTEGER NOT NULL,
-                raw TEXT NOT NULL, PRIMARY KEY(symbol, interval, opened)) WITHOUT ROWID""")
+            db.execute("""CREATE TABLE IF NOT EXISTS contract_candles_v2(
+                network TEXT NOT NULL, symbol TEXT NOT NULL, interval TEXT NOT NULL, opened INTEGER NOT NULL,
+                raw TEXT NOT NULL, PRIMARY KEY(network, symbol, interval, opened)) WITHOUT ROWID""")
 
     def save(self, symbol, interval, rows, as_of):
         closed, _ = normalize(rows, interval, as_of, minimum=0, live=False)
         valid = {c.start for c in closed}
         with self.store.connection() as db:
-            db.executemany("INSERT OR IGNORE INTO contract_candles VALUES(?,?,?,?)", (
-                (symbol, interval, r[0], json.dumps(r, allow_nan=False)) for r in rows if r[0] in valid
+            db.executemany("INSERT OR IGNORE INTO contract_candles_v2 VALUES(?,?,?,?,?)", (
+                (self.network, symbol, interval, r[0], json.dumps(r, allow_nan=False)) for r in rows if r[0] in valid
             ))
 
     def read(self, symbol, interval, start, end):
         with self.store.connection() as db:
             return [json.loads(row[0]) for row in db.execute("""
-                SELECT raw FROM contract_candles WHERE symbol=? AND interval=? AND opened BETWEEN ? AND ?
-                ORDER BY opened""", (symbol, interval, start, end))]
+                SELECT raw FROM contract_candles_v2
+                WHERE network=? AND symbol=? AND interval=? AND opened BETWEEN ? AND ?
+                ORDER BY opened""", (self.network, symbol, interval, start, end))]
 
     async def recent(self, client, symbol, interval, as_of, limit):
         step = INTERVALS[interval]
@@ -47,8 +54,9 @@ class CandleArchive:
         if start < 0 or start > end or start % step or end % step or end - start >= 100_000 * step:
             raise DataError("Khoảng kiểm tra cần khớp đầu nến và tối đa 100.000 nến")
         with self.store.connection() as db:
-            times = db.execute("""SELECT opened FROM contract_candles WHERE symbol=? AND interval=?
-                AND opened BETWEEN ? AND ? ORDER BY opened""", (symbol, interval, start, end))
+            times = db.execute("""SELECT opened FROM contract_candles_v2
+                WHERE network=? AND symbol=? AND interval=?
+                AND opened BETWEEN ? AND ? ORDER BY opened""", (self.network, symbol, interval, start, end))
             cursor = start
             gaps = []
             for (opened,) in times:

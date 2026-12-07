@@ -2,6 +2,7 @@
 from bisect import bisect_right
 from math import isfinite
 
+from .archive import VALID_NETWORKS
 from .binance import DataError, INTERVALS, analysis_symbol
 from .funding import funding_events
 
@@ -9,22 +10,28 @@ STEP = INTERVALS["15m"]
 
 
 class FuturesArchive:
-    def __init__(self, store):
+    def __init__(self, store, *, network: str = "mainnet"):
+        if network not in VALID_NETWORKS:
+            raise ValueError(f"Mạng archive không hợp lệ: {network}")
         self.store = store
+        self.network = network
         with store.connection() as db:
-            db.execute("""CREATE TABLE IF NOT EXISTS futures_history(
-                symbol TEXT NOT NULL, source TEXT NOT NULL, at INTEGER NOT NULL, value REAL NOT NULL,
-                PRIMARY KEY(symbol,source,at)) WITHOUT ROWID""")
+            db.execute("""CREATE TABLE IF NOT EXISTS futures_history_v2(
+                network TEXT NOT NULL, symbol TEXT NOT NULL, source TEXT NOT NULL,
+                at INTEGER NOT NULL, value REAL NOT NULL,
+                PRIMARY KEY(network,symbol,source,at)) WITHOUT ROWID""")
 
     def save(self, symbol, points):
         with self.store.connection() as db:
-            db.executemany("INSERT OR IGNORE INTO futures_history VALUES(?,?,?,?)",
-                           ((symbol, source, at, value) for source, at, value in points))
+            db.executemany("INSERT OR IGNORE INTO futures_history_v2 VALUES(?,?,?,?,?)",
+                           ((self.network, symbol, source, at, value) for source, at, value in points))
 
     async def collect_mark(self, client, symbol, end):
         with self.store.connection() as db:
-            last, = db.execute("SELECT MAX(at) FROM futures_history WHERE symbol=? AND source='mark'",
-                               (symbol,)).fetchone()
+            last, = db.execute(
+                "SELECT MAX(at) FROM futures_history_v2 WHERE network=? AND symbol=? AND source='mark'",
+                (self.network, symbol),
+            ).fetchone()
         start = max(0, end - 349 * STEP) if last is None else last + STEP
         if start <= end:
             await self.sync(client, symbol, "mark", start, min(end, start + 499 * STEP))
