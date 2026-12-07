@@ -65,6 +65,7 @@ class Trader:
         self._exchange_stream_connected = True
         self._exchange_reconcile_requested = asyncio.Event()
         self._exchange_reconcile_seq = 0
+        self._pending_order_cleanups: set[tuple[str, str]] = set()
         self._exchange_events = deque(maxlen=128)
         self._exec_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
@@ -335,29 +336,31 @@ class Trader:
 
             previous_block = self._exchange_entries_blocked
             if is_exchange:
-                venue_blocked = bool(
-                    report.get("entries_blocked") or not report.get("synced", False)
-                )
-                stream_blocked = self._exchange_stream_required and not self._exchange_stream_connected
-                newer_event_pending = self._exchange_reconcile_seq != started_seq
-                self._exchange_entries_blocked = venue_blocked or stream_blocked or newer_event_pending
-                if self._exchange_entries_blocked:
-                    for issue in report.get("issues") or ():
-                        self._report_once(("exchange", issue), "SYSTEM", str(issue))
-                elif previous_block:
-                    self.store.add_log(
-                        "SYSTEM", "RISK",
-                        "Đối soát Binance đã sạch; mở lại quyền đánh giá tín hiệu mới",
-                    )
+                cancel_fn = getattr(self.broker, "_cancel_algo_or_legacy_order", None)
+                if cancel_fn is not None and self._pending_order_cleanups:
+                    still_pending: set[tuple[str, str]] = set()
+                    for sym_c, oid_c in list(self._pending_order_cleanups):
+                        try:
+                            await cancel_fn(sym_c, oid_c)
+                        except DataError as exc:
+                            still_pending.add((sym_c, oid_c))
+                            self._report_once(("cleanup", sym_c, oid_c), sym_c, f"Chưa hủy được lệnh cũ {oid_c}: {exc}")
+                    self._pending_order_cleanups = still_pending
+                for item_c in report.get("pending_order_cleanups") or ():
+                    sym_c = item_c.get("symbol")
+                    oid_c = item_c.get("order_id")
+                    if sym_c and oid_c:
+                        self._pending_order_cleanups.add((str(sym_c), str(oid_c)))
 
             closed_events = []
+            close_failed = False
             for item in report.get("exchange_closed") or []:
                 pos = self.store.get_position(item["pos_id"])
                 if not pos or pos["status"] != "OPEN":
                     continue
                 # Do not book a flat position if the exchange did not provide a verified fee figure.
                 if item.get("exit_fee") is None:
-                    self._exchange_entries_blocked = is_exchange
+                    close_failed = is_exchange
                     self.store.add_log(
                         pos["symbol"], "RISK",
                         "Sàn đã flat nhưng chưa xác minh được phí thoát; giữ vị thế local để đối soát tiếp",
@@ -365,7 +368,6 @@ class Trader:
                     )
                     continue
                 account = self.store.trader_account()
-                fee_rate = account["fee_bps"] / 10_000.0
                 exit_price = float(item["exit_price"])
                 final_exit_fee = float(item["exit_fee"])
                 sign = 1 if pos["direction"] == "LONG" else -1
@@ -375,26 +377,53 @@ class Trader:
                 tp1_exit_fee = float(pos.get("tp1_exit_fee") or 0.0)
                 initial_margin = float(pos.get("initial_margin") if pos.get("initial_margin") is not None else pos["margin"])
                 realized = (tp1_cash_return + returned) - initial_margin - pos["entry_fee"]
-                closed = self.store.close_position(
-                    pos["id"], exit_price, tp1_exit_fee + final_exit_fee, realized, "EXCHANGE_SYNC", returned,
-                    close_note="Đồng bộ từ sàn: closing order và userTrades đã xác minh",
-                )
-                if closed:
-                    closed_events.append(closed)
-                    for warning in item.get("warnings") or ():
-                        self.store.add_log(pos["symbol"], "EXECUTION", warning, level="WARN")
-                    self.store.add_log(
-                        pos["symbol"], "TRADER",
-                        f"Đồng bộ sàn: vị thế {pos['direction']} đã đóng @ {exit_price:g} · PnL {closed['realized_pnl']:+.2f} USDT",
+                try:
+                    closed = self.store.close_position(
+                        pos["id"], exit_price, tp1_exit_fee + final_exit_fee, realized, "EXCHANGE_SYNC", returned,
+                        close_note="Đồng bộ từ sàn: closing order và userTrades đã xác minh",
                     )
-                    if item.get("fee_estimated"):
-                        self.store.add_log(
-                            pos["symbol"], "RISK",
-                            "Phí thoát được ước lượng theo fee_bps vì Binance thu commission bằng tài sản khác USDT",
-                            level="WARN",
-                        )
-                    if self.telegram and settings:
-                        await self.telegram.paper_trade_closed(settings, closed, cash_after=self.store.trader_account()["cash"])
+                except Exception as exc:
+                    close_failed = is_exchange
+                    self.store.add_log(pos["symbol"], "RISK", f"Không lưu được vị thế đóng từ sàn: {exc}", level="ERROR")
+                    continue
+                if closed is None:
+                    close_failed = is_exchange
+                    continue
+                closed_events.append(closed)
+                for warning in item.get("warnings") or ():
+                    self.store.add_log(pos["symbol"], "EXECUTION", warning, level="WARN")
+                self.store.add_log(
+                    pos["symbol"], "TRADER",
+                    f"Đồng bộ sàn: vị thế {pos['direction']} đã đóng @ {exit_price:g} · PnL {closed['realized_pnl']:+.2f} USDT",
+                )
+                if item.get("fee_estimated"):
+                    self.store.add_log(
+                        pos["symbol"], "RISK",
+                        "Phí thoát được ước lượng theo fee_bps vì Binance thu commission bằng tài sản khác USDT",
+                        level="WARN",
+                    )
+                if self.telegram and settings:
+                    await self.telegram.paper_trade_closed(settings, closed, cash_after=self.store.trader_account()["cash"])
+
+            if is_exchange:
+                venue_blocked = bool(
+                    report.get("entries_blocked") or not report.get("synced", False)
+                )
+                stream_blocked = self._exchange_stream_required and not self._exchange_stream_connected
+                cleanup_blocked = bool(self._pending_order_cleanups)
+                newer_event_pending = self._exchange_reconcile_seq != started_seq
+                self._exchange_entries_blocked = (
+                    venue_blocked or stream_blocked or cleanup_blocked or close_failed or newer_event_pending
+                )
+                if self._exchange_entries_blocked:
+                    for issue in report.get("issues") or ():
+                        self._report_once(("exchange", issue), "SYSTEM", str(issue))
+                elif previous_block:
+                    self.store.add_log(
+                        "SYSTEM", "RISK",
+                        "Đối soát Binance đã sạch; mở lại quyền đánh giá tín hiệu mới",
+                    )
+
             if closed_events:
                 self.invalidate_cache()
             return {
@@ -531,6 +560,7 @@ class Trader:
             raise EntryBlocked("Thiếu mark price live để đánh giá rủi ro của vị thế đang mở")
         minimum_rr = max(MIN_AUTO_TRADE_RR, settings.min_rr) if settings else MIN_AUTO_TRADE_RR
         entry, stop, target, rr, candle, opened_at, mark_event_at = await self.confirmed_fill(record, decision, minimum_rr)
+        clock_mono_at = time.monotonic()
         account = self.store.trader_account()
         if account.get("kill_switch"):
             raise EntryBlocked("Kill Switch đang kích hoạt", terminal=True)
@@ -548,6 +578,7 @@ class Trader:
             account = {**account, "cash": min(account["cash"], available)}
             if self.binance is not None:
                 opened_at = await self.binance.clock()
+                clock_mono_at = time.monotonic()
                 expiry = decision.get("expires_at")
                 if isinstance(expiry, int) and opened_at >= expiry:
                     raise EntryBlocked("Tín hiệu đã hết hạn", terminal=True)
@@ -623,6 +654,12 @@ class Trader:
                     "Đang khóa lệnh vào mới vì phát sinh sự kiện Binance trước khi gửi MARKET",
                     terminal=False,
                 )
+            est_now = opened_at + max(0, int((time.monotonic() - clock_mono_at) * 1000))
+            expiry_val = decision.get("expires_at")
+            if isinstance(expiry_val, int) and est_now >= expiry_val:
+                raise EntryBlocked("Tín hiệu đã hết hạn trước khi gửi MARKET", terminal=True)
+            if self.binance is not None and (est_now - mark_event_at) > STALE_MS:
+                raise EntryBlocked("Mark price live của tín hiệu đã cũ trước khi gửi MARKET", terminal=False)
 
         open_kwargs = {
             "mark_price": entry,

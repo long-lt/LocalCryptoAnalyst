@@ -144,6 +144,9 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
 
 async def watch_entries(trader, store, settings, symbols, status, live_quotes=None):
     store.add_log("SYSTEM", "TRADER", "Theo dõi tín hiệu mỗi 1 giây · xác nhận nến 15m, theo dõi SL/TP và can thiệp lệnh mở")
+    reconcile_needed = False
+    reconcile_retry_after = 0.0
+    reconcile_backoff = 1.0
     while True:
         try:
             eff = _load_effective_settings(settings, store)
@@ -152,10 +155,18 @@ async def watch_entries(trader, store, settings, symbols, status, live_quotes=No
                 open_symbols = (pos["symbol"] for pos in store.list_positions(status="OPEN"))
                 live_quotes.set_symbols((*active_symbols, *open_symbols))
             if hasattr(trader, "consume_exchange_reconcile_request") and await trader.consume_exchange_reconcile_request():
+                reconcile_needed = True
+                reconcile_retry_after = 0.0
+                reconcile_backoff = 1.0
+            if reconcile_needed and time.monotonic() >= reconcile_retry_after:
                 try:
                     await trader.reconcile_exchange(settings=eff)
+                    reconcile_needed = False
+                    reconcile_backoff = 1.0
                 except Exception:
                     log.exception("Private User Data event reconciliation failed")
+                    reconcile_retry_after = time.monotonic() + reconcile_backoff
+                    reconcile_backoff = min(reconcile_backoff * 2.0, 30.0)
             sync_result = await trader.sync_positions(settings=eff)
             closed_now = sync_result[1] if isinstance(sync_result, tuple) and len(sync_result) == 2 else ()
             await trader.process_pending(eff, active_symbols)

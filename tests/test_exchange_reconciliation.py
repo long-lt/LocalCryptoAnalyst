@@ -3,7 +3,7 @@ import asyncio
 import httpx
 import pytest
 
-from lca.binance import Binance
+from lca.binance import Binance, DataError
 from lca.user_stream import decode_user_event, user_stream_url
 from tests.test_algo_execution import FakeBinance, _broker
 
@@ -176,3 +176,48 @@ def test_reconcile_rejects_malformed_position_risk_and_confirms_market_close_wit
     ut_params = next(p for _, r, p in venue.calls if r == "/fapi/v1/userTrades")
     assert "startTime" in ut_params and "endTime" in ut_params and "fromId" not in ut_params
     assert ut_params["endTime"] - ut_params["startTime"] <= 7 * 86_400_000
+
+
+def test_confirmed_close_continues_to_tp_when_sl_lookup_errors_and_rejects_bad_open_algos():
+    from lca.execution import ExecutionError
+
+    class Sl503TpOk(FakeBinance):
+        async def signed(self, method, route, **params):
+            if route == "/fapi/v1/algoOrder" and method == "GET":
+                if params.get("algoId") == 700:
+                    raise DataError("Binance /fapi/v1/algoOrder: HTTP 503")
+                return {"algoId": 701, "actualOrderId": "9002"}
+            if route == "/fapi/v1/order" and method == "GET" and params.get("orderId") == 9002:
+                return {"orderId": 9002, "symbol": "BTCUSDT", "side": "SELL", "status": "FILLED", "executedQty": "1.0"}
+            if route == "/fapi/v1/userTrades":
+                return [{
+                    "orderId": 9002, "side": "SELL", "qty": "1.0", "price": "112.0",
+                    "commission": "0.06", "commissionAsset": "USDT",
+                }]
+            return await super().signed(method, route, **params)
+
+    pos = {
+        "id": "pos-tp-close", "symbol": "BTCUSDT", "direction": "LONG",
+        "quantity": 1.0, "stop": 90.0, "execution_mode": "testnet",
+        "sl_order_id": "algo:700", "tp_order_id": "algo:701", "tp1_order_id": None,
+    }
+    res = asyncio.run(_broker(Sl503TpOk())._confirmed_close_execution(pos, 1.0, 5.0))
+    assert res is not None and res["exit_price"] == 112.0
+
+    class BadAlgos(FakeBinance):
+        async def signed(self, method, route, **params):
+            if route == "/fapi/v1/openAlgoOrders":
+                return {}
+            return await super().signed(method, route, **params)
+
+    with pytest.raises(ExecutionError):
+        asyncio.run(_broker(BadAlgos()).reconcile([]))
+
+    class MissingUntrackedAmt(FakeBinance):
+        async def signed(self, method, route, **params):
+            if route.endswith("/positionRisk"):
+                return [{"symbol": "SOLUSDT"}]
+            return await super().signed(method, route, **params)
+
+    rep = asyncio.run(_broker(MissingUntrackedAmt()).reconcile([]))
+    assert rep["entries_blocked"] is True and rep["synced"] is False

@@ -159,7 +159,7 @@ class Binance:
                     self.cache.popitem(last=False)
             return value
 
-    async def signed(self, method: str, route: str, **params):
+    async def signed(self, method: str, route: str, *, before_send=None, **params):
         """Execute an HMAC-SHA256 signed request against Binance USD-M Futures."""
         if not self.has_credentials():
             raise DataError("Chưa cấu hình khóa API Binance Futures")
@@ -184,6 +184,8 @@ class Binance:
                 if self.min_interval > 0:
                     await asyncio.sleep(max(0, self.next_request - time.monotonic()))
                     self.next_request = time.monotonic() + self.min_interval
+                if before_send is not None:
+                    before_send()
             try:
                 response = await self.http.request(
                     method.upper(),
