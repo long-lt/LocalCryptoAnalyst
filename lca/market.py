@@ -141,7 +141,7 @@ def build_market_movers(tickers, premiums=None, exchange_info=None, watchlist=()
 class Market:
     def __init__(self, client, archive=None):
         self.archive = archive
-        self.futures_archive = FuturesArchive(archive.store) if archive is not None else None
+        self.futures_archive = FuturesArchive(archive.store, network=archive.network) if archive is not None else None
         self.client = client
 
     async def universe(self):

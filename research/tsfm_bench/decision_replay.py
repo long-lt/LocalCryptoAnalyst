@@ -55,13 +55,23 @@ class _HistoricalSeries:
             uri = Path(archive_db).resolve().as_uri() + "?mode=ro"
             with closing(sqlite3.connect(uri, uri=True)) as db:
                 db.execute("BEGIN")
-                for source, at, value in db.execute(
-                    "SELECT source, at, value FROM futures_history WHERE symbol=?", (symbol,)
-                ):
-                    points[source][at] = value
                 tables = {
                     row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
                 }
+                if "futures_history_v2" in tables:
+                    futures_rows = db.execute(
+                        "SELECT source, at, value FROM futures_history_v2 WHERE network='mainnet' AND symbol=?",
+                        (symbol,),
+                    )
+                elif "futures_history" in tables:
+                    futures_rows = db.execute(
+                        "SELECT source, at, value FROM futures_history WHERE symbol=?",
+                        (symbol,),
+                    )
+                else:
+                    futures_rows = ()
+                for source, at, value in futures_rows:
+                    points[source][at] = value
                 for tf in TIMEFRAMES:
                     if not (data_dir / f"{symbol}-{tf}.json.gz").exists():
                         if "contract_candles_v2" in tables:
@@ -69,13 +79,25 @@ class _HistoricalSeries:
                                 "SELECT raw FROM contract_candles_v2 "
                                 "WHERE network='mainnet' AND symbol=? AND interval=? ORDER BY opened"
                             )
-                        else:
+                        elif "contract_candles" in tables:
                             query = (
                                 "SELECT raw FROM contract_candles "
                                 "WHERE symbol=? AND interval=? ORDER BY opened"
                             )
+                        else:
+                            raise ValueError(f"Missing archived candles for {symbol} {tf}")
                         self.raw[tf] = [json.loads(raw) for (raw,) in db.execute(query, (symbol, tf))]
                         if not self.raw[tf]:
+                            if "contract_candles_v2" in tables and "contract_candles" in tables:
+                                has_legacy = db.execute(
+                                    "SELECT 1 FROM contract_candles WHERE symbol=? AND interval=? LIMIT 1",
+                                    (symbol, tf),
+                                ).fetchone()
+                                if has_legacy:
+                                    raise ValueError(
+                                        f"Legacy unpartitioned candles found for {symbol} {tf}; "
+                                        "re-sync mainnet candles into contract_candles_v2 before replay"
+                                    )
                             raise ValueError(f"Missing archived candles for {symbol} {tf}")
         for tf in TIMEFRAMES:
             if tf not in self.raw:

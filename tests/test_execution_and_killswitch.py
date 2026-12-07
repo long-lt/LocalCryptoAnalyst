@@ -318,10 +318,11 @@ def test_candle_archive_partitions_networks_and_ignores_legacy_table(tmp_path):
         db.execute("""CREATE TABLE IF NOT EXISTS contract_candles(
             symbol TEXT NOT NULL, interval TEXT NOT NULL, opened INTEGER NOT NULL,
             raw TEXT NOT NULL, PRIMARY KEY(symbol, interval, opened)) WITHOUT ROWID""")
-        db.execute(
-            "INSERT INTO contract_candles VALUES(?,?,?,?)",
-            ("BTCUSDT", "15m", opened, json.dumps(legacy_row)),
-        )
+        for tf in ("1d", "4h", "1h", "15m"):
+            db.execute(
+                "INSERT INTO contract_candles VALUES(?,?,?,?)",
+                ("BTCUSDT", tf, opened, json.dumps(legacy_row)),
+            )
 
     main_arch = CandleArchive(store, network="mainnet")
     test_arch = CandleArchive(store, network="testnet")
@@ -336,3 +337,44 @@ def test_candle_archive_partitions_networks_and_ignores_legacy_table(tmp_path):
     test_arch.save("BTCUSDT", "15m", [testnet_row], as_of)
     assert main_arch.read("BTCUSDT", "15m", opened, opened) == [mainnet_row]
     assert test_arch.read("BTCUSDT", "15m", opened, opened) == [testnet_row]
+
+
+def test_futures_archive_partitions_networks_and_replay_reports_legacy_candles(tmp_path):
+    import json
+    from lca.archive import CandleArchive
+    from lca.binance import INTERVALS
+    from lca.futures_archive import FuturesArchive
+    from research.tsfm_bench.decision_replay import _HistoricalSeries
+
+    store = Store(tmp_path / "futures.db")
+    main_fut = FuturesArchive(store, network="mainnet")
+    test_fut = FuturesArchive(store, network="testnet")
+    main_fut.save("BTCUSDT", [("mark", 1000, 100.0)])
+    test_fut.save("BTCUSDT", [("mark", 1000, 999.0), ("mark", 2000, 888.0)])
+
+    with store.connection() as db:
+        main_rows = [tuple(r) for r in db.execute(
+            "SELECT at, value FROM futures_history_v2 WHERE network='mainnet' AND symbol='BTCUSDT' ORDER BY at"
+        ).fetchall()]
+        test_rows = [tuple(r) for r in db.execute(
+            "SELECT at, value FROM futures_history_v2 WHERE network='testnet' AND symbol='BTCUSDT' ORDER BY at"
+        ).fetchall()]
+    assert main_rows == [(1000, 100.0)]
+    assert test_rows == [(1000, 999.0), (2000, 888.0)]
+
+    # Legacy-only candle table alongside empty v2 table raises explicit re-sync guidance
+    step = INTERVALS["15m"]
+    opened = 1_700_000_000_000 // step * step
+    legacy_row = [opened, "100", "105", "99", "102", "10", opened + step - 1, "0", 0, "5"]
+    CandleArchive(store, network="mainnet")  # creates empty contract_candles_v2
+    with store.connection() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS contract_candles(
+            symbol TEXT NOT NULL, interval TEXT NOT NULL, opened INTEGER NOT NULL,
+            raw TEXT NOT NULL, PRIMARY KEY(symbol, interval, opened)) WITHOUT ROWID""")
+        for tf in ("1d", "4h", "1h", "15m"):
+            db.execute(
+                "INSERT INTO contract_candles VALUES(?,?,?,?)",
+                ("BTCUSDT", tf, opened, json.dumps(legacy_row)),
+            )
+    with pytest.raises(ValueError, match="re-sync mainnet candles into contract_candles_v2"):
+        _HistoricalSeries(tmp_path, "BTCUSDT", store.path)

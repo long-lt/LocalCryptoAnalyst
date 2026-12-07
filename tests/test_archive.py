@@ -56,7 +56,7 @@ def test_historical_futures_sync_then_replay(tmp_path):
             asyncio.run(archive.sync(Client(), "btc", source, 0, end))
     points = {"oi": {}, "mark": {}, "funding": {}}
     with sqlite3.connect(store.path) as db:
-        for source, at, value in db.execute("SELECT source, at, value FROM futures_history"):
+        for source, at, value in db.execute("SELECT source, at, value FROM futures_history_v2 WHERE network='mainnet'"):
             points[source][at] = value
     context = HistoricalFutures(points)
     candles = [Candle(i*STEP, (i+1)*STEP-1, 100, 100, 100, 100, 1, 1) for i in range(3)]
