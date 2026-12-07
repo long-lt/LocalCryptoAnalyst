@@ -375,13 +375,6 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         except DataError as exc:
             raise HTTPException(502, str(exc)) from exc
 
-    @app.get("/api/market/rotation")
-    async def market_rotation():
-        try:
-            return await state.market.rotation()
-        except DataError as exc:
-            raise HTTPException(502, str(exc)) from exc
-
     @app.get("/api/market/regime/{symbol}")
     async def market_regime(symbol: str):
         current = settings()
@@ -488,7 +481,10 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             s_init = account["initial_capital"] * (float(s_item["allocation_pct"]) / 100.0) if s_enabled else None
             s_val_ok = s_enabled and all(p.get("unrealized_pnl") is not None for p in s_open)
             s_eq = (
-                s_init + float(s_item.get("total_realized_pnl") or 0.0) + float(s_item.get("unrealized_pnl") or 0.0)
+                s_init
+                + float(s_item.get("total_realized_pnl") or 0.0)
+                + sum(float(p.get("tp1_realized_pnl") or 0.0) for p in s_open)
+                + float(s_item.get("unrealized_pnl") or 0.0)
                 if s_val_ok and s_init is not None else None
             )
             sleeve_quant[key] = compute_quant_metrics(
