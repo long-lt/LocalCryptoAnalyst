@@ -90,7 +90,10 @@ def _dec(value, default: str = "0") -> Decimal:
 
 
 def _q2(value: Decimal) -> Decimal:
-    return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    try:
+        return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise ValueError("Giá trị số vượt quá phạm vi xử lý") from exc
 
 
 def _parse_symbols(raw) -> list[str]:

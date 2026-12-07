@@ -301,6 +301,8 @@ def evaluate_trade_intent(
     elif regime_mult < Decimal("1.0"):
         risk_pct = max(Decimal("0.25"), _q2(risk_pct * regime_mult))
 
+    if max_leverage < Decimal("1"):
+        reasons.append("Đòn bẩy tối đa cấu hình nhỏ hơn 1x")
     # Keep liquidation distance at least 2x stop distance and align to integer exchange leverage
     denom = max(stop_pct, Decimal("0.005"))
     safe_lev_int = int((Decimal("0.5") / denom).to_integral_value(rounding=ROUND_DOWN))

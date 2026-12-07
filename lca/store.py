@@ -314,21 +314,48 @@ class Store:
         return sleeves
 
     def sleeve_closed_stats(self, now_ms: int) -> list[dict]:
+        from decimal import Decimal, InvalidOperation
+
         day_start = now_ms - now_ms % 86_400_000
+        grouped: dict[tuple[str | None, str], dict] = {}
         with self.connection() as db:
-            rows = db.execute("""
-                SELECT
-                    sleeve,
-                    symbol,
-                    COUNT(*) AS closed_count,
-                    COUNT(CASE WHEN realized_pnl > 0 THEN 1 END) AS wins,
-                    TOTAL(realized_pnl) AS total_realized,
-                    TOTAL(CASE WHEN closed_at >= ? THEN realized_pnl END) AS realized_today
-                FROM trader_positions
-                WHERE status='CLOSED'
-                GROUP BY sleeve, symbol
-            """, (day_start,)).fetchall()
-        return [dict(row) for row in rows]
+            rows = db.execute(
+                "SELECT sleeve, symbol, realized_pnl, closed_at FROM trader_positions WHERE status='CLOSED'"
+            ).fetchall()
+        for row in rows:
+            key = (row["sleeve"], row["symbol"])
+            bucket = grouped.get(key)
+            if bucket is None:
+                bucket = {
+                    "sleeve": row["sleeve"],
+                    "symbol": row["symbol"],
+                    "closed_count": 0,
+                    "wins": 0,
+                    "total_realized": Decimal("0"),
+                    "realized_today": Decimal("0"),
+                }
+                grouped[key] = bucket
+            bucket["closed_count"] += 1
+            raw_pnl = row["realized_pnl"]
+            try:
+                pnl = Decimal(str(raw_pnl)) if raw_pnl is not None else Decimal("0")
+                if not pnl.is_finite():
+                    pnl = Decimal("0")
+            except (InvalidOperation, ValueError, TypeError):
+                pnl = Decimal("0")
+            if pnl > 0:
+                bucket["wins"] += 1
+            bucket["total_realized"] += pnl
+            if (row["closed_at"] or 0) >= day_start:
+                bucket["realized_today"] += pnl
+        return [
+            {
+                **bucket,
+                "total_realized": str(bucket["total_realized"]),
+                "realized_today": str(bucket["realized_today"]),
+            }
+            for bucket in grouped.values()
+        ]
 
     def get_notification_tracker(self, tracker_key: str) -> dict | None:
         with self.connection() as db:
