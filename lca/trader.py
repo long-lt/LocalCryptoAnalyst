@@ -605,11 +605,22 @@ class Trader:
         history = self.store.closed_stats(opened_at)
         sleeves_cfg = self.store.get_sleeves() if hasattr(self.store, "get_sleeves") else None
         sleeve_key, sleeve_cfg = sleeve_for_symbol(sleeves_cfg, symbol) if sleeves_cfg else (None, None)
+        if sleeves_cfg is not None and sleeve_cfg is None:
+            raise EntryBlocked(
+                f"Mã {symbol} chưa được gán vào rổ vốn nào trong cấu hình phân bổ vốn",
+                terminal=True,
+            )
         sleeve_state = None
         if sleeve_cfg is not None and sleeve_key is not None:
-            closed_all = self.store.list_positions(status="CLOSED")
+            closed_agg = (
+                self.store.sleeve_closed_stats(opened_at)
+                if hasattr(self.store, "sleeve_closed_stats") else None
+            )
             sleeve_state = compute_sleeve_metrics(
-                sleeves_cfg, account, valued, closed_all, now_ms=opened_at
+                sleeves_cfg, account, valued,
+                closed_positions=None if closed_agg is not None else self.store.list_positions(status="CLOSED"),
+                closed_agg=closed_agg,
+                now_ms=opened_at,
             )["items"][sleeve_key]
         risk_check = evaluate_trade_intent(
             payload,
@@ -1283,8 +1294,17 @@ class Trader:
         win_rate = history["wins"] / count * 100 if count else None
         circuit_breaker = evaluate_circuit_breaker(account, open_positions, closed_stats=history, now_ms=now)
         sleeves_cfg = self.store.get_sleeves() if hasattr(self.store, "get_sleeves") else None
+        sleeve_closed_agg = (
+            self.store.sleeve_closed_stats(now)
+            if hasattr(self.store, "sleeve_closed_stats") else None
+        )
         sleeves_summary = {
-            **compute_sleeve_metrics(sleeves_cfg, account, open_positions, closed_positions, now_ms=now),
+            **compute_sleeve_metrics(
+                sleeves_cfg, account, open_positions,
+                closed_positions=None if sleeve_closed_agg is not None else closed_positions,
+                closed_agg=sleeve_closed_agg,
+                now_ms=now,
+            ),
             "configured": sleeves_cfg is not None,
         }
 

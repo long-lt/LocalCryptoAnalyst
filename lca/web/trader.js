@@ -16,6 +16,7 @@ const riskProfilePresets = {
 let lastCompleteValuation = null;
 let currentKillSwitch = false;
 let latestSleevesPayload = null;
+let sleevesEditorInitialized = false;
 
 function setTraderBadge(ok, label) {
   const badge = $("trader-live-badge");
@@ -451,8 +452,9 @@ function renderSleeves(sleeves) {
     return card;
   }));
 
-  if (!$("trader-sleeves-editor")?.open) {
+  if (!sleevesEditorInitialized || !$("trader-sleeves-editor")?.open) {
     renderSleevesEditor(sleeves);
+    sleevesEditorInitialized = true;
   }
 }
 
@@ -502,12 +504,12 @@ function renderSleevesEditor(sleeves) {
 
     fields.append(
       mkCheck("enabled", "Bật rổ", item.enabled),
-      mkInput("allocation_pct", "Phân bổ (%)", "number", item.allocation_pct, {min: 0, max: 100, step: 1}),
-      mkInput("max_risk_pct", "Risk/lệnh (%)", "number", item.max_risk_pct, {min: 0.25, max: 5, step: 0.05}),
-      mkInput("max_leverage", "Đòn bẩy tối đa (x)", "number", item.max_leverage, {min: 1, max: 10, step: 0.5}),
-      mkInput("min_rr", "R/R tối thiểu", "number", item.min_rr, {min: 1.2, max: 10, step: 0.1}),
+      mkInput("allocation_pct", "Phân bổ (%)", "number", item.allocation_pct, {min: 0, max: 100, step: 0.01}),
+      mkInput("max_risk_pct", "Risk/lệnh (%)", "number", item.max_risk_pct, {min: 0.25, max: 5, step: 0.01}),
+      mkInput("max_leverage", "Đòn bẩy tối đa (x)", "number", item.max_leverage, {min: 1, max: 10, step: 0.01}),
+      mkInput("min_rr", "R/R tối thiểu", "number", item.min_rr, {min: 1.2, max: 10, step: 0.01}),
       mkInput("max_open_positions", "Lệnh mở tối đa", "number", item.max_open_positions, {min: 1, max: 3, step: 1}),
-      mkInput("daily_loss_limit_pct", "Trần lỗ ngày (%)", "number", item.daily_loss_limit_pct, {min: 1, max: 15, step: 0.5}),
+      mkInput("daily_loss_limit_pct", "Trần lỗ ngày (%)", "number", item.daily_loss_limit_pct, {min: 1, max: 15, step: 0.01}),
       mkSelect("trading_style", "Phong cách", item.trading_style, [
         ["pullback", "Pullback (Hồi xu hướng)"],
         ["intraday", "Intraday (Tất cả setup)"],
@@ -529,6 +531,11 @@ function bindSleevesForm() {
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     const rows = form.querySelectorAll(".sleeve-editor-row");
+    const expectedCount = (latestSleevesPayload?.order || []).length || 4;
+    if (rows.length < expectedCount) {
+      status("sleeves-status", "Cấu hình 4 rổ chưa tải xong, vui lòng đợi một chút rồi thử lại.", true);
+      return;
+    }
     const sleeves = {};
     rows.forEach((row) => {
       const key = row.dataset.sleeveKey;

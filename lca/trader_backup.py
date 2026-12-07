@@ -87,7 +87,7 @@ class BackupPosition(BackupRow):
     sl_order_id: str | None = None
     tp_order_id: str | None = None
     tp1_order_id: str | None = None
-    sleeve: str | None = None
+    sleeve: Literal["long_term", "trend", "alt_meme", "high_risk"] | None = None
 
 
 class TraderBackup(BackupRow):

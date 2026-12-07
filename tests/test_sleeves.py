@@ -132,3 +132,42 @@ def test_sleeves_api_get_put_and_watchlist_sync(tmp_path):
         bad["long_term"]["allocation_pct"] = 90.0
         err = client.put("/api/sleeves", json={"sleeves": bad})
         assert err.status_code == 422
+
+
+def test_sleeves_edge_cases_rounding_enabled_priority_and_account_caps():
+    # Rounding before validation rejects sums that round over 100% or positive values that round to 0
+    over_round = default_sleeves()
+    over_round["long_term"]["allocation_pct"] = 40.005
+    over_round["trend"]["allocation_pct"] = 34.995
+    with pytest.raises(ValueError, match="vượt quá 100%"):
+        validate_sleeves(over_round)
+
+    tiny_round = default_sleeves()
+    tiny_round["high_risk"]["allocation_pct"] = 0.001
+    with pytest.raises(ValueError, match="> 0%"):
+        validate_sleeves(tiny_round)
+
+    # sleeve_for_symbol prefers enabled sleeve over disabled sleeve with same symbol
+    cfg = default_sleeves()
+    cfg["long_term"]["enabled"] = False
+    cfg["trend"]["symbols"].append("BTCUSDT")
+    validated = validate_sleeves(cfg)
+    assert sleeve_for_symbol(validated, "BTCUSDT")[0] == "trend"
+
+    # Account caps and integer leverage floor apply to sleeve sizing
+    sleeves = default_sleeves()
+    sleeves["high_risk"]["max_leverage"] = 3.5
+    account = {"cash": 1000.0, "risk_profile": "safe", "max_risk_pct": 0.5, "max_leverage": 3.5, "fee_bps": 5.0}
+    metrics = compute_sleeve_metrics(sleeves, account)
+    res = evaluate_trade_intent(
+        {"regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0}},
+        {"entry": 100.0, "stop": 99.0, "target": 104.0, "risk_reward": 4.0},
+        account,
+        open_positions=[],
+        sleeve=sleeves["high_risk"],
+        sleeve_state=metrics["items"]["high_risk"],
+    )
+    assert res["approved"] is True
+    assert res["risk_pct"] <= 0.5
+    assert res["leverage"] == 3.0  # floored to integer matching Binance broker
+

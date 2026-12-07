@@ -148,21 +148,21 @@ def validate_sleeves(raw: dict | None) -> dict[str, dict]:
             merged = {**defaults, **incoming}
 
         enabled = bool(merged.get("enabled", True))
-        alloc = _dec(merged.get("allocation_pct"), "-1")
+        alloc = _q2(_dec(merged.get("allocation_pct"), "-1"))
         if alloc < Decimal("0") or alloc > Decimal("100"):
             raise ValueError(f"Tỷ lệ phân bổ rổ '{defaults['label']}' phải nằm trong 0–100%")
         if enabled and alloc <= Decimal("0"):
             raise ValueError(f"Rổ '{defaults['label']}' đang bật nên cần tỷ lệ phân bổ > 0%")
 
-        max_risk = _dec(merged.get("max_risk_pct"), "-1")
+        max_risk = _q2(_dec(merged.get("max_risk_pct"), "-1"))
         if max_risk < Decimal("0.25") or max_risk > Decimal("5.0"):
             raise ValueError(f"Rủi ro/lệnh rổ '{defaults['label']}' phải nằm trong 0.25–5.0%")
 
-        max_lev = _dec(merged.get("max_leverage"), "-1")
+        max_lev = _q2(_dec(merged.get("max_leverage"), "-1"))
         if max_lev < Decimal("1.0") or max_lev > Decimal("10.0"):
             raise ValueError(f"Đòn bẩy tối đa rổ '{defaults['label']}' phải nằm trong 1–10x")
 
-        min_rr = _dec(merged.get("min_rr"), "-1")
+        min_rr = _q2(_dec(merged.get("min_rr"), "-1"))
         if min_rr < Decimal("1.2") or min_rr > Decimal("10.0"):
             raise ValueError(f"R/R tối thiểu rổ '{defaults['label']}' phải nằm trong 1.2–10.0")
 
@@ -173,7 +173,7 @@ def validate_sleeves(raw: dict | None) -> dict[str, dict]:
         if not 1 <= max_open <= 3:
             raise ValueError(f"Số lệnh mở tối đa rổ '{defaults['label']}' phải từ 1 đến 3")
 
-        daily_limit = _dec(merged.get("daily_loss_limit_pct"), "-1")
+        daily_limit = _q2(_dec(merged.get("daily_loss_limit_pct"), "-1"))
         if daily_limit < Decimal("1.0") or daily_limit > Decimal("15.0"):
             raise ValueError(f"Trần lỗ ngày rổ '{defaults['label']}' phải nằm trong 1.0–15.0%")
 
@@ -239,15 +239,19 @@ def normalize_sleeves(raw: dict | None) -> dict[str, dict]:
 
 
 def sleeve_for_symbol(sleeves: dict[str, dict] | None, symbol: str) -> tuple[str | None, dict | None]:
-    """Find the sleeve owning `symbol`. Returns (key, cfg) or (None, None)."""
+    """Find the sleeve owning `symbol`, preferring enabled sleeves over disabled ones."""
     if not sleeves or not symbol:
         return None, None
     sym = symbol.strip().upper()
+    disabled_match: tuple[str, dict] | None = None
     for key in SLEEVE_ORDER:
         cfg = sleeves.get(key)
         if cfg and sym in (cfg.get("symbols") or ()):
-            return key, cfg
-    return None, None
+            if cfg.get("enabled"):
+                return key, cfg
+            if disabled_match is None:
+                disabled_match = (key, cfg)
+    return disabled_match if disabled_match is not None else (None, None)
 
 
 def active_sleeve_symbols(sleeves: dict[str, dict] | None) -> tuple[str, ...]:
@@ -271,6 +275,7 @@ def compute_sleeve_metrics(
     open_positions: list[dict] | None = None,
     closed_positions: list[dict] | None = None,
     *,
+    closed_agg: list[dict] | None = None,
     now_ms: int | None = None,
 ) -> dict:
     """Compute per-sleeve Decimal capital allocation, utilization, PnL, and circuit breakers."""
@@ -289,6 +294,28 @@ def compute_sleeve_metrics(
     total_equity = max(Decimal("0"), cash + used_margin_total + price_pnl_total)
     global_kill = bool((account or {}).get("kill_switch"))
 
+    agg_by_sleeve: dict[str, dict] | None = None
+    if closed_agg is not None:
+        agg_by_sleeve = {
+            k: {
+                "realized_today": Decimal("0"),
+                "total_realized": Decimal("0"),
+                "closed_count": 0,
+                "wins": 0,
+            }
+            for k in SLEEVE_ORDER
+        }
+        for row in closed_agg:
+            owner = row.get("sleeve")
+            if owner not in agg_by_sleeve:
+                owner = sleeve_for_symbol(cfg_map, row.get("symbol", ""))[0]
+            if owner in agg_by_sleeve:
+                bucket = agg_by_sleeve[owner]
+                bucket["realized_today"] += _dec(row.get("realized_today"))
+                bucket["total_realized"] += _dec(row.get("total_realized"))
+                bucket["closed_count"] += int(row.get("closed_count") or 0)
+                bucket["wins"] += int(row.get("wins") or 0)
+
     items: dict[str, dict] = {}
     total_allocated_pct = Decimal("0")
 
@@ -303,11 +330,6 @@ def compute_sleeve_metrics(
             p for p in open_positions
             if (p.get("sleeve") or sleeve_for_symbol(cfg_map, p.get("symbol", ""))[0]) == key
         ]
-        s_closed = [
-            p for p in closed_positions
-            if (p.get("sleeve") or sleeve_for_symbol(cfg_map, p.get("symbol", ""))[0]) == key
-        ]
-
         used_margin = sum((_dec(p.get("margin")) for p in s_open), Decimal("0"))
         unrealized = sum((_dec(p.get("unrealized_pnl")) for p in s_open), Decimal("0"))
         open_risk = sum(
@@ -315,13 +337,25 @@ def compute_sleeve_metrics(
              for p in s_open),
             Decimal("0"),
         )
-        realized_today = sum(
-            (_dec(p.get("realized_pnl")) for p in s_closed if (p.get("closed_at") or 0) >= day_start),
-            Decimal("0"),
-        )
-        total_realized = sum((_dec(p.get("realized_pnl")) for p in s_closed), Decimal("0"))
-        wins = sum(1 for p in s_closed if _dec(p.get("realized_pnl")) > 0)
-        win_rate = round((wins / len(s_closed)) * 100.0, 1) if s_closed else None
+        if agg_by_sleeve is not None:
+            bucket = agg_by_sleeve[key]
+            realized_today = bucket["realized_today"]
+            total_realized = bucket["total_realized"]
+            closed_count = bucket["closed_count"]
+            wins = bucket["wins"]
+        else:
+            s_closed = [
+                p for p in closed_positions
+                if (p.get("sleeve") or sleeve_for_symbol(cfg_map, p.get("symbol", ""))[0]) == key
+            ]
+            realized_today = sum(
+                (_dec(p.get("realized_pnl")) for p in s_closed if (p.get("closed_at") or 0) >= day_start),
+                Decimal("0"),
+            )
+            total_realized = sum((_dec(p.get("realized_pnl")) for p in s_closed), Decimal("0"))
+            closed_count = len(s_closed)
+            wins = sum(1 for p in s_closed if _dec(p.get("realized_pnl")) > 0)
+        win_rate = round((wins / closed_count) * 100.0, 1) if closed_count else None
 
         daily_pnl = realized_today + min(Decimal("0"), unrealized)
         daily_loss_pct = (
@@ -375,7 +409,7 @@ def compute_sleeve_metrics(
             "daily_pnl": float(_q2(daily_pnl)),
             "daily_loss_pct": float(_q2(daily_loss_pct)),
             "total_realized_pnl": float(_q2(total_realized)),
-            "closed_count": len(s_closed),
+            "closed_count": closed_count,
             "win_rate": win_rate,
         }
 

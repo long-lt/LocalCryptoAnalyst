@@ -313,6 +313,23 @@ class Store:
             )
         return sleeves
 
+    def sleeve_closed_stats(self, now_ms: int) -> list[dict]:
+        day_start = now_ms - now_ms % 86_400_000
+        with self.connection() as db:
+            rows = db.execute("""
+                SELECT
+                    sleeve,
+                    symbol,
+                    COUNT(*) AS closed_count,
+                    COUNT(CASE WHEN realized_pnl > 0 THEN 1 END) AS wins,
+                    TOTAL(realized_pnl) AS total_realized,
+                    TOTAL(CASE WHEN closed_at >= ? THEN realized_pnl END) AS realized_today
+                FROM trader_positions
+                WHERE status='CLOSED'
+                GROUP BY sleeve, symbol
+            """, (day_start,)).fetchall()
+        return [dict(row) for row in rows]
+
     def get_notification_tracker(self, tracker_key: str) -> dict | None:
         with self.connection() as db:
             row = db.execute(

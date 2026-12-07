@@ -263,12 +263,14 @@ def evaluate_trade_intent(
             "circuit_breaker": cb,
             "sleeve": sleeve_key,
         }
+    acct_max_risk_pct = _dec((account or {}).get("max_risk_pct"), str(limits["max_risk_pct"]))
+    acct_max_leverage = _dec((account or {}).get("max_leverage"), str(limits["max_leverage"]))
     if isinstance(sleeve, dict):
-        max_risk_pct = _dec(sleeve.get("max_risk_pct"), str(limits["max_risk_pct"]))
-        max_leverage = _dec(sleeve.get("max_leverage"), str(limits["max_leverage"]))
+        max_risk_pct = min(acct_max_risk_pct, _dec(sleeve.get("max_risk_pct"), str(limits["max_risk_pct"])))
+        max_leverage = min(acct_max_leverage, _dec(sleeve.get("max_leverage"), str(limits["max_leverage"])))
     else:
-        max_risk_pct = _dec((account or {}).get("max_risk_pct"), str(limits["max_risk_pct"]))
-        max_leverage = _dec((account or {}).get("max_leverage"), str(limits["max_leverage"]))
+        max_risk_pct = acct_max_risk_pct
+        max_leverage = acct_max_leverage
 
     # Deterministic sizing driven solely by R/R, risk profile, regime, and volatility
     # (decoupled from uncalibrated LLM self-reported confidence).
@@ -299,11 +301,11 @@ def evaluate_trade_intent(
     elif regime_mult < Decimal("1.0"):
         risk_pct = max(Decimal("0.25"), _q2(risk_pct * regime_mult))
 
-    # Keep liquidation distance at least 2x stop distance
+    # Keep liquidation distance at least 2x stop distance and align to integer exchange leverage
     denom = max(stop_pct, Decimal("0.005"))
     safe_lev_int = int((Decimal("0.5") / denom).to_integral_value(rounding=ROUND_DOWN))
     safe_max_lev = max(Decimal("1.0"), min(max_leverage, Decimal(max(1, safe_lev_int))))
-    leverage = min(leverage, safe_max_lev)
+    leverage = max(Decimal("1"), min(leverage, safe_max_lev).to_integral_value(rounding=ROUND_DOWN))
 
     # Gate 6: Aggregate Open Risk cap
     equity = _dec(cb["equity"], "0")

@@ -71,7 +71,7 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
                 if sleeve_cfg and sleeve_cfg.get("enabled") and hasattr(settings, "model_copy"):
                     sym_settings = settings.model_copy(update={
                         "trading_style": sleeve_cfg["trading_style"],
-                        "min_rr": sleeve_cfg["min_rr"],
+                        "min_rr": max(settings.min_rr, sleeve_cfg["min_rr"]),
                     })
             options = {}
             if progress is not None:

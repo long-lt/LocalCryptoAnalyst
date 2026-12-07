@@ -419,11 +419,16 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     @app.get("/api/sleeves")
     async def get_sleeves():
         open_positions = await state.trader.value_open_positions()
-        closed_positions = state.store.list_positions(status="CLOSED")
         now = time.time_ns() // 1_000_000
         stored = state.store.get_sleeves()
         return {
-            **compute_sleeve_metrics(stored, state.store.trader_account(), open_positions, closed_positions, now_ms=now),
+            **compute_sleeve_metrics(
+                stored,
+                state.store.trader_account(),
+                open_positions,
+                closed_agg=state.store.sleeve_closed_stats(now),
+                now_ms=now,
+            ),
             "configured": stored is not None,
         }
 
@@ -433,21 +438,27 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             validated = validate_sleeves(req.sleeves)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        state.store.save_sleeves(validated)
-        if req.sync_watchlist:
-            syms = active_sleeve_symbols(validated)
-            if syms:
-                current_saved = state.store.settings()
-                state.store.save_settings({**current_saved, "watchlist_symbols": ",".join(syms)})
-                if hasattr(state.live, "set_symbols"):
-                    open_syms = [p["symbol"] for p in state.store.list_positions(status="OPEN")]
-                    state.live.set_symbols((*syms, *open_syms))
-        state.store.add_log("SYSTEM", "RISK", "Đã cập nhật cấu hình phân bổ vốn 4 rổ chiến lược")
+        async with state.trader._exec_lock:
+            state.store.save_sleeves(validated)
+            if req.sync_watchlist:
+                syms = active_sleeve_symbols(validated)
+                if syms:
+                    current_saved = state.store.settings()
+                    state.store.save_settings({**current_saved, "watchlist_symbols": ",".join(syms)})
+                    if hasattr(state.live, "set_symbols"):
+                        open_syms = [p["symbol"] for p in state.store.list_positions(status="OPEN")]
+                        state.live.set_symbols((*syms, *open_syms))
+            state.store.add_log("SYSTEM", "RISK", "Đã cập nhật cấu hình phân bổ vốn 4 rổ chiến lược")
         open_positions = await state.trader.value_open_positions()
-        closed_positions = state.store.list_positions(status="CLOSED")
         now = time.time_ns() // 1_000_000
         return {
-            **compute_sleeve_metrics(validated, state.store.trader_account(), open_positions, closed_positions, now_ms=now),
+            **compute_sleeve_metrics(
+                validated,
+                state.store.trader_account(),
+                open_positions,
+                closed_agg=state.store.sleeve_closed_stats(now),
+                now_ms=now,
+            ),
             "configured": True,
         }
 
