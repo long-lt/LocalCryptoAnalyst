@@ -375,6 +375,13 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         except DataError as exc:
             raise HTTPException(502, str(exc)) from exc
 
+    @app.get("/api/market/rotation")
+    async def market_rotation():
+        try:
+            return await state.market.rotation()
+        except DataError as exc:
+            raise HTTPException(502, str(exc)) from exc
+
     @app.get("/api/market/regime/{symbol}")
     async def market_regime(symbol: str):
         current = settings()
@@ -420,15 +427,29 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     @app.get("/api/risk/portfolio")
     async def risk_portfolio():
         now = time.time_ns() // 1_000_000
-        account = state.store.trader_account()
-        open_positions = await state.trader.value_open_positions()
-        stored_sleeves = state.store.get_sleeves()
+        snap = state.store.portfolio_snapshot(now)
+        account = snap["account"]
+        raw_open = snap["open_positions"]
+        open_positions = [await state.trader.value_position(pos) for pos in raw_open]
+        stored_sleeves = snap["sleeves_cfg"]
         active_syms = active_sleeve_symbols(stored_sleeves) if stored_sleeves else settings().watchlist()
-        pr = evaluate_portfolio_risk(state.archive, active_syms, open_positions=open_positions, now_ms=now)
+        open_syms = [p["symbol"] for p in open_positions if p.get("symbol")]
+        pr = evaluate_portfolio_risk(
+            state.archive,
+            active_syms,
+            correlation_symbols=open_syms,
+            open_positions=open_positions,
+            now_ms=now,
+        )
 
-        all_closed = state.store.closed_positions_for_metrics()
-        first_closed_at = min((p["closed_at"] for p in all_closed if p.get("closed_at")), default=None)
-        btc_base = btc_baseline_return(state.archive, start_ms=first_closed_at, now_ms=now)
+        all_closed = snap["closed_metrics"]
+        period_times = [
+            t for p in (*all_closed, *open_positions)
+            for t in (p.get("opened_at"), p.get("closed_at"))
+            if isinstance(t, int) and t > 0
+        ]
+        period_start = min(period_times) if period_times else None
+        btc_base = btc_baseline_return(state.archive, start_ms=period_start, now_ms=now)
 
         valuation_complete = all(p.get("unrealized_pnl") is not None for p in open_positions)
         if valuation_complete:
@@ -443,12 +464,13 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             cur_eq,
             all_closed,
             btc_baseline_return_pct=btc_base,
+            valuation_complete=valuation_complete,
         )
         sleeves_data = compute_sleeve_metrics(
             stored_sleeves,
             account,
             open_positions,
-            closed_agg=state.store.sleeve_closed_stats(now),
+            closed_agg=snap["sleeve_closed_agg"],
             now_ms=now,
         )
         sleeve_quant = {}
@@ -458,12 +480,23 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 p for p in all_closed
                 if (p.get("sleeve") or sleeve_for_symbol(sleeves_data["items"], p.get("symbol", ""))[0]) == key
             ]
-            s_eq = s_item["allocated_capital"] + float(s_item.get("unrealized_pnl") or 0.0)
+            s_open = [
+                p for p in open_positions
+                if (p.get("sleeve") or sleeve_for_symbol(sleeves_data["items"], p.get("symbol", ""))[0]) == key
+            ]
+            s_enabled = bool(s_item.get("enabled")) and float(s_item.get("allocation_pct") or 0) > 0
+            s_init = account["initial_capital"] * (float(s_item["allocation_pct"]) / 100.0) if s_enabled else None
+            s_val_ok = s_enabled and all(p.get("unrealized_pnl") is not None for p in s_open)
+            s_eq = (
+                s_init + float(s_item.get("total_realized_pnl") or 0.0) + float(s_item.get("unrealized_pnl") or 0.0)
+                if s_val_ok and s_init is not None else None
+            )
             sleeve_quant[key] = compute_quant_metrics(
-                s_item["allocated_capital"] or 1.0,
+                s_init,
                 s_eq,
                 s_closed,
                 btc_baseline_return_pct=btc_base,
+                valuation_complete=s_val_ok,
             )
 
         return {

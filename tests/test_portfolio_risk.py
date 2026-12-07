@@ -146,7 +146,7 @@ def test_compute_quant_metrics_and_btc_baseline(tmp_path):
     arch = CandleArchive(store, network="mainnet")
     step = INTERVALS["1h"]
     start = 1_700_000_000_000 // step * step
-    as_of = start + 40 * step
+    as_of = start + 36 * step
     btc_rows = []
     eth_rows = []
     sol_rows = []
@@ -165,8 +165,58 @@ def test_compute_quant_metrics_and_btc_baseline(tmp_path):
 
     btc_ret = btc_baseline_return(arch, start_ms=start, now_ms=as_of)
     assert btc_ret is not None and btc_ret > 0
+    # Missing start-period coverage returns None rather than silently narrowing the window
+    too_early = start - 5 * step
+    assert btc_baseline_return(arch, start_ms=too_early, now_ms=as_of) is None
     pr = evaluate_portfolio_risk(arch, ("BTCUSDT", "ETHUSDT", "SOLUSDT"), now_ms=as_of)
     assert pr["turbulence"]["status"] == "ok"
+
+
+def test_turbulence_drops_stale_asset_and_skips_gapped_candles(tmp_path):
+    from lca.portfolio_risk import load_archive_returns
+
+    store = Store(tmp_path / "gap.db")
+    arch = CandleArchive(store, network="mainnet")
+    step = INTERVALS["1h"]
+    start = 1_700_000_000_000 // step * step
+    as_of = start + 40 * step
+    # Skip index 10 for BTCUSDT -> gap return must NOT be emitted
+    rows = []
+    for i in range(36):
+        if i == 10:
+            continue
+        o_ts = start + i * step
+        c_ts = o_ts + step - 1
+        p = 100.0 + i
+        rows.append([o_ts, str(p), str(p + 1), str(p - 1), str(p), "10", c_ts, "0", 0, "5"])
+    # Save two disjoint blocks (skipping index 10) to simulate a real archive gap
+    arch.save("BTCUSDT", "1h", rows[:10], as_of)
+    arch.save("BTCUSDT", "1h", rows[10:], as_of)
+    rets = load_archive_returns(arch, ("BTCUSDT",), interval="1h", limit=96, now_ms=as_of)["BTCUSDT"]
+    # 35 candles with 1 gap => 33 consecutive pairs (index 9->11 skipped)
+    assert len(rets) == 33
+
+    # Stale timestamp check: if expected_latest_ts is newer than all candles, turbulence is insufficient_data
+    base_rets = _make_returns(35)
+    latest_ts = base_rets["BTCUSDT"][-1][0]
+    stale_res = compute_turbulence_index(base_rets, expected_latest_ts=latest_ts + step)
+    assert stale_res["status"] == "insufficient_data"
+
+    # Unrounded Pearson 0.8498 stays in 0.75x tier (not rounded up to 0.85)
+    pen = same_direction_correlation_penalty("ETHUSDT", "LONG", [{"symbol": "BTCUSDT", "direction": "LONG"}], {"ETHUSDT": {"BTCUSDT": 0.8498}})
+    assert pen["risk_multiplier"] == 0.75
+
+    # Portfolio multiplier reduces 0.25% budget rather than flooring back to 0.25%
+    account = {"cash": 1000.0, "risk_profile": "balanced", "max_risk_pct": 0.25, "max_leverage": 2.0, "fee_bps": 5.0}
+    reduced = evaluate_trade_intent(
+        {"regime": {"regime": "TRENDING_UP", "risk_multiplier": 1.0}},
+        {"entry": 100.0, "stop": 98.0, "target": 106.0, "risk_reward": 3.0},
+        account,
+        open_positions=[],
+        portfolio_risk={"risk_multiplier": 0.5, "block_speculative": False, "turbulence": {"state": "ELEVATED"}},
+    )
+    assert reduced["approved"] is True
+    assert reduced["risk_pct"] == 0.12
 
 
 def test_portfolio_risk_api_endpoint_and_trader_state(tmp_path):

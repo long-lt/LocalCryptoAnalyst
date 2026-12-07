@@ -54,19 +54,28 @@ def load_archive_returns(
         if len(rows) < 3:
             continue
         series: list[tuple[int, float]] = []
+        prev_opened: int | None = None
         prev_close: float | None = None
         for row in rows:
             try:
                 opened = int(row[0])
                 close = float(row[4])
             except (IndexError, TypeError, ValueError):
+                prev_opened = None
                 prev_close = None
                 continue
             if not math.isfinite(close) or close <= 0:
+                prev_opened = None
                 prev_close = None
                 continue
-            if prev_close is not None and prev_close > 0:
+            if (
+                prev_close is not None
+                and prev_opened is not None
+                and prev_close > 0
+                and opened - prev_opened == step
+            ):
                 series.append((opened, math.log(close / prev_close)))
+            prev_opened = opened
             prev_close = close
         if series:
             out[sym] = series
@@ -106,29 +115,40 @@ def _aligned_matrix(
     min_symbols: int = 3,
     min_points: int = 24,
     lookback: int = 72,
+    expected_latest_ts: int | None = None,
 ) -> tuple[list[str], list[list[float]]]:
-    """Select symbols with sufficient overlapping timestamps and return aligned return rows."""
+    """Select symbols with sufficient overlapping timestamps up to `expected_latest_ts`."""
     if not returns_by_symbol:
         return [], []
-    sym_maps: dict[str, dict[int, float]] = {
-        sym: {int(ts): float(val) for ts, val in pts if math.isfinite(val)}
-        for sym, pts in returns_by_symbol.items()
-        if len(pts) >= min_points
-    }
+    sym_maps: dict[str, dict[int, float]] = {}
+    for sym, pts in returns_by_symbol.items():
+        clean = {
+            int(ts): float(val)
+            for ts, val in pts
+            if math.isfinite(val) and (expected_latest_ts is None or int(ts) <= expected_latest_ts)
+        }
+        if len(clean) >= min_points:
+            sym_maps[sym] = clean
+    if expected_latest_ts is not None:
+        fresh_syms = {s: m for s, m in sym_maps.items() if expected_latest_ts in m}
+        sym_maps = fresh_syms
     if len(sym_maps) < min_symbols:
         return [], []
 
     ordered_syms = sorted(sym_maps)
     common_ts = sorted(set.intersection(*(set(sym_maps[s].keys()) for s in ordered_syms)))
-    # If one stale/newly-listed symbol shrinks overlap, drop the shortest-overlap symbol greedily
-    while len(ordered_syms) >= min_symbols and len(common_ts) < min_points:
-        drop_sym = min(ordered_syms, key=lambda s: len(sym_maps[s]))
-        ordered_syms.remove(drop_sym)
-        if len(ordered_syms) < min_symbols:
-            return [], []
+    # Greedily drop whichever symbol maximizes the remaining intersection size
+    while len(ordered_syms) > min_symbols and len(common_ts) < min_points:
+        best_drop = max(
+            ordered_syms,
+            key=lambda cand: len(set.intersection(*(set(sym_maps[s].keys()) for s in ordered_syms if s != cand))),
+        )
+        ordered_syms.remove(best_drop)
         common_ts = sorted(set.intersection(*(set(sym_maps[s].keys()) for s in ordered_syms)))
 
-    if len(common_ts) < min_points:
+    if len(ordered_syms) < min_symbols or len(common_ts) < min_points:
+        return [], []
+    if expected_latest_ts is not None and common_ts[-1] != expected_latest_ts:
         return [], []
     window_ts = common_ts[-lookback:] if lookback and len(common_ts) > lookback else common_ts
     rows = [[sym_maps[s][ts] for s in ordered_syms] for ts in window_ts]
@@ -139,9 +159,16 @@ def compute_turbulence_index(
     returns_by_symbol: dict[str, list[tuple[int, float]]],
     *,
     lookback: int = 72,
+    expected_latest_ts: int | None = None,
 ) -> dict:
     """Compute Mahalanobis portfolio turbulence index across multi-asset return vectors."""
-    syms, aligned = _aligned_matrix(returns_by_symbol, min_symbols=3, min_points=24, lookback=lookback)
+    syms, aligned = _aligned_matrix(
+        returns_by_symbol,
+        min_symbols=3,
+        min_points=24,
+        lookback=lookback,
+        expected_latest_ts=expected_latest_ts,
+    )
     if len(syms) < 3 or len(aligned) < 24:
         return {
             "status": "insufficient_data",
@@ -246,6 +273,7 @@ def compute_correlation_matrix(
     returns_by_symbol: dict[str, list[tuple[int, float]]],
     *,
     min_points: int = 24,
+    precision: int | None = 3,
 ) -> dict[str, dict[str, float]]:
     """Compute pairwise Pearson correlation matrix across overlapping candle timestamps."""
     sym_maps = {
@@ -273,7 +301,8 @@ def compute_correlation_matrix(
             if denom <= 1e-15:
                 continue
             cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-            corr = round(max(-1.0, min(1.0, cov / denom)), 3)
+            raw_corr = max(-1.0, min(1.0, cov / denom))
+            corr = round(raw_corr, precision) if precision is not None else raw_corr
             matrix[a][b] = corr
             matrix[b][a] = corr
     return matrix
@@ -306,51 +335,67 @@ def same_direction_correlation_penalty(
 
     if best_corr is None:
         return {"risk_multiplier": 1.0, "max_correlation": None, "paired_with": None, "reason": None}
+    display_corr = round(best_corr, 3)
     if best_corr >= 0.85:
         return {
             "risk_multiplier": 0.5,
-            "max_correlation": best_corr,
+            "max_correlation": display_corr,
             "paired_with": best_peer,
-            "reason": f"Tương quan cùng chiều {direction} rất cao với {best_peer} ({best_corr:.2f} ≥ 0.85) → giảm 50% rủi ro",
+            "reason": f"Tương quan cùng chiều {direction} rất cao với {best_peer} ({best_corr:.3f} ≥ 0.85) → giảm 50% rủi ro",
         }
     if best_corr >= 0.75:
         return {
             "risk_multiplier": 0.75,
-            "max_correlation": best_corr,
+            "max_correlation": display_corr,
             "paired_with": best_peer,
-            "reason": f"Tương quan cùng chiều {direction} cao với {best_peer} ({best_corr:.2f} ≥ 0.75) → giảm 25% rủi ro",
+            "reason": f"Tương quan cùng chiều {direction} cao với {best_peer} ({best_corr:.3f} ≥ 0.75) → giảm 25% rủi ro",
         }
-    return {"risk_multiplier": 1.0, "max_correlation": best_corr, "paired_with": best_peer, "reason": None}
+    return {"risk_multiplier": 1.0, "max_correlation": display_corr, "paired_with": best_peer, "reason": None}
 
 
 def evaluate_portfolio_risk(
     archive,
     symbols,
     *,
+    correlation_symbols=None,
     target_symbol: str | None = None,
     direction: str | None = None,
     open_positions=(),
     now_ms: int | None = None,
 ) -> dict:
     """Evaluate portfolio turbulence + cross-asset correlation penalty from archived candles."""
-    returns = load_archive_returns(archive, symbols, interval="1h", limit=96, now_ms=now_ms)
-    turbulence = compute_turbulence_index(returns, lookback=72)
-    corr_matrix = compute_correlation_matrix(returns, min_points=24)
+    step = INTERVALS["1h"]
+    now = int(now_ms if now_ms is not None else time.time_ns() // 1_000_000)
+    expected_latest_ts = now // step * step - step
+    turb_syms = tuple(symbols or ())
+    corr_syms = tuple(dict.fromkeys([*turb_syms, *(correlation_symbols or ())]))
+    returns = load_archive_returns(archive, corr_syms, interval="1h", limit=96, now_ms=now)
+    turb_returns = {s: returns[s] for s in (str(x or "").strip().upper() for x in turb_syms) if s in returns}
+    turbulence = compute_turbulence_index(
+        turb_returns,
+        lookback=72,
+        expected_latest_ts=expected_latest_ts if expected_latest_ts > 0 else None,
+    )
+    raw_corr_matrix = compute_correlation_matrix(returns, min_points=24, precision=None)
+    corr_matrix = {
+        a: {b: round(v, 3) for b, v in peers.items()}
+        for a, peers in raw_corr_matrix.items()
+    }
 
     pairs: list[dict] = []
     seen_pairs: set[tuple[str, str]] = set()
-    for a, peers in corr_matrix.items():
-        for b, val in peers.items():
+    for a, peers in raw_corr_matrix.items():
+        for b, raw_val in peers.items():
             if a >= b:
                 continue
             key = (a, b)
-            if key not in seen_pairs and abs(val) >= 0.75:
+            if key not in seen_pairs and abs(raw_val) >= 0.75:
                 seen_pairs.add(key)
-                pairs.append({"a": a, "b": b, "correlation": val})
+                pairs.append({"a": a, "b": b, "correlation": round(raw_val, 3)})
     pairs.sort(key=lambda item: abs(item["correlation"]), reverse=True)
 
     correlation = (
-        same_direction_correlation_penalty(target_symbol, direction, open_positions, corr_matrix)
+        same_direction_correlation_penalty(target_symbol, direction, open_positions, raw_corr_matrix)
         if target_symbol and direction in ("LONG", "SHORT")
         else {"risk_multiplier": 1.0, "max_correlation": None, "paired_with": None, "reason": None}
     )
@@ -388,7 +433,7 @@ def btc_baseline_return(
     start_ms: int | None = None,
     now_ms: int | None = None,
 ) -> float | None:
-    """Compute BTCUSDT Buy & Hold percentage return over the evaluation window from archived 1h candles."""
+    """Compute BTCUSDT Buy & Hold percentage return aligned with the portfolio's active period."""
     if archive is None:
         return None
     step = INTERVALS["1h"]
@@ -396,12 +441,26 @@ def btc_baseline_return(
     end = now // step * step - step
     if end <= 0:
         return None
-    default_start = max(0, end - 7 * DAY_MS)
-    start = int(start_ms) // step * step if start_ms is not None else default_start
-    start = max(0, min(start, end - step))
-    rows = archive.read("BTCUSDT", "1h", start, end)
-    if len(rows) < 2:
-        return None
+    if start_ms is None:
+        start = max(0, end - 7 * DAY_MS)
+        rows = archive.read("BTCUSDT", "1h", start, end)
+        if len(rows) < 2:
+            return None
+        first_open = int(rows[0][0])
+        last_open = int(rows[-1][0])
+        if first_open - start > 2 * step or end - last_open > 2 * step:
+            return None
+    else:
+        req_start = int(start_ms) // step * step
+        if req_start + step > end:
+            return None
+        rows = archive.read("BTCUSDT", "1h", req_start, end)
+        if len(rows) < 2:
+            return None
+        first_open = int(rows[0][0])
+        last_open = int(rows[-1][0])
+        if first_open - req_start > 2 * step or end - last_open > 2 * step:
+            return None
     first_close = _finite(rows[0][4] if len(rows[0]) > 4 else None)
     last_close = _finite(rows[-1][4] if len(rows[-1]) > 4 else None)
     if first_close is None or last_close is None or first_close <= 0:
@@ -410,17 +469,17 @@ def btc_baseline_return(
 
 
 def compute_quant_metrics(
-    initial_capital: float,
+    initial_capital: float | None,
     current_equity: float | None,
     closed_positions,
     *,
     btc_baseline_return_pct: float | None = None,
+    valuation_complete: bool = True,
 ) -> dict:
     """Compute FinRL-style portfolio performance statistics on closed trades + current equity."""
     init_cap = _finite(initial_capital)
-    if init_cap is None or init_cap <= 0:
-        init_cap = 1000.0
-    cur_eq = _finite(current_equity)
+    has_capital_base = init_cap is not None and init_cap > 0
+    cur_eq = _finite(current_equity) if valuation_complete else None
     ordered = sorted(
         (p for p in (closed_positions or ()) if isinstance(p, dict)),
         key=lambda p: (int(p.get("closed_at") or 0), str(p.get("id") or "")),
@@ -428,8 +487,8 @@ def compute_quant_metrics(
 
     pnls: list[float] = []
     returns: list[float] = []
-    equity = init_cap
-    peak = init_cap
+    equity = init_cap if has_capital_base else 0.0
+    peak = equity
     max_dd_usdt = 0.0
     max_dd_pct = 0.0
 
@@ -439,26 +498,18 @@ def compute_quant_metrics(
             continue
         eq_before = equity
         pnls.append(pnl)
-        if eq_before > 0:
+        if has_capital_base and eq_before > 0:
             returns.append(pnl / eq_before)
-        equity += pnl
-        if equity > peak:
-            peak = equity
-        dd_usdt = max(0.0, peak - equity)
-        dd_pct = (dd_usdt / peak * 100.0) if peak > 0 else 0.0
-        if dd_usdt > max_dd_usdt:
-            max_dd_usdt = dd_usdt
-        if dd_pct > max_dd_pct:
-            max_dd_pct = dd_pct
-
-    # Include mark-to-market current equity drawdown if live valuation is available
-    eval_equity = cur_eq if cur_eq is not None else equity
-    if eval_equity > peak:
-        peak = eval_equity
-    dd_cur_usdt = max(0.0, peak - eval_equity)
-    dd_cur_pct = (dd_cur_usdt / peak * 100.0) if peak > 0 else 0.0
-    max_dd_usdt = max(max_dd_usdt, dd_cur_usdt)
-    max_dd_pct = max(max_dd_pct, dd_cur_pct)
+        if has_capital_base:
+            equity += pnl
+            if equity > peak:
+                peak = equity
+            dd_usdt = max(0.0, peak - equity)
+            dd_pct = (dd_usdt / peak * 100.0) if peak > 0 else 0.0
+            if dd_usdt > max_dd_usdt:
+                max_dd_usdt = dd_usdt
+            if dd_pct > max_dd_pct:
+                max_dd_pct = dd_pct
 
     total_trades = len(pnls)
     wins_list = [p for p in pnls if p > 0]
@@ -471,7 +522,6 @@ def compute_quant_metrics(
     avg_win = round(fmean(wins_list), 2) if wins_list else None
     avg_loss = round(fmean(losses_list), 2) if losses_list else None
 
-    total_return_pct = round((eval_equity - init_cap) / init_cap * 100.0, 2)
     sharpe = None
     sortino = None
     if len(returns) >= 2:
@@ -484,6 +534,36 @@ def compute_quant_metrics(
         if downside_dev > 1e-12:
             sortino = round(mean_r / downside_dev, 2)
 
+    if not has_capital_base or not valuation_complete or cur_eq is None:
+        return {
+            "total_trades": total_trades,
+            "wins": len(wins_list),
+            "losses": len(losses_list),
+            "win_rate_pct": win_rate_pct,
+            "gross_profit": round(gross_profit, 2),
+            "gross_loss": round(gross_loss, 2),
+            "profit_factor": profit_factor,
+            "expectancy_usdt": expectancy,
+            "avg_win_usdt": avg_win,
+            "avg_loss_usdt": avg_loss,
+            "total_return_pct": None,
+            "max_drawdown_pct": round(max_dd_pct, 2) if has_capital_base else None,
+            "max_drawdown_usdt": round(max_dd_usdt, 2) if has_capital_base else None,
+            "sharpe_ratio": sharpe,
+            "sortino_ratio": sortino,
+            "calmar_ratio": None,
+            "btc_baseline_return_pct": None,
+            "alpha_vs_btc_pct": None,
+        }
+
+    if cur_eq > peak:
+        peak = cur_eq
+    dd_cur_usdt = max(0.0, peak - cur_eq)
+    dd_cur_pct = (dd_cur_usdt / peak * 100.0) if peak > 0 else 0.0
+    max_dd_usdt = max(max_dd_usdt, dd_cur_usdt)
+    max_dd_pct = max(max_dd_pct, dd_cur_pct)
+
+    total_return_pct = round((cur_eq - init_cap) / init_cap * 100.0, 2)
     calmar = round(total_return_pct / max_dd_pct, 2) if max_dd_pct > 0 else None
     btc_base = _finite(btc_baseline_return_pct)
     alpha_vs_btc = round(total_return_pct - btc_base, 2) if btc_base is not None else None

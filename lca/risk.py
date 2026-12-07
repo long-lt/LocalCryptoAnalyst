@@ -308,7 +308,9 @@ def evaluate_trade_intent(
     if isinstance(portfolio_risk, dict):
         pr_mult = _dec(portfolio_risk.get("risk_multiplier"), "1.0")
         if Decimal("0") < pr_mult < Decimal("1"):
-            risk_pct = max(Decimal("0.25"), _q2(risk_pct * pr_mult))
+            risk_pct = _q2(risk_pct * pr_mult)
+            if risk_pct < Decimal("0.10"):
+                reasons.append("Ngân sách rủi ro sau điều chỉnh Turbulence/Tương quan giảm dưới ngưỡng 0.10%")
         turb_state = ((portfolio_risk.get("turbulence") or {}).get("state") or "").upper()
         if turb_state == "EXTREME":
             leverage = max(Decimal("1.0"), min(leverage, Decimal("2.0")))

@@ -360,10 +360,76 @@ class Store:
     def closed_positions_for_metrics(self) -> list[dict]:
         with self.connection() as db:
             rows = db.execute(
-                "SELECT id, symbol, sleeve, realized_pnl, closed_at FROM trader_positions "
+                "SELECT id, symbol, sleeve, realized_pnl, opened_at, closed_at FROM trader_positions "
                 "WHERE status='CLOSED' ORDER BY closed_at ASC, rowid ASC"
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def portfolio_snapshot(self, now_ms: int) -> dict:
+        """Read account, open positions, and closed stats within a single consistent SQLite transaction."""
+        from decimal import Decimal, InvalidOperation
+
+        day_start = now_ms - now_ms % 86_400_000
+        with self.connection() as db:
+            db.execute("BEGIN")
+            acc_row = db.execute("SELECT * FROM trader_account WHERE id=1").fetchone()
+            if not acc_row:
+                account = self.trader_account()
+            else:
+                d = dict(acc_row)
+                account = {**d, "auto_trade": bool(d["auto_trade"]), "kill_switch": bool(d.get("kill_switch", 0))}
+            open_rows = [
+                dict(row) for row in db.execute(
+                    "SELECT * FROM trader_positions WHERE status='OPEN' ORDER BY opened_at DESC"
+                ).fetchall()
+            ]
+            closed_rows = [
+                dict(row) for row in db.execute(
+                    "SELECT id, symbol, sleeve, realized_pnl, opened_at, closed_at FROM trader_positions "
+                    "WHERE status='CLOSED' ORDER BY closed_at ASC, rowid ASC"
+                ).fetchall()
+            ]
+            sleeves_row = db.execute("SELECT payload FROM capital_sleeves WHERE id=1").fetchone()
+            sleeves_cfg = json.loads(sleeves_row["payload"]) if sleeves_row else None
+
+        grouped: dict[tuple[str | None, str], dict] = {}
+        for row in closed_rows:
+            key = (row["sleeve"], row["symbol"])
+            bucket = grouped.get(key)
+            if bucket is None:
+                bucket = {
+                    "sleeve": row["sleeve"],
+                    "symbol": row["symbol"],
+                    "closed_count": 0,
+                    "wins": 0,
+                    "total_realized": Decimal("0"),
+                    "realized_today": Decimal("0"),
+                }
+                grouped[key] = bucket
+            bucket["closed_count"] += 1
+            try:
+                pnl = Decimal(str(row["realized_pnl"])) if row["realized_pnl"] is not None else Decimal("0")
+                if not pnl.is_finite():
+                    pnl = Decimal("0")
+            except (InvalidOperation, ValueError, TypeError):
+                pnl = Decimal("0")
+            if pnl > 0:
+                bucket["wins"] += 1
+            bucket["total_realized"] += pnl
+            if (row["closed_at"] or 0) >= day_start:
+                bucket["realized_today"] += pnl
+
+        sleeve_agg = [
+            {**b, "total_realized": str(b["total_realized"]), "realized_today": str(b["realized_today"])}
+            for b in grouped.values()
+        ]
+        return {
+            "account": account,
+            "open_positions": open_rows,
+            "closed_metrics": closed_rows,
+            "sleeve_closed_agg": sleeve_agg,
+            "sleeves_cfg": sleeves_cfg,
+        }
 
     def get_notification_tracker(self, tracker_key: str) -> dict | None:
         with self.connection() as db:

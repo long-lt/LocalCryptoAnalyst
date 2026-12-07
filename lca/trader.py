@@ -629,9 +629,11 @@ class Trader:
             active_syms = active_sleeve_symbols(sleeves_cfg) if sleeves_cfg else ANALYSIS_SYMBOLS
             if symbol not in active_syms:
                 active_syms = (*active_syms, symbol)
+            open_syms = [p["symbol"] for p in valued if p.get("symbol")]
             portfolio_risk = evaluate_portfolio_risk(
                 self.archive,
                 active_syms,
+                correlation_symbols=open_syms,
                 target_symbol=symbol,
                 direction=direction,
                 open_positions=valued,
@@ -1327,9 +1329,14 @@ class Trader:
             self.store.closed_positions_for_metrics()
             if hasattr(self.store, "closed_positions_for_metrics") else closed_positions
         )
-        first_closed_at = min((p["closed_at"] for p in all_closed_metrics if p.get("closed_at")), default=None)
+        period_times = [
+            t for p in (*all_closed_metrics, *open_positions)
+            for t in (p.get("opened_at"), p.get("closed_at"))
+            if isinstance(t, int) and t > 0
+        ]
+        period_start = min(period_times) if period_times else None
         btc_base = (
-            btc_baseline_return(self.archive, start_ms=first_closed_at, now_ms=now)
+            btc_baseline_return(self.archive, start_ms=period_start, now_ms=now)
             if self.archive is not None else None
         )
         quant_metrics = compute_quant_metrics(
@@ -1337,11 +1344,19 @@ class Trader:
             equity,
             all_closed_metrics,
             btc_baseline_return_pct=btc_base,
+            valuation_complete=valuation_complete,
         )
         portfolio_risk_state = None
         if self.archive is not None:
             active_syms = active_sleeve_symbols(sleeves_cfg) if sleeves_cfg else ANALYSIS_SYMBOLS
-            pr = evaluate_portfolio_risk(self.archive, active_syms, open_positions=open_positions, now_ms=now)
+            open_syms = [p["symbol"] for p in open_positions if p.get("symbol")]
+            pr = evaluate_portfolio_risk(
+                self.archive,
+                active_syms,
+                correlation_symbols=open_syms,
+                open_positions=open_positions,
+                now_ms=now,
+            )
             portfolio_risk_state = {
                 "version": pr["version"],
                 "risk_multiplier": pr["risk_multiplier"],
