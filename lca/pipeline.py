@@ -54,6 +54,11 @@ class Pipeline:
                         s_key, s_cfg = sleeve_for_symbol(stored_sleeves, symbol)
                         if s_key and s_cfg and s_cfg.get("enabled"):
                             active_sleeve = s_key
+                            if hasattr(settings, "model_copy"):
+                                settings = settings.model_copy(update={
+                                    "trading_style": s_cfg["trading_style"],
+                                    "min_rr": max(settings.min_rr, s_cfg["min_rr"]),
+                                })
                 except Exception:
                     active_sleeve = None
         else:
