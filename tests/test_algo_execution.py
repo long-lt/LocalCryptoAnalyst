@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 from lca.binance import DataError
-from lca.execution import BinanceFuturesBroker, ExecutionError
+from lca.execution import BinanceFuturesBroker, ExecutionError, ExecutionUnknown
 
 
 class FakeBinance:
@@ -46,20 +46,45 @@ class FakeBinance:
             if params.get("type") == "MARKET" and params.get("reduceOnly") and self.fail_reduce_market:
                 raise DataError("Binance /fapi/v1/order: HTTP 503 (simulated close outage)")
             if params.get("type") == "MARKET" and not params.get("reduceOnly"):
-                return {
+                row = {
                     "orderId": order_id,
+                    "symbol": params.get("symbol"),
+                    "side": params.get("side"),
+                    "type": "MARKET",
+                    "status": "FILLED",
                     "executedQty": params.get("quantity", "1"),
                     "avgPrice": "100",
+                    "clientOrderId": params.get("newClientOrderId", ""),
                 }
-            return {
+                self.orders[str(order_id)] = row
+                return row.copy()
+            row = {
                 "orderId": order_id,
+                "symbol": params.get("symbol"),
+                "side": params.get("side"),
+                "type": params.get("type"),
+                "status": "FILLED",
                 "executedQty": params.get("quantity", "1"),
                 "avgPrice": "111",
-                "status": "FILLED",
+                "clientOrderId": params.get("newClientOrderId", ""),
             }
+            self.orders[str(order_id)] = row
+            if params.get("type") == "MARKET" and params.get("reduceOnly"):
+                self.user_trades.append({
+                    "orderId": order_id, "side": params.get("side"),
+                    "qty": params.get("quantity", "1"), "price": "111",
+                    "commission": "0.00555", "commissionAsset": "USDT", "time": 1,
+                })
+                self.position_amt = 0.0
+            return row.copy()
 
         if route == "/fapi/v1/order" and method == "GET":
-            return self.orders[str(params["orderId"])]
+            if params.get("origClientOrderId"):
+                for value in self.orders.values():
+                    if value.get("clientOrderId") == params["origClientOrderId"]:
+                        return value.copy()
+                raise DataError("Binance /fapi/v1/order: HTTP 400 (-2013: Order does not exist)")
+            return self.orders[str(params["orderId"])].copy()
 
         if route == "/fapi/v1/order" and method == "DELETE":
             return {"orderId": params["orderId"], "status": "CANCELED"}
@@ -101,7 +126,15 @@ class FakeBinance:
             return {"algoId": row["algoId"], "code": 200}
 
         if route == "/fapi/v1/userTrades":
+            if params.get("orderId") is not None:
+                return [row for row in self.user_trades if str(row.get("orderId")) == str(params["orderId"])]
             return self.user_trades
+
+        if route == "/fapi/v1/openAlgoOrders":
+            return [row.copy() for row in self.algos.values() if row.get("algoStatus") == "NEW"]
+
+        if route == "/fapi/v1/openOrders":
+            return [row.copy() for row in self.orders.values() if row.get("status") == "NEW"]
 
         if route == "/fapi/v2/positionRisk":
             return [{
@@ -355,7 +388,7 @@ def test_failed_market_exit_keeps_the_exchange_stop_active():
     }
     broker = _broker(client)
 
-    with pytest.raises(DataError, match="simulated close outage"):
+    with pytest.raises(ExecutionUnknown, match="Không rõ trạng thái lệnh đóng"):
         asyncio.run(broker.close_position({
             "id": "position-1",
             "symbol": "BTCUSDT",
@@ -369,3 +402,115 @@ def test_failed_market_exit_keeps_the_exchange_stop_active():
     assert client.algos["700"]["algoStatus"] == "NEW"
     assert not any(method == "DELETE" and route == "/fapi/v1/algoOrder"
                    for method, route, _ in client.calls)
+
+
+def test_reconcile_requires_bot_owned_close_order_and_exact_user_trades():
+    from lca.execution import exit_client_order_id
+
+    client = FakeBinance()
+    client.position_amt = 0.0
+    # An unrelated most-recent trade must not be mistaken for this position's exit.
+    client.user_trades = [{
+        "orderId": 123, "side": "SELL", "qty": "1", "price": "999",
+        "commission": "0.01", "commissionAsset": "USDT", "time": 999,
+    }]
+    broker = _broker(client)
+    pos = {
+        "id": "position-1", "symbol": "BTCUSDT", "direction": "LONG",
+        "quantity": 1.0, "stop": 90.0, "execution_mode": "testnet",
+        "sl_order_id": "algo:700", "tp_order_id": None, "tp1_order_id": None,
+    }
+    client.algos["700"] = {
+        "algoId": 700, "symbol": "BTCUSDT", "side": "SELL",
+        "orderType": "STOP_MARKET", "algoStatus": "CANCELED",
+        "actualOrderId": "",
+    }
+
+    report = asyncio.run(broker.reconcile([pos]))
+
+    assert report["entries_blocked"] is True
+    assert report["exchange_closed"] == []
+    assert report["unverified_closes"][0]["pos_id"] == "position-1"
+
+
+def test_reconcile_uses_deterministic_market_close_and_actual_fee():
+    from lca.execution import exit_client_order_id
+
+    client = FakeBinance()
+    client.position_amt = 0.0
+    cid = exit_client_order_id("position-1")
+    client.orders["801"] = {
+        "orderId": 801, "symbol": "BTCUSDT", "side": "SELL", "type": "MARKET",
+        "status": "FILLED", "executedQty": "1", "avgPrice": "105",
+        "clientOrderId": cid,
+    }
+    client.user_trades = [{
+        "orderId": 801, "side": "SELL", "qty": "1", "price": "105",
+        "commission": "0.0525", "commissionAsset": "USDT", "time": 100,
+    }]
+    pos = {
+        "id": "position-1", "symbol": "BTCUSDT", "direction": "LONG",
+        "quantity": 1.0, "stop": 90.0, "execution_mode": "testnet",
+        "sl_order_id": None, "tp_order_id": None, "tp1_order_id": None,
+    }
+
+    report = asyncio.run(_broker(client).reconcile([pos]))
+
+    assert report["entries_blocked"] is False
+    assert report["exchange_closed"][0]["exit_price"] == 105.0
+    assert report["exchange_closed"][0]["exit_fee"] == 0.0525
+    assert report["exchange_closed"][0]["exchange_order_id"] == "801"
+
+
+def test_reconcile_detects_missing_or_mismatched_native_stop():
+    client = FakeBinance()
+    client.position_amt = 1.0
+    client.algos["700"] = {
+        "algoId": 700, "symbol": "BTCUSDT", "side": "SELL",
+        "orderType": "STOP_MARKET", "algoStatus": "NEW",
+        "triggerPrice": "89", "closePosition": True,
+    }
+    pos = {
+        "id": "position-1", "symbol": "BTCUSDT", "direction": "LONG",
+        "quantity": 1.0, "stop": 90.0, "execution_mode": "testnet",
+        "sl_order_id": "algo:700", "tp_order_id": None, "tp1_order_id": None,
+    }
+
+    report = asyncio.run(_broker(client).reconcile([pos]))
+
+    assert report["entries_blocked"] is True
+    assert report["unprotected_positions"][0]["stop_state"] == "invalid"
+
+
+def test_reconcile_detects_untracked_exchange_exposure_without_touching_it():
+    client = FakeBinance()
+    client.position_amt = 0.0
+    client.extra_positions = [{
+        "symbol": "ETHUSDT", "positionAmt": "0.25",
+        "entryPrice": "3000", "unRealizedProfit": "5",
+    }]
+    original = client.signed
+
+    async def signed(method, route, **params):
+        if route == "/fapi/v2/positionRisk":
+            return [
+                {"symbol": "BTCUSDT", "positionAmt": "0"},
+                *client.extra_positions,
+            ]
+        return await original(method, route, **params)
+
+    client.signed = signed
+    report = asyncio.run(_broker(client).reconcile([]))
+
+    assert report["entries_blocked"] is True
+    assert report["untracked_exchange_positions"][0]["symbol"] == "ETHUSDT"
+    assert not any(method in ("POST", "DELETE") for method, _, _ in client.calls)
+
+
+def test_exit_client_order_id_is_deterministic_and_exchange_safe():
+    from lca.execution import exit_client_order_id
+
+    first = exit_client_order_id("position-1")
+    assert first == exit_client_order_id("position-1")
+    assert first.startswith("lca_x_")
+    assert len(first) <= 36

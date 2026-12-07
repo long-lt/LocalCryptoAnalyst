@@ -79,6 +79,48 @@ class Binance:
     def has_credentials(self) -> bool:
         return bool(self._api_key and self._api_secret)
 
+    async def user_stream_request(self, method: str, listen_key: str | None = None):
+        """Call the API-key-only USD-M listenKey endpoints (no HMAC signature)."""
+        verb = str(method).upper()
+        if verb not in ("POST", "PUT", "DELETE"):
+            raise ValueError("User stream chỉ hỗ trợ POST, PUT hoặc DELETE")
+        if not self._api_key:
+            raise DataError("Chưa cấu hình Binance API Key cho User Data Stream")
+        if verb != "POST" and not listen_key:
+            raise ValueError("listenKey là bắt buộc cho PUT/DELETE")
+        params = {"listenKey": listen_key} if listen_key else {}
+        headers = {"X-MBX-APIKEY": self._api_key}
+        route = "/fapi/v1/listenKey"
+        async with self.concurrent:
+            async with self.gate:
+                if self.pause_until > time.monotonic():
+                    raise DataError("Binance đang giới hạn yêu cầu")
+                if self.min_interval > 0:
+                    await asyncio.sleep(max(0, self.next_request - time.monotonic()))
+                    if self.pause_until > time.monotonic():
+                        raise DataError("Binance đang giới hạn yêu cầu")
+                    self.next_request = time.monotonic() + self.min_interval
+            try:
+                response = await self.http.request(
+                    verb, self.base_url + route, params=params, headers=headers
+                )
+                self._update_rate_limit(response)
+                if not response.is_success:
+                    detail = ""
+                    try:
+                        payload = response.json()
+                        if isinstance(payload, dict) and payload.get("code") is not None:
+                            detail = f" ({payload['code']}: {payload.get('msg', '')})"
+                    except ValueError:
+                        pass
+                    raise DataError(f"Binance {route}: HTTP {response.status_code}{detail}")
+                value = response.json()
+                return value if isinstance(value, dict) else {}
+            except DataError:
+                raise
+            except (httpx.HTTPError, ValueError) as exc:
+                raise DataError(f"Binance {route}: lỗi User Data Stream") from exc
+
     def _update_rate_limit(self, response: httpx.Response) -> None:
         if response.status_code in (418, 429):
             retry = response.headers.get("Retry-After", "")
@@ -117,7 +159,7 @@ class Binance:
                     self.cache.popitem(last=False)
             return value
 
-    async def signed(self, method: str, route: str, **params):
+    async def signed(self, method: str, route: str, *, before_send=None, **params):
         """Execute an HMAC-SHA256 signed request against Binance USD-M Futures."""
         if not self.has_credentials():
             raise DataError("Chưa cấu hình khóa API Binance Futures")
@@ -142,6 +184,8 @@ class Binance:
                 if self.min_interval > 0:
                     await asyncio.sleep(max(0, self.next_request - time.monotonic()))
                     self.next_request = time.monotonic() + self.min_interval
+                if before_send is not None:
+                    before_send()
             try:
                 response = await self.http.request(
                     method.upper(),

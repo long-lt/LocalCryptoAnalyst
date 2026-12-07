@@ -305,6 +305,9 @@ def test_live_entry_is_rolled_back_when_sqlite_rejects_position(tmp_path):
     class Broker:
         mode = "testnet"
 
+        async def available_balance(self):
+            return 1000.0
+
         async def open_position(self, *args, **kwargs):
             return {
                 "execution_mode": "testnet",
