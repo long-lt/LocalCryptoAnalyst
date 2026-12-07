@@ -11,11 +11,13 @@ from .decision import (
 )
 from .market import Market, TIMEFRAMES
 from .regime import detect_regime, filter_plans_by_regime
+from .technicals import format_technicals_summary
 
 METHOD_TITLES = {
     "trend": "Xu hướng đa khung",
     "momentum": "Động lượng và khối lượng",
     "structure": "Cấu trúc giá",
+    "technicals": "Fibo, Mẫu nến & CVD",
     "regime": "Trạng thái thị trường",
     "futures": "Dữ liệu Futures",
     "plans": "Lập và lọc kịch bản",
@@ -81,6 +83,8 @@ class Pipeline:
             )
             method("momentum", "done", f"RSI14 {ind.get('rsi14', '—')} · MACD histogram {ind.get('macd_histogram', '—')}")
             method("structure", "done", f"Hỗ trợ {ind.get('support', '—')} · Kháng cự {ind.get('resistance', '—')}")
+            if any((f or {}).get("technicals") for f in frames.values()):
+                method("technicals", "done", format_technicals_summary(frames))
             method("futures", "running")
 
         result = {

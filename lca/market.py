@@ -9,6 +9,7 @@ from .futures_archive import FuturesArchive
 from .futures import futures_snapshot
 from .indicators import METHOD_VERSION, indicators, normalize
 from .structure import structure
+from .technicals import analyze_frame_technicals
 
 TIMEFRAMES = ("1d", "4h", "1h", "15m")
 
@@ -169,10 +170,13 @@ class Market:
         for tf, raw in zip(intervals, rows):
             candles, _ = normalize(raw, tf, as_of, minimum=200)
             all_candles[tf] = candles
+            ind = indicators(candles)
+            struct = structure(candles)
             frames[tf] = {
                 "last_closed_at": candles[-1].end + 1, "age_ms": as_of - candles[-1].end - 1,
                 "forming_since": as_of // INTERVALS[tf] * INTERVALS[tf],
-                "indicators": indicators(candles), "structure": structure(candles),
+                "indicators": ind, "structure": struct,
+                "technicals": analyze_frame_technicals(candles, struct, ind),
                 "candles": [asdict(c) for c in candles],
             }
         if on_frames:
