@@ -142,6 +142,8 @@ def valid_evidence_ids(market: dict, proposals: dict | None = None) -> list[str]
     for tf in ("1d", "4h", "1h", "15m"):
         if tf in frames:
             ids.extend([f"{tf}.indicators", f"{tf}.structure", f"{tf}.support", f"{tf}.resistance"])
+            if (frames[tf] or {}).get("technicals"):
+                ids.append(f"{tf}.technicals")
     ids.append("regime")
     fut = (market or {}).get("futures") or {}
     for key in ("funding", "oi_context", "taker", "order_book"):
@@ -162,7 +164,7 @@ def build_evidence_packet(symbol: str, market: dict, regime_state: dict | None, 
             continue
         struct = frame.get("structure") or {}
         events = struct.get("events") or []
-        frames_out[tf] = {
+        frame_entry = {
             "last_closed_at": frame.get("last_closed_at"),
             "indicators": frame.get("indicators") or {},
             "structure": {
@@ -170,6 +172,9 @@ def build_evidence_packet(symbol: str, market: dict, regime_state: dict | None, 
                 "latest_event": events[-1] if events else None,
             },
         }
+        if frame.get("technicals"):
+            frame_entry["technicals"] = frame["technicals"]
+        frames_out[tf] = frame_entry
     fut = (market or {}).get("futures") or {}
     futures_out = {
         key: fut[key]

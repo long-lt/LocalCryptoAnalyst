@@ -2,6 +2,7 @@ from bisect import bisect_left
 from math import isfinite
 
 from .binance import INTERVALS
+from .technicals import confluence_for_plan
 
 METHOD_VERSION = "decision-1.2.0"
 
@@ -511,6 +512,11 @@ def signal_quality(result: dict) -> dict:
             if (direction == "LONG" and taker >= 0.5) or (direction == "SHORT" and taker <= 0.5):
                 total += 1
 
+        confluence = confluence_for_plan(direction, decision.get("entry"), (result or {}).get("snapshot"))
+        total += confluence["score_delta"]
+    else:
+        confluence = {"score_delta": 0, "supporting": [], "warnings": []}
+
     score = max(0, min(100, int(round(total))))
     conf = decision.get("confidence")
     if conf in ("HIGH", "MEDIUM", "LOW"):
@@ -533,4 +539,4 @@ def signal_quality(result: dict) -> dict:
     else:
         review_status = "PENDING"
 
-    return {"score": score, "label": label, "review_status": review_status}
+    return {"score": score, "label": label, "review_status": review_status, "confluence": confluence}
