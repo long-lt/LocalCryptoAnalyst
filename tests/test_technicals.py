@@ -49,6 +49,12 @@ def test_fibonacci_levels_up_down_golden_pocket_and_invalid():
 
     assert fibonacci_levels({"swing_highs": [{"price": 100.0}], "swing_lows": [{"price": 150.0}]}, 120.0) is None
     assert fibonacci_levels(up_struct, close=0.0) is None
+    # Same-timestamp outside bar cannot disambiguate impulse direction
+    same_ts = {
+        "swing_highs": [{"price": 200.0, "time": 1000}],
+        "swing_lows": [{"price": 100.0, "time": 1000}],
+    }
+    assert fibonacci_levels(same_ts, close=150.0) is None
 
 
 def test_candlestick_patterns_detection_and_atr_filter():
@@ -104,6 +110,15 @@ def test_volume_delta_analysis_cvd_and_divergences():
     assert vd_div is not None
     assert vd_div["divergence"] == "BEARISH_DIV"
 
+    # Cumulative CVD bearish divergence even when first half was also net negative (-500 -> -750)
+    neg_div_candles = [
+        *[_Candle(i, i + 1, 100, 101, 99, 100.0, 100.0, 0.0) for i in range(5)],
+        *[_Candle(i + 5, i + 6, 101 + i, 106, 100, 101.0 + i, 100.0, 25.0) for i in range(5)],
+    ]
+    vd_neg_div = volume_delta_analysis(neg_div_candles, window=20)
+    assert vd_neg_div is not None
+    assert vd_neg_div["divergence"] == "BEARISH_DIV"
+
     # Zero-volume edge case returns None
     zero_vol = [_Candle(i, i + 1, 100, 101, 99, 100, 0.0, 0.0) for i in range(6)]
     assert volume_delta_analysis(zero_vol) is None
@@ -140,14 +155,46 @@ def test_confluence_signal_quality_and_agent_evidence_packet():
     assert conf["score_delta"] > 0
     assert any("Golden Pocket" in s for s in conf["supporting"])
 
+    snapshot_low_base = {
+        "as_of": 10_000,
+        "timeframes": {
+            "4h": {"indicators": {"trend": "MIXED", "close": 139.0}, "structure": {"bias": "RANGE", "events": []}},
+            "1h": {"indicators": {"trend": "BULLISH", "close": 139.0}, "structure": struct_1h, "technicals": tech_1h},
+            "1d": {"indicators": {"trend": "MIXED", "close": 139.0}, "structure": {"bias": "RANGE", "events": []}},
+            "15m": {"indicators": {"trend": "MIXED", "close": 139.0}, "structure": struct_1h, "technicals": tech_15m},
+        },
+        "futures": {},
+    }
+    base_sq = signal_quality({
+        "decision": {"direction": "LONG", "entry": 138.5, "risk_reward": 2.5},
+        "snapshot": {
+            **snapshot_low_base,
+            "timeframes": {
+                k: {kk: vv for kk, vv in frame.items() if kk != "technicals"}
+                for k, frame in snapshot_low_base["timeframes"].items()
+            },
+        },
+        "regime": {"regime": "TRENDING_UP"},
+        "decision_mode": "deterministic",
+    })
+    assert base_sq["score"] < 75
     sq = signal_quality({
         "decision": {"direction": "LONG", "entry": 138.5, "risk_reward": 2.5},
+        "snapshot": snapshot_low_base,
+        "regime": {"regime": "TRENDING_UP"},
+        "decision_mode": "deterministic",
+    })
+    assert sq["confluence"]["score_delta"] == conf["score_delta"]
+    assert sq["score"] == base_sq["score"] + conf["score_delta"]
+
+    # High base score + positive confluence clamps cleanly at 100
+    sq_clamped = signal_quality({
+        "decision": {"direction": "LONG", "entry": 138.5, "risk_reward": 3.5},
         "snapshot": snapshot,
         "regime": {"regime": "TRENDING_UP"},
         "decision_mode": "deterministic",
     })
-    assert sq["score"] >= 75
-    assert sq["confluence"]["score_delta"] == conf["score_delta"]
+    assert sq_clamped["score"] == 100
 
     ev_ids = valid_evidence_ids(snapshot, {})
     assert "1h.technicals" in ev_ids

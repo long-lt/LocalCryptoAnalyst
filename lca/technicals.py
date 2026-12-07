@@ -44,9 +44,11 @@ def fibonacci_levels(structure_state: dict | None, close: float | None) -> dict 
 
     high_time = int(last_high.get("time") or 0)
     low_time = int(last_low.get("time") or 0)
+    if high_time == low_time:
+        return None
     # Impulse UP: swing low came before swing high (retracing downward from high).
     # Impulse DOWN: swing high came before swing low (retracing upward from low).
-    impulse = "UP" if high_time >= low_time else "DOWN"
+    impulse = "UP" if high_time > low_time else "DOWN"
     span = high_price - low_price
 
     levels: dict[str, float] = {}
@@ -159,19 +161,19 @@ def volume_delta_analysis(candles, window: int = 20) -> dict | None:
     else:
         bias = "NEUTRAL"
 
-    # Divergence check: compare first half vs second half of the rolling window
+    # Divergence check: compare cumulative CVD at midpoint vs end of rolling window
     divergence = "NONE"
     if len(recent) >= 10:
         half = len(recent) // 2
         first_close = _cval(recent[half - 1], "close", 0.0)
         last_close = _cval(recent[-1], "close", 0.0)
-        first_cvd = sum(deltas[:half])
-        second_cvd = sum(deltas[half:])
+        cvd_mid = sum(deltas[:half])
+        cvd_end = cvd_mid + sum(deltas[half:])
         if first_close > 0 and last_close > 0:
             price_chg_pct = (last_close - first_close) / first_close * 100.0
-            if price_chg_pct >= 0.4 and second_cvd < 0 and second_cvd < first_cvd:
+            if price_chg_pct >= 0.4 and cvd_end < cvd_mid:
                 divergence = "BEARISH_DIV"
-            elif price_chg_pct <= -0.4 and second_cvd > 0 and second_cvd > first_cvd:
+            elif price_chg_pct <= -0.4 and cvd_end > cvd_mid:
                 divergence = "BULLISH_DIV"
 
     return {
