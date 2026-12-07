@@ -4,6 +4,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
+import sys
 import time
 from typing import Literal
 from urllib.parse import urlsplit
@@ -37,7 +38,11 @@ from .trader import Trader, TraderConfigRequest
 from .user_stream import BinanceUserStream
 from .trader_backup import MAX_BACKUP_BYTES, TraderBackup
 
-WEB = Path(__file__).parent / "web"
+WEB = (
+    Path(sys._MEIPASS) / "lca" / "web"
+    if hasattr(sys, "_MEIPASS")
+    else Path(__file__).parent / "web"
+)
 log = logging.getLogger("lca")
 PUBLIC = (
     "watchlist_symbols",
