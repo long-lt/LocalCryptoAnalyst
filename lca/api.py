@@ -121,9 +121,10 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         except (ValueError, TypeError):
             eff = state.base
         async with httpx.AsyncClient(timeout=12, trust_env=False, transport=transport) as http:
-            market_url = TESTNET_URL if eff.execution_mode == "testnet" else MAINNET_URL
+            network = "testnet" if eff.execution_mode == "testnet" else "mainnet"
+            market_url = TESTNET_URL if network == "testnet" else MAINNET_URL
             state.binance = Binance(http, min_interval=binance_interval, base_url=market_url)
-            state.archive = CandleArchive(state.store)
+            state.archive = CandleArchive(state.store, network=network)
             state.market = Market(state.binance, state.archive)
             state.telegram = Telegram(http, state.store)
             state.llm = LLMClient(http, state.store)

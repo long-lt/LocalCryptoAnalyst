@@ -293,9 +293,10 @@ async def main():
     store = Store(base.db)
 
     async with httpx.AsyncClient(timeout=15, trust_env=False) as http:
-        market_url = TESTNET_URL if base.execution_mode == "testnet" else MAINNET_URL
+        network = "testnet" if base.execution_mode == "testnet" else "mainnet"
+        market_url = TESTNET_URL if network == "testnet" else MAINNET_URL
         client = Binance(http, base_url=market_url)
-        market = Market(client, CandleArchive(store))
+        market = Market(client, CandleArchive(store, network=network))
         telegram = Telegram(http, store)
         pipeline = Pipeline(market, store, agent_council=AgentCouncil(LLMClient(http, store)))
         broker = build_broker(http, client, base)

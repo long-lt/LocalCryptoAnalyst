@@ -59,11 +59,22 @@ class _HistoricalSeries:
                     "SELECT source, at, value FROM futures_history WHERE symbol=?", (symbol,)
                 ):
                     points[source][at] = value
+                tables = {
+                    row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
                 for tf in TIMEFRAMES:
                     if not (data_dir / f"{symbol}-{tf}.json.gz").exists():
-                        self.raw[tf] = [json.loads(raw) for (raw,) in db.execute(
-                            "SELECT raw FROM contract_candles WHERE symbol=? AND interval=? ORDER BY opened",
-                            (symbol, tf))]
+                        if "contract_candles_v2" in tables:
+                            query = (
+                                "SELECT raw FROM contract_candles_v2 "
+                                "WHERE network='mainnet' AND symbol=? AND interval=? ORDER BY opened"
+                            )
+                        else:
+                            query = (
+                                "SELECT raw FROM contract_candles "
+                                "WHERE symbol=? AND interval=? ORDER BY opened"
+                            )
+                        self.raw[tf] = [json.loads(raw) for (raw,) in db.execute(query, (symbol, tf))]
                         if not self.raw[tf]:
                             raise ValueError(f"Missing archived candles for {symbol} {tf}")
         for tf in TIMEFRAMES:

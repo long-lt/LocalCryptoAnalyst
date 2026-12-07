@@ -276,14 +276,17 @@ def test_monitor_cli_uses_testnet_market_url_in_testnet_mode(tmp_path, monkeypat
     from lca import monitor
     from lca.binance import TESTNET_URL
 
-    captured = {}
+    captured = {"binance_urls": []}
 
     class DummyBinance:
         def __init__(self, http, base_url=None, **kwargs):
-            captured["base_url"] = base_url
+            self.base_url = base_url
+            captured["binance_urls"].append(base_url)
 
-    async def fake_run_automation(*args, **kwargs):
+    async def fake_run_automation(fixed, store, market, *args, **kwargs):
         captured["ran"] = True
+        captured["market_client_url"] = market.client.base_url
+        captured["archive_network"] = market.archive.network
 
     monkeypatch.setattr(sys, "argv", ["lca.monitor", "--once"])
     monkeypatch.setattr(monitor.Settings, "load", classmethod(lambda cls: Settings(db=tmp_path / "m.db", execution_mode="testnet")))
@@ -292,4 +295,44 @@ def test_monitor_cli_uses_testnet_market_url_in_testnet_mode(tmp_path, monkeypat
 
     asyncio.run(monitor.main())
     assert captured["ran"] is True
-    assert captured["base_url"] == TESTNET_URL
+    assert captured["market_client_url"] == TESTNET_URL
+    assert captured["archive_network"] == "testnet"
+    assert captured["binance_urls"][0] == TESTNET_URL
+
+
+def test_candle_archive_partitions_networks_and_ignores_legacy_table(tmp_path):
+    import json
+    from lca.archive import CandleArchive
+    from lca.binance import INTERVALS
+
+    store = Store(tmp_path / "archive.db")
+    step = INTERVALS["15m"]
+    opened = 1_700_000_000_000 // step * step
+    as_of = opened + step * 2
+    legacy_row = [opened, "100", "105", "99", "102", "10", opened + step - 1, "0", 0, "5"]
+    mainnet_row = [opened, "200", "205", "199", "202", "10", opened + step - 1, "0", 0, "5"]
+    testnet_row = [opened, "300", "305", "299", "302", "10", opened + step - 1, "0", 0, "5"]
+
+    # Seed unpartitioned legacy contract_candles table
+    with store.connection() as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS contract_candles(
+            symbol TEXT NOT NULL, interval TEXT NOT NULL, opened INTEGER NOT NULL,
+            raw TEXT NOT NULL, PRIMARY KEY(symbol, interval, opened)) WITHOUT ROWID""")
+        db.execute(
+            "INSERT INTO contract_candles VALUES(?,?,?,?)",
+            ("BTCUSDT", "15m", opened, json.dumps(legacy_row)),
+        )
+
+    main_arch = CandleArchive(store, network="mainnet")
+    test_arch = CandleArchive(store, network="testnet")
+    # Legacy unpartitioned cache must not leak into either network
+    assert main_arch.read("BTCUSDT", "15m", opened, opened) == []
+    assert test_arch.read("BTCUSDT", "15m", opened, opened) == []
+
+    main_arch.save("BTCUSDT", "15m", [mainnet_row], as_of)
+    assert main_arch.read("BTCUSDT", "15m", opened, opened) == [mainnet_row]
+    assert test_arch.read("BTCUSDT", "15m", opened, opened) == []
+
+    test_arch.save("BTCUSDT", "15m", [testnet_row], as_of)
+    assert main_arch.read("BTCUSDT", "15m", opened, opened) == [mainnet_row]
+    assert test_arch.read("BTCUSDT", "15m", opened, opened) == [testnet_row]
