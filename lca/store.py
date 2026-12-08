@@ -614,13 +614,14 @@ class Store:
         self, initial_capital, cash, risk_pct, leverage, fee_bps, auto_trade,
         *, risk_profile="balanced", max_risk_pct=1.5, max_leverage=3.0,
     ):
+        self.trader_account()
         now = time.time_ns() // 1_000_000
         with self.connection() as db:
             db.execute("""
-                INSERT OR REPLACE INTO trader_account
-                (id, initial_capital, cash, risk_pct, leverage, fee_bps, auto_trade, updated_at,
-                 risk_profile, max_risk_pct, max_leverage)
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                UPDATE trader_account
+                SET initial_capital=?, cash=?, risk_pct=?, leverage=?, fee_bps=?, auto_trade=?,
+                    updated_at=?, risk_profile=?, max_risk_pct=?, max_leverage=?
+                WHERE id=1
             """, (float(initial_capital), float(cash), float(risk_pct), float(leverage),
                   float(fee_bps), int(bool(auto_trade)), now,
                   str(risk_profile), float(max_risk_pct), float(max_leverage)))

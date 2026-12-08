@@ -21,7 +21,7 @@ from .agents import AgentCouncil, LLMClient
 from .archive import CandleArchive
 from .backtest import Backtester, BacktestSpec
 from .binance import Binance, DataError, INTERVALS, MAINNET_URL, TESTNET_URL, VENUE, analysis_symbol
-from .config import Settings
+from .config import LOCAL_HOSTS, Settings
 from .decision import plans
 from .live import LIVE_BASE_URL, LiveQuotes, TESTNET_LIVE_BASE_URL
 from .market import Market, TIMEFRAMES
@@ -143,7 +143,11 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             ws_base = TESTNET_LIVE_BASE_URL if eff.execution_mode == "testnet" else LIVE_BASE_URL
             state.live = LiveQuotes(symbols=(*eff.watchlist(), *open_syms), binance=state.binance, base_url=ws_base)
             state.broker = build_broker(http, state.binance, eff)
-            state.trader = Trader(state.binance, state.store, state.telegram, live_quotes=state.live, broker=state.broker, archive=state.archive)
+            state.trader = Trader(
+                state.binance, state.store, state.telegram,
+                live_quotes=state.live, broker=state.broker, archive=state.archive,
+                require_initial_reconcile=(transport is None),
+            )
             live_task = asyncio.create_task(state.live.run()) if transport is None else None
             user_stream_task = None
             if transport is None and state.broker.mode != "paper":
@@ -323,11 +327,12 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 "server_time": remote,
                 "clock_offset_ms": remote - time.time_ns() // 1_000_000,
             }
-        except (DataError, ValueError, KeyError, TypeError) as exc:
+        except (DataError, ValueError, KeyError, TypeError):
+            log.warning("Binance connectivity check failed", exc_info=True)
             binance = {
                 "status": "unavailable",
                 "base_url": state.binance.base_url,
-                "detail": str(exc) if isinstance(exc, DataError) else "Timestamp Binance không hợp lệ",
+                "detail": "Binance Futures API tạm thời không khả dụng",
             }
         live_snap = state.live.snapshot()
         live_health = live_snap.get("health") or {}
@@ -700,8 +705,11 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         except ValidationError as exc:
             raise HTTPException(422, "Tệp sao lưu Trader không hợp lệ hoặc sai phiên bản") from exc
         if not preview:
-            state.store.restore_trader(backup)
-            state.trader.invalidate_cache()
+            if getattr(state.trader.broker, "mode", "paper") != "paper":
+                raise HTTPException(409, "Chỉ cho phép khôi phục sao lưu Trader ở chế độ Paper")
+            async with state.trader._exec_lock:
+                state.store.restore_trader(backup)
+                state.trader.invalidate_cache()
         return backup.summary()
 
     def _valid_ws_origin(websocket: WebSocket) -> bool:
@@ -784,11 +792,28 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     @app.put("/api/settings")
     async def update_settings(body: SettingsRequest):
         async with settings_lock:
+            prev = settings()
             try:
-                current = Settings.model_validate({**settings().model_dump(), **body.model_dump(exclude_none=True)})
+                current = Settings.model_validate({**prev.model_dump(), **body.model_dump(exclude_none=True)})
             except ValidationError as exc:
                 detail = [{k: v for k, v in error.items() if k in {"loc", "msg", "type"}} for error in exc.errors()]
                 raise HTTPException(422, detail) from exc
+            # URL checks apply only to a URL changed through the API; values from .env or already saved
+            # stay usable. Both are already parseable by the Settings validators.
+            for field, allowed, message in (
+                ("ollama_url", LOCAL_HOSTS, "OLLAMA_URL qua API chỉ cho phép localhost / 127.0.0.1"),
+                ("openai_base_url", {"api.openai.com"} | LOCAL_HOSTS,
+                 "OPENAI_BASE_URL qua API chỉ cho phép api.openai.com hoặc localhost"),
+            ):
+                if getattr(current, field) == getattr(prev, field):
+                    continue
+                url = urlsplit(getattr(current, field))
+                if url.hostname not in allowed:
+                    raise HTTPException(422, message)
+                try:
+                    url.port  # urlsplit only validates the port when it is read.
+                except ValueError as exc:
+                    raise HTTPException(422, f"{field.upper()} có port không hợp lệ") from exc
             state.store.save_settings(current.model_dump(include=set(PUBLIC)))
             open_syms = [p["symbol"] for p in state.store.list_positions(status="OPEN")]
             state.live.set_symbols((*current.watchlist(), *open_syms))

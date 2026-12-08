@@ -228,6 +228,16 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                 await asyncio.sleep(5)
 
         status["state"] = "running"
+        skip_first_reconcile = False
+        if not once and getattr(getattr(trader, "broker", None), "mode", "paper") != "paper":
+            eff_boot = _load_effective_settings(settings, store)
+            try:
+                await trader.reconcile_exchange(settings=eff_boot)
+                status.pop("exchange_sync_error", None)
+                skip_first_reconcile = True
+            except Exception as exc:
+                status["exchange_sync_error"] = type(exc).__name__
+                log.exception("Initial exchange reconciliation failed")
         watcher = None if once else asyncio.create_task(
             watch_entries(trader, store, settings, symbols, status, live_quotes=live_quotes)
         )
@@ -243,17 +253,25 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                 try:
                     if getattr(getattr(trader, "broker", None), "mode", "paper") == "paper":
                         try:
-                            await reconcile_wallet(market.client, store, time.time_ns() // 1_000_000)
+                            await reconcile_wallet(
+                                market.client,
+                                store,
+                                time.time_ns() // 1_000_000,
+                                lock=getattr(trader, "_exec_lock", None),
+                                on_updated=getattr(trader, "invalidate_cache", None),
+                            )
                             status.pop("funding_error", None)
                         except Exception as exc:
-                            status["funding_error"] = str(exc)
+                            status["funding_error"] = type(exc).__name__
                             log.exception("Funding reconciliation failed")
+                    elif skip_first_reconcile:
+                        skip_first_reconcile = False
                     else:
                         try:
                             await trader.reconcile_exchange(settings=eff)
                             status.pop("exchange_sync_error", None)
                         except Exception as exc:
-                            status["exchange_sync_error"] = str(exc)
+                            status["exchange_sync_error"] = type(exc).__name__
                             log.exception("Exchange reconciliation failed")
                     summary = await run_cycle(selected, store, market, pipeline, telegram, settings,
                                               trader=trader if once else None, progress=status)
@@ -266,7 +284,7 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                                 await market.futures_archive.collect_mark(market.client, symbol, end)
                             status.pop("mark_archive_error", None)
                         except Exception as exc:
-                            status["mark_archive_error"] = str(exc)
+                            status["mark_archive_error"] = type(exc).__name__
                             log.exception("Mark price archive sync failed")
                     status["last_cycle_finished"] = time.time_ns() // 1_000_000
                     status.pop("cycle_error", None)
@@ -324,7 +342,10 @@ async def main():
         telegram = Telegram(http, store)
         pipeline = Pipeline(market, store, agent_council=AgentCouncil(LLMClient(http, store)))
         broker = build_broker(http, client, base)
-        trader = Trader(client, store, telegram, live_quotes=LocalLiveQuotes(http), broker=broker, archive=market.archive)
+        trader = Trader(
+            client, store, telegram, live_quotes=LocalLiveQuotes(http),
+            broker=broker, archive=market.archive, require_initial_reconcile=True,
+        )
 
         await run_automation(fixed, store, market, pipeline, telegram, base, trader, {},
                              interval=args.interval, once=args.once)

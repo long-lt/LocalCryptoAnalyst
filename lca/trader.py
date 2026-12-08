@@ -52,7 +52,10 @@ def decide_sizing(payload: dict, decision: dict, account: dict | None = None) ->
 
 
 class Trader:
-    def __init__(self, binance, store, telegram=None, *, live_quotes, broker=None, archive=None):
+    def __init__(
+        self, binance, store, telegram=None, *, live_quotes, broker=None, archive=None,
+        require_initial_reconcile: bool = False,
+    ):
         self.binance = binance
         self.store = store
         self.telegram = telegram
@@ -63,7 +66,9 @@ class Trader:
         self._exit_checks = {}
         self._exchange_checks = {}
         self._reported_errors = {}
-        self._exchange_entries_blocked = False
+        self._exchange_entries_blocked = bool(
+            require_initial_reconcile and getattr(self.broker, "mode", "paper") != "paper"
+        )
         self._exchange_stream_required = False
         self._exchange_stream_connected = True
         self._exchange_reconcile_requested = asyncio.Event()
