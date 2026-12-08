@@ -776,12 +776,34 @@ class BinanceFuturesBroker:
             "limit": 1000,
         }
         raw_ts = order.get("updateTime") or order.get("time")
+        has_time_window = False
         if isinstance(raw_ts, int) and not isinstance(raw_ts, bool) and raw_ts > 0:
-            # Keep startTime/endTime within Binance's 7-day window without fromId.
+            # Keep startTime/endTime within Binance's 7-day window without fromId,
+            # and never push endTime past current exchange time (avoids HTTP 400 -4165).
             half_window_ms = 3 * 86_400_000
-            trade_params["startTime"] = max(0, raw_ts - half_window_ms)
-            trade_params["endTime"] = raw_ts + half_window_ms
-        trades = await self.binance.signed("GET", "/fapi/v1/userTrades", **trade_params)
+            end_ms = raw_ts + half_window_ms
+            if hasattr(self.binance, "clock"):
+                try:
+                    now_ms = int(await self.binance.clock())
+                    if now_ms >= raw_ts:
+                        end_ms = min(end_ms, now_ms)
+                except Exception:
+                    pass
+            start_ms = max(0, min(raw_ts - half_window_ms, end_ms - 60_000))
+            if end_ms > start_ms:
+                trade_params["startTime"] = start_ms
+                trade_params["endTime"] = end_ms
+                has_time_window = True
+        try:
+            trades = await self.binance.signed("GET", "/fapi/v1/userTrades", **trade_params)
+        except DataError as exc:
+            if has_time_window and "-4165" in str(exc):
+                trades = await self.binance.signed(
+                    "GET", "/fapi/v1/userTrades",
+                    symbol=symbol, orderId=int(order_id), limit=1000,
+                )
+            else:
+                raise
         rows = [
             row for row in (trades if isinstance(trades, list) else [])
             if isinstance(row, dict)
