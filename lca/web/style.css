@@ -574,7 +574,8 @@ article {
   filter: none;
 }
 
-.tabs button[aria-pressed="true"] {
+.tabs button[aria-pressed="true"],
+.tabs button[aria-selected="true"] {
   background: var(--panel);
   color: var(--accent);
   border-color: var(--accent-line);

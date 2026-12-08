@@ -648,3 +648,93 @@ def test_dismiss_cookie_banner_prefers_reject_and_handles_missing():
 
     empty_page = FakePage({})
     assert asyncio.run(_dismiss_cookie_banner(empty_page)) is False
+
+
+def test_review_hardening_gate_url_firefox_auto_cancel_and_lock_release(tmp_path, monkeypatch):
+    import asyncio
+    from lca.chatgpt_auto import ChatGPTAutoRunner
+    from lca.chatgpt_web import browser_status_summary
+
+    # 1. URL substring spoofing must not trigger Cloudflare host match
+    assert detect_human_gate("https://chatgpt.com/?ref=challenges.cloudflare.com", "Ask anything") is None
+    assert detect_human_gate("https://challenges.cloudflare.com/turnstile", "") is not None
+
+    # 2. Firefox-only environment must not report auto_supported=True
+    firefox_only = [{"id": "firefox", "name": "Firefox", "binary": "/usr/bin/firefox", "args_prefix": ["--private-window"]}]
+    summary = browser_status_summary(browsers=firefox_only, browser_id="auto")
+    assert summary["status"] == "ok"
+    assert summary["auto_supported"] is False
+    assert summary["chromium_browsers"] == []
+
+    # 3. CancelledError during prepare_signal must release runner lock
+    class CancellingBridge:
+        async def prepare_signal(self, *args, **kwargs):
+            raise asyncio.CancelledError()
+
+    runner = ChatGPTAutoRunner(driver_fn=lambda **kw: asyncio.sleep(0))
+
+    async def _run_cancel_prepare():
+        with pytest.raises(asyncio.CancelledError):
+            await runner.start_signal_job(
+                symbol="BTCUSDT",
+                browser_id="auto",
+                notify=False,
+                settings=Settings(db=tmp_path / "cancel_prep.db"),
+                market=None,
+                store=None,
+                bridge=CancellingBridge(),
+            )
+        assert not runner._lock.locked()
+
+    asyncio.run(_run_cancel_prepare())
+
+    # 4. Human gate timeout releases browser lock and fails job cleanly
+    async def _gate_driver(**kwargs):
+        await kwargs["wait_for_human_resume"]("Cần xác minh")
+        return "unreachable"
+
+    runner_timeout = ChatGPTAutoRunner(driver_fn=_gate_driver, human_gate_timeout_seconds=0.05)
+
+    async def _run_gate_timeout():
+        job = await runner_timeout.start_qa_job(
+            symbol="BTCUSDT",
+            question="Test?",
+            prompt="Prompt",
+            prep={"symbol": "BTCUSDT", "question": "Test?", "prompt": "Prompt", "char_count": 6, "context_summary": "test"},
+            browser_id="auto",
+            store=None,
+        )
+        await asyncio.sleep(0.15)
+        snap = runner_timeout.get_job(job["id"])
+        assert snap["status"] == "failed"
+        assert "Quá hạn chờ xác minh" in snap["message"]
+        assert not runner_timeout._lock.locked()
+
+    asyncio.run(_run_gate_timeout())
+
+    # 5. Cancelling an already-completed job must preserve completed status
+    from lca.store import Store
+
+    store = Store(tmp_path / "completed_cancel.db")
+
+    async def _fast_qa_driver(**kwargs):
+        return "Done answer"
+
+    runner_done = ChatGPTAutoRunner(driver_fn=_fast_qa_driver)
+
+    async def _run_cancel_completed():
+        job = await runner_done.start_qa_job(
+            symbol="BTCUSDT",
+            question="Test?",
+            prompt="Prompt",
+            prep={"symbol": "BTCUSDT", "question": "Test?", "prompt": "Prompt", "char_count": 6, "context_summary": "test"},
+            browser_id="auto",
+            store=store,
+        )
+        await asyncio.sleep(0.05)
+        done_snap = runner_done.get_job(job["id"])
+        assert done_snap["status"] == "completed"
+        after_cancel = await runner_done.cancel_job(job["id"])
+        assert after_cancel["status"] == "completed"
+
+    asyncio.run(_run_cancel_completed())

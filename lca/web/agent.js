@@ -10,10 +10,16 @@ const agentBridgeState = {
   qaSymbol: "BTCUSDT",
   qaQuestion: "",
   qaPrompt: "",
+  qaPrepared: null,
+  qaAutoSaved: false,
   chatgptUrl: "https://chatgpt.com/",
+  playwrightAvailable: false,
   autoSupported: false,
+  chromiumBrowsers: new Set(),
   isDefaultAiProvider: false,
   autoJobId: "",
+  autoJobActive: false,
+  autoPollFailures: 0,
   autoTimer: null,
 };
 
@@ -37,22 +43,40 @@ async function copyPromptToBrowserClipboard(text) {
   return false;
 }
 
-function setAgentMode(mode) {
+function setAgentMode(mode, {focus = false} = {}) {
   agentBridgeState.mode = mode === "qa" ? "qa" : "signal";
   const isSignal = agentBridgeState.mode === "signal";
   const tabSig = $("agent-tab-signal");
   const tabQa = $("agent-tab-qa");
-  if (tabSig) tabSig.setAttribute("aria-pressed", String(isSignal));
-  if (tabQa) tabQa.setAttribute("aria-pressed", String(!isSignal));
+  if (tabSig) {
+    tabSig.setAttribute("aria-selected", String(isSignal));
+    tabSig.tabIndex = isSignal ? 0 : -1;
+  }
+  if (tabQa) {
+    tabQa.setAttribute("aria-selected", String(!isSignal));
+    tabQa.tabIndex = isSignal ? -1 : 0;
+  }
   if ($("agent-panel-signal")) $("agent-panel-signal").hidden = !isSignal;
   if ($("agent-panel-qa")) $("agent-panel-qa").hidden = isSignal;
+  if (focus) {
+    (isSignal ? tabSig : tabQa)?.focus();
+  }
+}
+
+function isSelectedBrowserAutoSupported() {
+  const selected = ($("agent-browser-select")?.value || "auto").trim().toLowerCase();
+  if (!agentBridgeState.playwrightAvailable) return false;
+  if (selected === "auto") return agentBridgeState.autoSupported;
+  return agentBridgeState.chromiumBrowsers.has(selected);
 }
 
 function renderBrowserStatus(info) {
   const badge = $("agent-browser-badge");
   const sel = $("agent-browser-select");
   if (info?.url) agentBridgeState.chatgptUrl = info.url;
+  agentBridgeState.playwrightAvailable = Boolean(info?.playwright_available);
   agentBridgeState.autoSupported = Boolean(info?.auto_supported);
+  agentBridgeState.chromiumBrowsers = new Set(Array.isArray(info?.chromium_browsers) ? info.chromium_browsers : []);
   const browsers = Array.isArray(info?.browsers) ? info.browsers : [];
   if (sel) {
     const prev = sel.value;
@@ -69,13 +93,12 @@ function renderBrowserStatus(info) {
   if (badge) {
     const ok = info?.status === "ok" && browsers.length > 0;
     badge.className = `badge ${ok ? "done" : "blocked"}`;
-    const autoTxt = agentBridgeState.autoSupported ? " · Auto Playwright sẵn sàng" : "";
+    const autoTxt = isSelectedBrowserAutoSupported() ? " · Auto Playwright sẵn sàng" : "";
     badge.textContent = ok
       ? `Sẵn sàng (${browsers.map((b) => b.name).join(", ")})${autoTxt}`
       : "Chưa tìm thấy trình duyệt ẩn danh";
   }
-  if ($("agent-signal-auto-btn")) $("agent-signal-auto-btn").disabled = !agentBridgeState.autoSupported;
-  if ($("agent-qa-auto-btn")) $("agent-qa-auto-btn").disabled = !agentBridgeState.autoSupported;
+  setAutoButtonsDisabled(agentBridgeState.autoJobActive);
 }
 
 async function openChatGPTIncognito(copyText = "") {
@@ -104,18 +127,24 @@ function applySignalPrepToUI(prep) {
   renderSignalPrepareSummary(prep);
 }
 
-function applyQaPrepToUI(prep) {
+function applyQaPrepToUI(prep, {autoSaved = false} = {}) {
   if (!prep) return;
   agentBridgeState.qaSymbol = prep.symbol || "BTCUSDT";
   agentBridgeState.qaQuestion = prep.question || "";
   agentBridgeState.qaPrompt = prep.prompt || "";
+  agentBridgeState.qaPrepared = {
+    symbol: agentBridgeState.qaSymbol,
+    question: agentBridgeState.qaQuestion,
+    prompt: agentBridgeState.qaPrompt,
+  };
+  agentBridgeState.qaAutoSaved = Boolean(autoSaved);
   if ($("agent-qa-prompt")) $("agent-qa-prompt").value = prep.prompt || "";
   if ($("agent-qa-char-count")) {
     $("agent-qa-char-count").textContent = `${num(prep.char_count)} ký tự · ${prep.context_summary}`;
   }
   if ($("agent-qa-open-btn")) $("agent-qa-open-btn").disabled = !prep.prompt;
   if ($("agent-qa-copy-btn")) $("agent-qa-copy-btn").disabled = !prep.prompt;
-  if ($("agent-qa-save-btn")) $("agent-qa-save-btn").disabled = !prep.prompt;
+  if ($("agent-qa-save-btn")) $("agent-qa-save-btn").disabled = !prep.prompt || agentBridgeState.qaAutoSaved;
 }
 
 function renderSignalPrepareSummary(prep) {
@@ -212,8 +241,9 @@ function stopAutoPolling() {
 }
 
 function setAutoButtonsDisabled(busy) {
-  if ($("agent-signal-auto-btn")) $("agent-signal-auto-btn").disabled = busy || !agentBridgeState.autoSupported;
-  if ($("agent-qa-auto-btn")) $("agent-qa-auto-btn").disabled = busy || !agentBridgeState.autoSupported;
+  const canAuto = isSelectedBrowserAutoSupported();
+  if ($("agent-signal-auto-btn")) $("agent-signal-auto-btn").disabled = busy || !canAuto;
+  if ($("agent-qa-auto-btn")) $("agent-qa-auto-btn").disabled = busy || !canAuto;
 }
 
 function renderAutoJob(job) {
@@ -286,7 +316,9 @@ async function handleAutoJobDone(job) {
       $("agent-qa-answer").value = job.raw_response;
     }
     if (job.status === "completed") {
-      status("agent-qa-save-status", "Đã nhận câu trả lời từ ChatGPT Web Ẩn danh và lưu vào Nhật ký AI Agent.");
+      agentBridgeState.qaAutoSaved = true;
+      if ($("agent-qa-save-btn")) $("agent-qa-save-btn").disabled = true;
+      status("agent-qa-save-status", "Đã nhận câu trả lời từ ChatGPT Web Ẩn danh và lưu tự động vào Nhật ký AI Agent.");
       status("agent-qa-status", "Hoàn tất hỏi đáp tự động.");
       await loadAgentQaHistory();
     } else if (job.status === "failed") {
@@ -295,22 +327,56 @@ async function handleAutoJobDone(job) {
   }
 }
 
+const MAX_AUTO_POLL_RETRIES = 5;
+
 async function pollAutoJob(jobId) {
   stopAutoPolling();
-  if (!jobId) return;
+  if (!jobId || agentBridgeState.autoJobId !== jobId) return;
   try {
     const job = await api("chatgpt-web/auto/" + encodeURIComponent(jobId));
     if (agentBridgeState.autoJobId !== jobId) return;
+    agentBridgeState.autoPollFailures = 0;
     renderAutoJob(job);
     if (AUTO_TERMINAL_STATES.has(job.status)) {
+      agentBridgeState.autoJobActive = false;
       await handleAutoJobDone(job);
       return;
     }
     agentBridgeState.autoTimer = setTimeout(() => pollAutoJob(jobId), 1000);
   } catch (err) {
+    if (agentBridgeState.autoJobId !== jobId) return;
     stopAutoPolling();
-    setAutoButtonsDisabled(false);
-    status("agent-browser-status", err.message, true);
+    const isMissing = /404|Không tìm thấy/i.test(String(err?.message || ""));
+    if (isMissing) {
+      agentBridgeState.autoJobActive = false;
+      agentBridgeState.autoJobId = "";
+      setAutoButtonsDisabled(false);
+      status("agent-browser-status", err.message, true);
+      return;
+    }
+    agentBridgeState.autoPollFailures += 1;
+    if (agentBridgeState.autoPollFailures <= MAX_AUTO_POLL_RETRIES) {
+      const delayMs = Math.min(5000, 1000 * agentBridgeState.autoPollFailures);
+      status(
+        "agent-browser-status",
+        `Tạm mất kết nối khi theo dõi phiên tự động (${agentBridgeState.autoPollFailures}/${MAX_AUTO_POLL_RETRIES}) — đang thử nối lại…`,
+        true,
+      );
+      agentBridgeState.autoTimer = setTimeout(() => pollAutoJob(jobId), delayMs);
+      return;
+    }
+    setAutoButtonsDisabled(true);
+    status(
+      "agent-browser-status",
+      `Mất kết nối tạm thời khi theo dõi phiên tự động: ${err.message}. Bấm "Thử lại" để tiếp tục theo dõi phiên đang chạy.`,
+      true,
+      () => {
+        if (agentBridgeState.autoJobId === jobId) {
+          agentBridgeState.autoPollFailures = 0;
+          pollAutoJob(jobId);
+        }
+      },
+    );
   }
 }
 
@@ -328,11 +394,14 @@ async function startAutoSignal() {
   try {
     const job = await api("chatgpt-web/auto/signal", "POST", {symbol: sym, browser, notify});
     agentBridgeState.autoJobId = job.id;
+    agentBridgeState.autoJobActive = true;
+    agentBridgeState.autoPollFailures = 0;
     if (job.prep) applySignalPrepToUI(job.prep);
     renderAutoJob(job);
     status("agent-signal-status", "Đã khởi chạy trình duyệt ẩn danh tự động. Nếu ChatGPT hỏi xác minh, hãy xác minh trên cửa sổ vừa mở rồi bấm Tiếp tục.");
     pollAutoJob(job.id);
   } catch (err) {
+    agentBridgeState.autoJobActive = false;
     setAutoButtonsDisabled(false);
     status("agent-signal-status", err.message, true);
   }
@@ -361,11 +430,14 @@ async function startAutoQa() {
       browser,
     });
     agentBridgeState.autoJobId = job.id;
-    if (job.prep) applyQaPrepToUI(job.prep);
+    agentBridgeState.autoJobActive = true;
+    agentBridgeState.autoPollFailures = 0;
+    if (job.prep) applyQaPrepToUI(job.prep, {autoSaved: true});
     renderAutoJob(job);
     status("agent-qa-status", "Đã khởi chạy trình duyệt ẩn danh tự động.");
     pollAutoJob(job.id);
   } catch (err) {
+    agentBridgeState.autoJobActive = false;
     setAutoButtonsDisabled(false);
     status("agent-qa-status", err.message, true);
   }
@@ -394,6 +466,7 @@ async function cancelAutoJob() {
   try {
     const job = await api(`chatgpt-web/auto/${encodeURIComponent(jobId)}/cancel`, "POST");
     stopAutoPolling();
+    agentBridgeState.autoJobActive = false;
     setAutoButtonsDisabled(false);
     renderAutoJob(job);
   } catch (err) {
@@ -501,8 +574,14 @@ async function prepareAgentQa(event) {
 
 async function saveAgentQa(event) {
   if (event) event.preventDefault();
-  const sym = ($("agent-qa-symbol")?.value || agentBridgeState.qaSymbol || "BTCUSDT").trim().toUpperCase();
-  const question = ($("agent-qa-question")?.value || agentBridgeState.qaQuestion || "").trim();
+  if (agentBridgeState.qaAutoSaved) {
+    status("agent-qa-save-status", "Câu trả lời tự động này đã được lưu vào Nhật ký AI Agent.", false);
+    return;
+  }
+  const prep = agentBridgeState.qaPrepared;
+  const sym = (prep?.symbol || $("agent-qa-symbol")?.value || agentBridgeState.qaSymbol || "BTCUSDT").trim().toUpperCase();
+  const question = (prep?.question || $("agent-qa-question")?.value || agentBridgeState.qaQuestion || "").trim();
+  const prompt = prep?.prompt || agentBridgeState.qaPrompt || $("agent-qa-prompt")?.value || "";
   const answer = ($("agent-qa-answer")?.value || "").trim();
   if (!question || !answer) {
     status("agent-qa-save-status", "Cần có cả câu hỏi và câu trả lời từ ChatGPT để lưu nhật ký.", true);
@@ -515,7 +594,7 @@ async function saveAgentQa(event) {
     await api("chatgpt-web/qa/save", "POST", {
       symbol: sym,
       question,
-      prompt: agentBridgeState.qaPrompt || $("agent-qa-prompt")?.value || "",
+      prompt,
       answer,
     });
     $("agent-qa-answer").value = "";
@@ -524,7 +603,7 @@ async function saveAgentQa(event) {
   } catch (err) {
     status("agent-qa-save-status", err.message, true);
   } finally {
-    if (btn) btn.disabled = false;
+    if (btn) btn.disabled = agentBridgeState.qaAutoSaved;
   }
 }
 
@@ -639,10 +718,32 @@ async function loadAgentBridge() {
     status("agent-browser-status", err.message, true);
   }
   await loadAgentQaHistory();
+  if (agentBridgeState.autoJobId && agentBridgeState.autoJobActive && !agentBridgeState.autoTimer) {
+    agentBridgeState.autoPollFailures = 0;
+    pollAutoJob(agentBridgeState.autoJobId);
+  }
 }
 
 $("agent-tab-signal")?.addEventListener("click", () => setAgentMode("signal"));
 $("agent-tab-qa")?.addEventListener("click", () => setAgentMode("qa"));
+for (const tabId of ["agent-tab-signal", "agent-tab-qa"]) {
+  $(tabId)?.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      setAgentMode(agentBridgeState.mode === "signal" ? "qa" : "signal", {focus: true});
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      setAgentMode("signal", {focus: true});
+    } else if (event.key === "End") {
+      event.preventDefault();
+      setAgentMode("qa", {focus: true});
+    }
+  });
+}
+
+$("agent-browser-select")?.addEventListener("change", () => {
+  setAutoButtonsDisabled(agentBridgeState.autoJobActive);
+});
 
 $("agent-quick-open")?.addEventListener("click", async () => {
   status("agent-browser-status", "Đang mở ChatGPT ở cửa sổ ẩn danh…");
@@ -667,10 +768,16 @@ $("agent-set-default-btn")?.addEventListener("click", async () => {
     });
     syncDefaultAiButton(updated.ai_provider);
     if (typeof connection === "function") connection();
+    const scopeLabels = {
+      eligible: "chỉ khi đạt lọc Deterministic",
+      candidates: "các mã có kịch bản đạt R/R sau lọc Regime & phong cách",
+      all: "toàn bộ danh sách theo dõi",
+    };
+    const scopeTxt = scopeLabels[updated.ai_periodic_scope] || updated.ai_periodic_scope || "theo phạm vi đã lưu";
     status(
       "agent-browser-status",
       updated.ai_provider === "chatgpt_web"
-        ? "Đã bật! Mọi lần Chạy phân tích và Vòng quét tự động sẽ sử dụng ChatGPT Web Ẩn danh."
+        ? `Đã chọn ChatGPT Web Ẩn danh làm AI provider mặc định. Vòng quét tự động sẽ gọi AI theo phạm vi đã lưu (${scopeTxt}).`
         : "Đã chuyển AI Agent mặc định về chế độ tắt (Deterministic Core).",
     );
     await loadAgentBridge();

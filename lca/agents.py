@@ -1,6 +1,7 @@
 """Multi-provider AI Agent Council (Analyst Selector + Critic Reviewer) with deterministic hard gates."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import json
 import re
@@ -315,17 +316,21 @@ class LLMClient:
         if provider == "chatgpt_web":
             from .chatgpt_web import browser_status_summary
 
-            info = browser_status_summary()
-            ok = info.get("status") == "ok" and bool(info.get("auto_supported"))
+            browser_id = getattr(settings, "chatgpt_web_browser", "auto")
+            info = browser_status_summary(browser_id=browser_id)
+            ok = bool(info.get("auto_supported"))
             return {
                 "provider": "chatgpt_web",
                 "status": "ok" if ok else "unavailable",
                 "model": model_label,
                 "base_url": info.get("url"),
                 "detail": (
-                    info.get("detail")
+                    info.get("auto_detail") or info.get("detail")
                     if ok
-                    else "Cần cài Playwright và trình duyệt Chromium trên máy để chạy ChatGPT Web Ẩn danh"
+                    else (
+                        info.get("auto_detail")
+                        or "Cần cài Playwright và trình duyệt Chromium trên máy để chạy ChatGPT Web Ẩn danh"
+                    )
                 ),
             }
 
@@ -548,16 +553,20 @@ class LLMClient:
         last_err: AgentError | None = None
         parsed: ChatGPTWebCouncilOutput | None = None
 
+        call_timeout = max(float(getattr(settings, "ai_timeout", 60.0)), 90.0)
         try:
             if self.chatgpt_web_caller is not None:
                 res = self.chatgpt_web_caller(prompt, settings)
-                raw_text = await res if hasattr(res, "__await__") else str(res)
+                raw_text = await asyncio.wait_for(res, timeout=call_timeout) if hasattr(res, "__await__") else str(res)
             else:
-                raw_text = await run_chatgpt_web_oneshot(
-                    prompt=prompt,
-                    browser_id=getattr(settings, "chatgpt_web_browser", "auto"),
-                    timeout_seconds=max(float(getattr(settings, "ai_timeout", 60.0)), 90.0),
-                    on_status=on_status,
+                raw_text = await asyncio.wait_for(
+                    run_chatgpt_web_oneshot(
+                        prompt=prompt,
+                        browser_id=getattr(settings, "chatgpt_web_browser", "auto"),
+                        timeout_seconds=call_timeout,
+                        on_status=on_status,
+                    ),
+                    timeout=call_timeout,
                 )
             parsed = validate_schema_output(raw_text, ChatGPTWebCouncilOutput)
         except AgentError as exc:

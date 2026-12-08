@@ -4,7 +4,9 @@ from __future__ import annotations
 from collections import OrderedDict
 import importlib.util
 import json
+import logging
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -232,6 +234,35 @@ def playwright_available() -> bool:
     return importlib.util.find_spec("playwright") is not None
 
 
+def playwright_bundled_chromium_available() -> bool:
+    """Check whether Playwright's bundled Chromium executable directory exists locally without launching a subprocess."""
+    if not playwright_available():
+        return False
+    roots: list[Path] = []
+    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_path and env_path != "0":
+        roots.append(Path(env_path))
+    if sys.platform == "darwin":
+        roots.append(Path.home() / "Library" / "Caches" / "ms-playwright")
+    elif os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            roots.append(Path(local_app) / "ms-playwright")
+    else:
+        roots.append(Path.home() / ".cache" / "ms-playwright")
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            for entry in root.iterdir():
+                if entry.is_dir() and entry.name.startswith("chromium-"):
+                    if any(entry.rglob("chrome")) or any(entry.rglob("chrome.exe")) or any(entry.rglob("Chromium")):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
 def select_chromium_browser(browser_id: str = "auto", browsers: list[dict] | None = None) -> dict | None:
     """Pick an installed Chromium-based browser for Playwright `executable_path`."""
     detected = detect_incognito_browsers() if browsers is None else list(browsers)
@@ -248,12 +279,40 @@ def select_chromium_browser(browser_id: str = "auto", browsers: list[dict] | Non
     return chosen
 
 
-def browser_status_summary(browsers: list[dict] | None = None) -> dict:
+def browser_status_summary(browsers: list[dict] | None = None, *, browser_id: str = "auto") -> dict:
     """Return UI-safe incognito browser readiness without leaking internal filesystem paths."""
     detected = detect_incognito_browsers() if browsers is None else list(browsers)
     public_list = [{"id": b["id"], "name": b["name"]} for b in detected]
+    chromium_list = [b for b in detected if b.get("id") in CHROMIUM_BROWSER_IDS]
+    chromium_ids = [b["id"] for b in chromium_list]
     default_id = public_list[0]["id"] if public_list else None
     pw_ready = playwright_available()
+    target = (browser_id or "auto").strip().lower()
+
+    if not pw_ready:
+        auto_supported = False
+        auto_detail = "Chưa cài gói Playwright (.[chatgpt-web]) nên chỉ dùng được cầu nối thủ công"
+    elif target == "auto":
+        bundled = playwright_bundled_chromium_available() if browsers is None else False
+        auto_supported = bool(chromium_list) or bundled
+        if chromium_list:
+            auto_detail = f"Sẵn sàng chạy tự động qua {', '.join(b['name'] for b in chromium_list)}"
+        elif bundled:
+            auto_detail = "Sẵn sàng chạy tự động qua Chromium tích hợp của Playwright"
+        else:
+            auto_detail = "Cần cài trình duyệt nhân Chromium (Chrome/Brave/Edge/Chromium) hoặc chạy `playwright install chromium` cho chế độ tự động"
+    elif target not in CHROMIUM_BROWSER_IDS:
+        auto_supported = False
+        auto_detail = f"Trình duyệt '{browser_id}' chỉ hỗ trợ mở cửa sổ thủ công; chế độ tự động cần nhân Chromium"
+    else:
+        matched = next((b for b in chromium_list if b.get("id") == target), None)
+        auto_supported = matched is not None
+        auto_detail = (
+            f"Sẵn sàng chạy tự động qua {matched['name']}"
+            if matched is not None
+            else f"Trình duyệt Chromium '{browser_id}' chưa được cài đặt trên máy"
+        )
+
     if public_list:
         names = ", ".join(item["name"] for item in public_list)
         detail = f"Sẵn sàng mở cửa sổ ẩn danh ({names})"
@@ -264,8 +323,10 @@ def browser_status_summary(browsers: list[dict] | None = None) -> dict:
         "url": CHATGPT_WEB_URL,
         "default_browser": default_id,
         "browsers": public_list,
+        "chromium_browsers": chromium_ids,
         "playwright_available": pw_ready,
-        "auto_supported": pw_ready,
+        "auto_supported": auto_supported,
+        "auto_detail": auto_detail,
         "detail": detail,
     }
 
@@ -409,6 +470,7 @@ class ChatGPTWebBridge:
         self.ttl_seconds = ttl_seconds
         self.max_sessions = max_sessions
         self._sessions: OrderedDict[str, dict] = OrderedDict()
+        self._in_flight: set[str] = set()
 
     def _prune(self, now: float | None = None) -> None:
         current = time.monotonic() if now is None else now
@@ -541,10 +603,39 @@ class ChatGPTWebBridge:
         notify: bool = False,
     ) -> dict:
         self._prune()
+        if bridge_id in self._in_flight:
+            raise RuntimeError("Phiên cầu nối ChatGPT này đang được xử lý, vui lòng chờ hoàn tất")
         session_data = self._sessions.get(bridge_id)
         if session_data is None:
             raise KeyError("Phiên cầu nối ChatGPT không tồn tại hoặc đã hết hạn")
 
+        self._in_flight.add(bridge_id)
+        try:
+            return await self._apply_signal_locked(
+                bridge_id,
+                session_data,
+                raw_response,
+                market=market,
+                store=store,
+                telegram=telegram,
+                settings=settings,
+                notify=notify,
+            )
+        finally:
+            self._in_flight.discard(bridge_id)
+
+    async def _apply_signal_locked(
+        self,
+        bridge_id: str,
+        session_data: dict,
+        raw_response: str,
+        *,
+        market,
+        store,
+        telegram=None,
+        settings: Settings | None = None,
+        notify: bool = False,
+    ) -> dict:
         parsed = validate_schema_output(raw_response, ChatGPTWebCouncilOutput)
         eligible = session_data["eligible_proposals"]
         valid_ids = set(session_data["packet"]["valid_evidence_ids"])
@@ -721,9 +812,13 @@ class ChatGPTWebBridge:
             "trace": trace,
         }
         result["id"] = store.save("analysis", symbol, result)
-        store.add_log(symbol, "AI", f"ChatGPT Web Ẩn danh: {summary}", level="INFO")
+        # Consume session immediately after committing the analysis so retries or log/notify errors never duplicate it.
+        self._sessions.pop(bridge_id, None)
+        try:
+            store.add_log(symbol, "AI", f"ChatGPT Web Ẩn danh: {summary}", level="INFO")
+        except Exception:
+            logging.getLogger("lca").warning("Failed to append AI log for analysis %s", result["id"])
         if notify and telegram is not None and settings is not None:
             result["notification"] = await telegram.analysis(settings, result, dedup=False)
 
-        self._sessions.pop(bridge_id, None)
         return result

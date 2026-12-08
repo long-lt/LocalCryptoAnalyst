@@ -62,6 +62,15 @@ cp .env.example .env
 uvicorn lca.api:app --host 127.0.0.1 --port 8000
 ```
 
+> **Cài thêm Playwright cho chế độ ChatGPT Web tự động (`AI_PROVIDER=chatgpt_web`):**
+> - **Cầu nối thủ công** (tạo prompt → mở trình duyệt ẩn danh → dán kết quả) hoạt động ngay không cần Playwright (hỗ trợ Chrome, Brave, Edge, Chromium, Vivaldi, Firefox).
+> - **Chế độ tự động** (Playwright tự mở cửa sổ ẩn danh, điền prompt và đọc phản hồi) yêu cầu cài thêm extra `chatgpt-web` và có trình duyệt nhân Chromium trên máy (hoặc chạy `playwright install chromium`):
+>   ```bash
+>   pip install -e ".[test,chatgpt-web]"
+>   playwright install chromium   # chỉ cần nếu máy chưa cài Chrome/Brave/Edge/Chromium
+>   ```
+> - Lưu ý: bản đóng gói `LocalCryptoAnalyst.exe` hiện build không kèm extra `chatgpt-web`, nên dùng chế độ cầu nối thủ công hoặc các AI provider API (`ollama` / `openai` / `gemini`).
+
 Mở trình duyệt tại `http://127.0.0.1:8000/`.
 
 ---

@@ -335,7 +335,7 @@
             <label>Phạm vi gọi AI tự động
               <select id="agent-auto-scope">
                 <option value="eligible">Chỉ khi đạt lọc Deterministic</option>
-                <option value="candidates">Mọi mã có kịch bản đạt R/R</option>
+                <option value="candidates">Kịch bản đạt R/R sau lọc Regime &amp; phong cách (bỏ qua lọc Deterministic cuối)</option>
                 <option value="all">Toàn bộ danh sách theo dõi</option>
               </select>
             </label>
@@ -346,8 +346,8 @@
       </article>
 
       <div class="tabs agent-mode-tabs" role="tablist" aria-label="Chế độ AI Agent">
-        <button type="button" id="agent-tab-signal" role="tab" aria-pressed="true">Phân tích Tín hiệu (Analyst + Critic)</button>
-        <button type="button" id="agent-tab-qa" role="tab" aria-pressed="false">Trợ lý Hỏi đáp (Ngữ cảnh thật)</button>
+        <button type="button" id="agent-tab-signal" role="tab" aria-selected="true" aria-controls="agent-panel-signal" tabindex="0">Phân tích Tín hiệu (Analyst + Critic)</button>
+        <button type="button" id="agent-tab-qa" role="tab" aria-selected="false" aria-controls="agent-panel-qa" tabindex="-1">Trợ lý Hỏi đáp (Ngữ cảnh thật)</button>
       </div>
 
       <article id="agent-auto-box" class="agent-auto-box" hidden aria-live="polite">
@@ -364,7 +364,7 @@
         <p id="agent-auto-msg" class="panel-note"></p>
       </article>
 
-      <div id="agent-panel-signal">
+      <div id="agent-panel-signal" role="tabpanel" aria-labelledby="agent-tab-signal">
         <article>
           <div class="panel-header">
             <div>
@@ -418,7 +418,7 @@
         <div id="agent-signal-result"></div>
       </div>
 
-      <div id="agent-panel-qa" hidden>
+      <div id="agent-panel-qa" role="tabpanel" aria-labelledby="agent-tab-qa" hidden>
         <article>
           <h2>Trợ lý Hỏi đáp AI Agent (Ngữ cảnh thật)</h2>
           <p class="panel-note">Đóng gói dữ liệu thị trường trực tiếp, trạng thái ví/vị thế Bot Trader và Risk Guard thành câu hỏi gửi sang ChatGPT Web Ẩn danh.</p>
@@ -650,7 +650,7 @@
           <label>Phạm vi gọi AI tự động
             <select name="ai_periodic_scope">
               <option value="eligible">Chỉ khi đạt lọc Deterministic (an toàn)</option>
-              <option value="candidates">Mọi mã có kịch bản đạt R/R</option>
+              <option value="candidates">Kịch bản đạt R/R sau lọc Regime &amp; phong cách (bỏ qua lọc Deterministic cuối)</option>
               <option value="all">Toàn bộ danh sách theo dõi</option>
             </select>
           </label>

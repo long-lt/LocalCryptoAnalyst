@@ -536,7 +536,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 "status": "ok" if (current.telegram_token and current.telegram_chat_id) else "unconfigured",
             },
             "ai": ai_health,
-            "chatgpt_web": browser_status_summary(),
+            "chatgpt_web": browser_status_summary(browser_id=current.chatgpt_web_browser),
         }
 
     @app.get("/api/market/overview")
@@ -851,8 +851,9 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.get("/api/chatgpt-web/status")
     async def chatgpt_web_status():
+        current = settings()
         return {
-            **browser_status_summary(),
+            **browser_status_summary(browser_id=current.chatgpt_web_browser),
             "active_sessions": state.chatgpt_bridge.active_count(),
             "recent_qa_count": len(state.store.history("agent_qa", 20)),
         }
@@ -887,6 +888,8 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             )
         except KeyError as exc:
             raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except AgentError as exc:
             raise HTTPException(422, str(exc)) from exc
 
@@ -950,12 +953,13 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         if body.include_trader:
             t_state = await state.trader.state(max_age=0.75)
             acc = t_state.get("account") or {}
+            summary = t_state.get("summary") or {}
             open_pos = t_state.get("open_positions") or []
             trader_ctx = {
                 "execution_mode": current.execution_mode,
                 "account": {
                     "cash": acc.get("cash"),
-                    "equity": acc.get("equity"),
+                    "equity": summary.get("equity"),
                     "initial_capital": acc.get("initial_capital"),
                     "auto_trade": acc.get("auto_trade"),
                     "risk_profile": acc.get("risk_profile"),
@@ -1083,24 +1087,26 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             "model": CHATGPT_WEB_MODEL_LABEL,
             "created_at": now_ms,
         }
-        record_id = state.store.save("agent_qa", body.symbol, payload)
-        state.store.save_agent_turn(
-            f"qa-{record_id}",
+        record_id = state.store.save_agent_qa_record(
             body.symbol,
-            "chatgpt_web_qa",
-            CHATGPT_WEB_MODEL_LABEL,
-            "chatgpt_web",
-            "assistant",
-            now_ms,
-            0,
-            {
+            payload,
+            source="chatgpt_web_qa",
+            model=CHATGPT_WEB_MODEL_LABEL,
+            provider="chatgpt_web",
+            role="assistant",
+            started_at=now_ms,
+            elapsed_ms=0,
+            transcript={
                 "instructions": "ChatGPT Web Incognito Q&A",
                 "input": {"question": payload["question"]},
                 "output": {"answer": payload["answer"]},
                 "error": None,
             },
         )
-        state.store.add_log(body.symbol, "AI", f"Đã lưu hỏi đáp ChatGPT Ẩn danh ({body.symbol})", level="INFO")
+        try:
+            state.store.add_log(body.symbol, "AI", f"Đã lưu hỏi đáp ChatGPT Ẩn danh ({body.symbol})", level="INFO")
+        except Exception:
+            log.warning("Failed to append diagnostic log after saving Q&A record %s", record_id)
         return {"id": record_id, **payload}
 
     @app.get("/api/chatgpt-web/qa/history")

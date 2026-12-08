@@ -244,6 +244,51 @@ class Store:
             ))
         return record_id
 
+    def save_agent_qa_record(
+        self,
+        symbol: str,
+        payload: dict,
+        *,
+        source: str,
+        model: str,
+        provider: str,
+        role: str,
+        started_at: int,
+        elapsed_ms: int,
+        transcript: dict,
+    ) -> str:
+        """Atomically persist an agent_qa record and its agent_turn transcript in one SQLite transaction."""
+        record_id = uuid4().hex
+        now_ms = time.time_ns() // 1_000_000
+        session = f"qa-{record_id}"
+        prompt_sha = hashlib.sha256(transcript["instructions"].encode()).hexdigest()
+        with self.connection() as db:
+            db.execute(
+                "INSERT INTO records (id, kind, symbol, created_at, payload, decision) VALUES (?, ?, ?, ?, ?, ?)",
+                (record_id, "agent_qa", symbol, now_ms, _pack(payload), None),
+            )
+            db.execute(
+                """
+                INSERT INTO agent_turns(session, symbol, source, model, provider, role, started_at,
+                                        elapsed_ms, success, transcript, prompt_sha256)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session,
+                    symbol,
+                    source,
+                    model,
+                    provider,
+                    role,
+                    started_at,
+                    elapsed_ms,
+                    transcript["error"] is None,
+                    _pack(transcript),
+                    prompt_sha,
+                ),
+            )
+        return record_id
+
     def history(self, kind, limit, offset=0, symbol=""):
         sym = (symbol or "").strip().upper()
         with self.connection() as db:
