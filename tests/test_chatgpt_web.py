@@ -738,3 +738,44 @@ def test_review_hardening_gate_url_firefox_auto_cancel_and_lock_release(tmp_path
         assert after_cancel["status"] == "completed"
 
     asyncio.run(_run_cancel_completed())
+
+    # 6. Deleting an agent_qa record must also delete its qa-<id> agent_turns rows
+    hist = store.history("agent_qa", 5)
+    assert len(hist) == 1
+    qa_id = hist[0]["id"]
+    assert len(store.session_turns(f"qa-{qa_id}")) == 1
+    assert store.delete_record(qa_id, kind="agent_qa") is True
+    assert store.session_turns(f"qa-{qa_id}") == []
+
+    # 7. Driver AgentError (e.g., Chromium launch failure) must end as failed, not needs_manual_fix
+    async def _broken_driver(**kwargs):
+        raise AgentError("Chromium launch failed")
+
+    class MinimalBridge:
+        async def prepare_signal(self, symbol, *args, **kwargs):
+            return {"bridge_id": "b1", "symbol": symbol, "prompt": "p", "char_count": 1}
+
+    runner_fail = ChatGPTAutoRunner(driver_fn=_broken_driver)
+
+    async def _run_driver_agent_error():
+        job = await runner_fail.start_signal_job(
+            symbol="BTCUSDT",
+            browser_id="auto",
+            notify=False,
+            settings=Settings(db=tmp_path / "drv_err.db"),
+            market=None,
+            store=store,
+            bridge=MinimalBridge(),
+        )
+        await asyncio.sleep(0.05)
+        snap = runner_fail.get_job(job["id"])
+        assert snap["status"] == "failed"
+
+    asyncio.run(_run_driver_agent_error())
+
+    # 8. browser_status_summary exposes auto_any_supported independently of configured browser
+    edge_only = [{"id": "edge", "name": "Microsoft Edge", "binary": "/usr/bin/edge", "args_prefix": ["--inprivate"]}]
+    monkeypatch.setattr("lca.chatgpt_web.playwright_available", lambda: True)
+    st_edge = browser_status_summary(browsers=edge_only, browser_id="chrome")
+    assert st_edge["auto_supported"] is False
+    assert st_edge["auto_any_supported"] is True

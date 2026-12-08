@@ -270,7 +270,9 @@ async def _playwright_chat_driver(
                     await asyncio.sleep(1.0)
                     gate_reason = await _collect_gate_reason(page)
                     if gate_reason:
+                        pause_t0 = time.monotonic()
                         await wait_for_human_resume(gate_reason)
+                        deadline += time.monotonic() - pause_t0
                         await asyncio.sleep(1.0)
                         # Re-check whether the prompt actually got sent or needs one resubmit after gate clearance.
                         cur_reply = await extract_chatgpt_reply_from_page(page)
@@ -471,24 +473,26 @@ class ChatGPTAutoRunner:
                     job["raw_response"] = raw_reply
                     job["status"] = "verifying"
                     job["message"] = "Đã nhận phản hồi từ ChatGPT, đang kiểm chứng JSON & khóa mức giá…"
-                    result = await bridge.apply_signal(
-                        prep["bridge_id"],
-                        raw_reply,
-                        market=market,
-                        store=store,
-                        telegram=telegram,
-                        settings=settings,
-                        notify=notify,
-                    )
+                    try:
+                        result = await bridge.apply_signal(
+                            prep["bridge_id"],
+                            raw_reply,
+                            market=market,
+                            store=store,
+                            telegram=telegram,
+                            settings=settings,
+                            notify=notify,
+                        )
+                    except AgentError as exc:
+                        job["status"] = "needs_manual_fix"
+                        job["error"] = str(exc)
+                        job["message"] = f"Phản hồi ChatGPT sai định dạng JSON: {exc}"
+                        return
                     job["result"] = result
                     job["status"] = "completed"
                     job["message"] = (
                         f"Hoàn tất · Quyết định {result['decision'].get('direction', 'NO TRADE')}"
                     )
-                except AgentError as exc:
-                    job["status"] = "needs_manual_fix"
-                    job["error"] = str(exc)
-                    job["message"] = f"Phản hồi ChatGPT sai định dạng JSON: {exc}"
                 except asyncio.CancelledError:
                     job["status"] = "cancelled"
                     job["message"] = "Đã hủy phiên ChatGPT Web tự động."

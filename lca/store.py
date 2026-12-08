@@ -318,6 +318,8 @@ class Store:
     def delete_record(self, record_id: str, *, kind: str) -> bool:
         with self.connection() as db:
             cur = db.execute("DELETE FROM records WHERE id=? AND kind=?", (record_id, kind))
+            if cur.rowcount > 0 and kind == "agent_qa":
+                db.execute("DELETE FROM agent_turns WHERE session=?", (f"qa-{record_id}",))
             return cur.rowcount > 0
 
     def settings(self):

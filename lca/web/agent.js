@@ -15,10 +15,12 @@ const agentBridgeState = {
   chatgptUrl: "https://chatgpt.com/",
   playwrightAvailable: false,
   autoSupported: false,
+  autoAnySupported: false,
   chromiumBrowsers: new Set(),
   isDefaultAiProvider: false,
   autoJobId: "",
   autoJobActive: false,
+  autoPollInFlight: false,
   autoPollFailures: 0,
   autoTimer: null,
 };
@@ -66,7 +68,7 @@ function setAgentMode(mode, {focus = false} = {}) {
 function isSelectedBrowserAutoSupported() {
   const selected = ($("agent-browser-select")?.value || "auto").trim().toLowerCase();
   if (!agentBridgeState.playwrightAvailable) return false;
-  if (selected === "auto") return agentBridgeState.autoSupported;
+  if (selected === "auto") return agentBridgeState.autoAnySupported;
   return agentBridgeState.chromiumBrowsers.has(selected);
 }
 
@@ -76,6 +78,7 @@ function renderBrowserStatus(info) {
   if (info?.url) agentBridgeState.chatgptUrl = info.url;
   agentBridgeState.playwrightAvailable = Boolean(info?.playwright_available);
   agentBridgeState.autoSupported = Boolean(info?.auto_supported);
+  agentBridgeState.autoAnySupported = Boolean(info?.auto_any_supported ?? info?.auto_supported);
   agentBridgeState.chromiumBrowsers = new Set(Array.isArray(info?.chromium_browsers) ? info.chromium_browsers : []);
   const browsers = Array.isArray(info?.browsers) ? info.browsers : [];
   if (sel) {
@@ -312,17 +315,29 @@ async function handleAutoJobDone(job) {
   }
 
   if (job.mode === "qa") {
+    if (job.prep) {
+      applyQaPrepToUI(job.prep, {autoSaved: job.status === "completed" && Boolean(job.result)});
+    }
     if (job.raw_response && $("agent-qa-answer")) {
       $("agent-qa-answer").value = job.raw_response;
     }
-    if (job.status === "completed") {
+    if (job.status === "completed" && job.result) {
       agentBridgeState.qaAutoSaved = true;
       if ($("agent-qa-save-btn")) $("agent-qa-save-btn").disabled = true;
       status("agent-qa-save-status", "Đã nhận câu trả lời từ ChatGPT Web Ẩn danh và lưu tự động vào Nhật ký AI Agent.");
       status("agent-qa-status", "Hoàn tất hỏi đáp tự động.");
       await loadAgentQaHistory();
     } else if (job.status === "failed") {
+      agentBridgeState.qaAutoSaved = false;
+      if ($("agent-qa-save-btn")) $("agent-qa-save-btn").disabled = !job.raw_response;
       status("agent-qa-status", job.error || job.message || "Phiên hỏi đáp tự động thất bại", true);
+      if (job.raw_response) {
+        status(
+          "agent-qa-save-status",
+          "Đã nhận được câu trả lời nhưng lưu tự động thất bại — bạn có thể bấm \"Lưu vào Nhật ký AI Agent\" để lưu thủ công.",
+          true,
+        );
+      }
     }
   }
 }
@@ -331,10 +346,13 @@ const MAX_AUTO_POLL_RETRIES = 5;
 
 async function pollAutoJob(jobId) {
   stopAutoPolling();
-  if (!jobId || agentBridgeState.autoJobId !== jobId) return;
+  if (!jobId || agentBridgeState.autoJobId !== jobId || !agentBridgeState.autoJobActive || agentBridgeState.autoPollInFlight) {
+    return;
+  }
+  agentBridgeState.autoPollInFlight = true;
   try {
     const job = await api("chatgpt-web/auto/" + encodeURIComponent(jobId));
-    if (agentBridgeState.autoJobId !== jobId) return;
+    if (agentBridgeState.autoJobId !== jobId || !agentBridgeState.autoJobActive) return;
     agentBridgeState.autoPollFailures = 0;
     renderAutoJob(job);
     if (AUTO_TERMINAL_STATES.has(job.status)) {
@@ -344,7 +362,7 @@ async function pollAutoJob(jobId) {
     }
     agentBridgeState.autoTimer = setTimeout(() => pollAutoJob(jobId), 1000);
   } catch (err) {
-    if (agentBridgeState.autoJobId !== jobId) return;
+    if (agentBridgeState.autoJobId !== jobId || !agentBridgeState.autoJobActive) return;
     stopAutoPolling();
     const isMissing = /404|Không tìm thấy/i.test(String(err?.message || ""));
     if (isMissing) {
@@ -371,12 +389,14 @@ async function pollAutoJob(jobId) {
       `Mất kết nối tạm thời khi theo dõi phiên tự động: ${err.message}. Bấm "Thử lại" để tiếp tục theo dõi phiên đang chạy.`,
       true,
       () => {
-        if (agentBridgeState.autoJobId === jobId) {
+        if (agentBridgeState.autoJobId === jobId && agentBridgeState.autoJobActive) {
           agentBridgeState.autoPollFailures = 0;
           pollAutoJob(jobId);
         }
       },
     );
+  } finally {
+    agentBridgeState.autoPollInFlight = false;
   }
 }
 
@@ -432,7 +452,8 @@ async function startAutoQa() {
     agentBridgeState.autoJobId = job.id;
     agentBridgeState.autoJobActive = true;
     agentBridgeState.autoPollFailures = 0;
-    if (job.prep) applyQaPrepToUI(job.prep, {autoSaved: true});
+    if (job.prep) applyQaPrepToUI(job.prep, {autoSaved: false});
+    if ($("agent-qa-save-btn")) $("agent-qa-save-btn").disabled = true;
     renderAutoJob(job);
     status("agent-qa-status", "Đã khởi chạy trình duyệt ẩn danh tự động.");
     pollAutoJob(job.id);
@@ -465,10 +486,14 @@ async function cancelAutoJob() {
   if (btn) btn.disabled = true;
   try {
     const job = await api(`chatgpt-web/auto/${encodeURIComponent(jobId)}/cancel`, "POST");
+    if (agentBridgeState.autoJobId !== jobId) return;
     stopAutoPolling();
     agentBridgeState.autoJobActive = false;
     setAutoButtonsDisabled(false);
     renderAutoJob(job);
+    if (job.status !== "cancelled" && AUTO_TERMINAL_STATES.has(job.status)) {
+      await handleAutoJobDone(job);
+    }
   } catch (err) {
     status("agent-browser-status", err.message, true);
   } finally {
@@ -718,7 +743,12 @@ async function loadAgentBridge() {
     status("agent-browser-status", err.message, true);
   }
   await loadAgentQaHistory();
-  if (agentBridgeState.autoJobId && agentBridgeState.autoJobActive && !agentBridgeState.autoTimer) {
+  if (
+    agentBridgeState.autoJobId
+    && agentBridgeState.autoJobActive
+    && !agentBridgeState.autoTimer
+    && !agentBridgeState.autoPollInFlight
+  ) {
     agentBridgeState.autoPollFailures = 0;
     pollAutoJob(agentBridgeState.autoJobId);
   }

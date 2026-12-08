@@ -553,7 +553,7 @@ class LLMClient:
         last_err: AgentError | None = None
         parsed: ChatGPTWebCouncilOutput | None = None
 
-        call_timeout = max(float(getattr(settings, "ai_timeout", 60.0)), 90.0)
+        call_timeout = float(getattr(settings, "ai_timeout", 60.0))
         try:
             if self.chatgpt_web_caller is not None:
                 res = self.chatgpt_web_caller(prompt, settings)

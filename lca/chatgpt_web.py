@@ -234,32 +234,80 @@ def playwright_available() -> bool:
     return importlib.util.find_spec("playwright") is not None
 
 
-def playwright_bundled_chromium_available() -> bool:
-    """Check whether Playwright's bundled Chromium executable directory exists locally without launching a subprocess."""
-    if not playwright_available():
+def _playwright_chromium_revision(pkg_dir: Path) -> str | None:
+    """Read the headed Chromium revision required by the installed Playwright package."""
+    browsers_json = pkg_dir / "driver" / "package" / "browsers.json"
+    if not browsers_json.is_file():
+        return None
+    try:
+        data = json.loads(browsers_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for item in data.get("browsers") or ():
+        if isinstance(item, dict) and item.get("name") == "chromium" and item.get("revision"):
+            return str(item["revision"])
+    return None
+
+
+def _has_headed_chromium_binary(chromium_dir: Path) -> bool:
+    """Return True if a headed Chromium executable exists inside the given Playwright browser directory."""
+    if not chromium_dir.is_dir():
         return False
-    roots: list[Path] = []
-    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
-    if env_path and env_path != "0":
-        roots.append(Path(env_path))
     if sys.platform == "darwin":
-        roots.append(Path.home() / "Library" / "Caches" / "ms-playwright")
+        candidates = (
+            "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+            "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+            "chrome-mac-arm64/Chromium.app/Contents/MacOS/Chromium",
+            "chrome-mac-x64/Chromium.app/Contents/MacOS/Chromium",
+        )
+    elif os.name == "nt":
+        candidates = (
+            "chrome-win/chrome.exe",
+            "chrome-win64/chrome.exe",
+        )
+    else:
+        candidates = (
+            "chrome-linux/chrome",
+            "chrome-linux64/chrome",
+        )
+    return any((chromium_dir / rel).is_file() for rel in candidates)
+
+
+def playwright_bundled_chromium_available() -> bool:
+    """Check whether the headed Chromium executable Playwright will actually launch exists locally."""
+    spec = importlib.util.find_spec("playwright")
+    if spec is None or not spec.origin:
+        return False
+    pkg_dir = Path(spec.origin).resolve().parent
+    env_path = os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "").strip()
+    if env_path == "0":
+        root = pkg_dir / "driver" / "package" / ".local-browsers"
+    elif env_path:
+        root = Path(env_path)
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library" / "Caches" / "ms-playwright"
     elif os.name == "nt":
         local_app = os.environ.get("LOCALAPPDATA", "")
-        if local_app:
-            roots.append(Path(local_app) / "ms-playwright")
+        if not local_app:
+            return False
+        root = Path(local_app) / "ms-playwright"
     else:
-        roots.append(Path.home() / ".cache" / "ms-playwright")
-    for root in roots:
-        if not root.is_dir():
-            continue
-        try:
-            for entry in root.iterdir():
-                if entry.is_dir() and entry.name.startswith("chromium-"):
-                    if any(entry.rglob("chrome")) or any(entry.rglob("chrome.exe")) or any(entry.rglob("Chromium")):
-                        return True
-        except OSError:
-            continue
+        root = Path.home() / ".cache" / "ms-playwright"
+
+    if not root.is_dir():
+        return False
+
+    revision = _playwright_chromium_revision(pkg_dir)
+    if revision:
+        return _has_headed_chromium_binary(root / f"chromium-{revision}")
+
+    try:
+        for entry in root.iterdir():
+            if entry.is_dir() and entry.name.startswith("chromium-") and _has_headed_chromium_binary(entry):
+                return True
+    except OSError:
+        return False
     return False
 
 
@@ -289,12 +337,14 @@ def browser_status_summary(browsers: list[dict] | None = None, *, browser_id: st
     pw_ready = playwright_available()
     target = (browser_id or "auto").strip().lower()
 
+    bundled = playwright_bundled_chromium_available() if (pw_ready and browsers is None) else False
+    auto_any_supported = bool(pw_ready and (bool(chromium_list) or bundled))
+
     if not pw_ready:
         auto_supported = False
         auto_detail = "Chưa cài gói Playwright (.[chatgpt-web]) nên chỉ dùng được cầu nối thủ công"
     elif target == "auto":
-        bundled = playwright_bundled_chromium_available() if browsers is None else False
-        auto_supported = bool(chromium_list) or bundled
+        auto_supported = auto_any_supported
         if chromium_list:
             auto_detail = f"Sẵn sàng chạy tự động qua {', '.join(b['name'] for b in chromium_list)}"
         elif bundled:
@@ -326,6 +376,7 @@ def browser_status_summary(browsers: list[dict] | None = None, *, browser_id: st
         "chromium_browsers": chromium_ids,
         "playwright_available": pw_ready,
         "auto_supported": auto_supported,
+        "auto_any_supported": auto_any_supported,
         "auto_detail": auto_detail,
         "detail": detail,
     }
@@ -819,6 +870,10 @@ class ChatGPTWebBridge:
         except Exception:
             logging.getLogger("lca").warning("Failed to append AI log for analysis %s", result["id"])
         if notify and telegram is not None and settings is not None:
-            result["notification"] = await telegram.analysis(settings, result, dedup=False)
+            try:
+                result["notification"] = await telegram.analysis(settings, result, dedup=False)
+            except Exception as exc:
+                logging.getLogger("lca").warning("Failed to send Telegram notification for analysis %s: %s", result["id"], exc)
+                result["notification"] = {"sent": False, "error": f"Không thể gửi thông báo Telegram: {exc}"}
 
         return result

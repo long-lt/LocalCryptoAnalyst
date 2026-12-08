@@ -618,9 +618,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.post("/api/automation/run-now", status_code=202)
     async def automation_run_now():
-        started = state.automation.get("last_cycle_started") or 0
-        finished = state.automation.get("last_cycle_finished") or 0
-        if state.automation.get("state") == "running" and started > finished:
+        if state.automation.get("cycle_running"):
             return {"triggered": False, "already_running": True, "detail": "Vòng quét tự động đang chạy"}
         state.automation_trigger.set()
         return {"triggered": True, "already_running": False, "detail": "Đã kích hoạt vòng quét tự động ngay"}

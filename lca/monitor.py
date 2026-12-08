@@ -252,6 +252,7 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                 started = time.monotonic()
                 status["next_cycle_at"] = None
                 status["last_cycle_started"] = time.time_ns() // 1_000_000
+                status["cycle_running"] = True
                 try:
                     if getattr(getattr(trader, "broker", None), "mode", "paper") == "paper":
                         try:
@@ -293,6 +294,8 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                 except Exception as exc:
                     status["cycle_error"] = type(exc).__name__
                     log.exception("Monitor cycle failed")
+                finally:
+                    status["cycle_running"] = False
                 if once:
                     await trader.process_pending(eff, selected)
                     return
