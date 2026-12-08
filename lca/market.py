@@ -212,11 +212,14 @@ def build_market_movers(tickers, premiums=None, exchange_info=None, watchlist=()
     neg_rows = [r for r in pool if r["change_pct"] < 0]
     fund_rows = [r for r in pool if r["funding_rate"] is not None]
 
+    by_symbol = {r["symbol"]: r for r in rows}
+    watchlist_items = [by_symbol[sym] for sym in watch_list if sym in by_symbol]
     rotation = compute_market_rotation(rows, market_breadth)
     return {
         "venue": VENUE,
         "as_of": time.time_ns() // 1_000_000,
         "watchlist": list(watch_list),
+        "watchlist_items": watchlist_items,
         "market_breadth": market_breadth,
         "rotation": rotation,
         "trending": sorted(pool, key=lambda r: (r["trend_score"], r["quote_volume"]), reverse=True)[:limit],

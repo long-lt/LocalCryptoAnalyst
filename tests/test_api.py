@@ -106,8 +106,8 @@ def test_http_routes_and_audit(tmp_path):
             raise AssertionError(url)
         return httpx.Response(200, json=result)
 
-    settings = Settings(db=tmp_path / "app.db", telegram_token="123:test",
-                        telegram_chat_id="98765", telegram_notify_no_trade=True)
+    settings = Settings(db=tmp_path / "app.db", watchlist_symbols="BTCUSDT,ETHUSDT,BNBUSDT",
+                        telegram_token="123:test", telegram_chat_id="98765", telegram_notify_no_trade=True)
     with TestClient(create_app(settings, transport=httpx.MockTransport(upstream), binance_interval=0)) as client:
         assert client.get("/").status_code == 200
         for asset in ("core.js", "market.js", "analysis.js", "trader.js", "settings.js", "app.js"):

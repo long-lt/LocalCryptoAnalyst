@@ -380,6 +380,21 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         except DataError as exc:
             raise HTTPException(502, str(exc)) from exc
 
+    @app.get("/api/market/symbols")
+    async def market_symbols():
+        try:
+            uni = await state.market.universe()
+        except DataError as exc:
+            raise HTTPException(502, str(exc)) from exc
+        symbols = sorted(
+            sym for sym, info in uni.items()
+            if isinstance(sym, str)
+            and sym.endswith("USDT")
+            and isinstance(info, dict)
+            and info.get("quoteAsset", "USDT") == "USDT"
+        )
+        return {"symbols": symbols, "count": len(symbols)}
+
     @app.get("/api/market/regime/{symbol}")
     async def market_regime(symbol: str):
         current = settings()
@@ -524,6 +539,12 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             ),
             "configured": stored is not None,
         }
+
+    @app.delete("/api/sleeves")
+    async def clear_sleeves():
+        state.store.clear_sleeves()
+        state.trader.invalidate_cache()
+        return {"cleared": True}
 
     @app.put("/api/sleeves")
     async def update_sleeves(req: SleevesUpdateRequest):
@@ -680,7 +701,8 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.get("/api/trader")
     async def get_trader():
-        return await state.trader.state(max_age=0.75)
+        payload = await state.trader.state(max_age=0.75)
+        return {**payload, "watchlist": list(settings().watchlist())}
 
     @app.get("/api/trader/backup")
     async def download_trader_backup():

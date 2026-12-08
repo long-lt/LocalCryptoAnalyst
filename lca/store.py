@@ -313,6 +313,10 @@ class Store:
             )
         return sleeves
 
+    def clear_sleeves(self) -> None:
+        with self.connection() as db:
+            db.execute("DELETE FROM capital_sleeves WHERE id=1")
+
     def sleeve_closed_stats(self, now_ms: int) -> list[dict]:
         from decimal import Decimal, InvalidOperation
 

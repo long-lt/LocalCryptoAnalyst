@@ -15,8 +15,17 @@ const riskProfilePresets = {
 };
 let lastCompleteValuation = null;
 let currentKillSwitch = false;
-let latestSleevesPayload = null;
-let sleevesEditorInitialized = false;
+let traderWatchlistDraft = [];
+let traderWatchlistDirty = false;
+let traderAvailableSymbols = [];
+let traderSymbolsLoaded = false;
+
+const WATCHLIST_PRESETS = {
+  default10: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "XRPUSDT", "SOLUSDT", "LINKUSDT", "ADAUSDT", "AVAXUSDT", "1000PEPEUSDT", "TRXUSDT"],
+  top: ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"],
+  trend: ["XRPUSDT", "LINKUSDT", "AVAXUSDT", "SUIUSDT"],
+  meme: ["DOGEUSDT", "1000PEPEUSDT", "WIFUSDT"],
+};
 
 function setTraderBadge(ok, label) {
   const badge = $("trader-live-badge");
@@ -132,7 +141,7 @@ function renderTrader(data) {
     return node;
   }));
 
-  if (data.sleeves) renderSleeves(data.sleeves);
+  if (Array.isArray(data.watchlist)) syncTraderWatchlistFromServer(data.watchlist);
   renderQuantAndPortfolioRisk(data.quant_metrics, data.portfolio_risk);
 
   const liveMap = data.live_prices || {};
@@ -405,65 +414,191 @@ async function loadLogs() {
   }
 }
 
-function renderSleeves(sleeves) {
-  latestSleevesPayload = sleeves;
-  const grid = $("trader-sleeves-grid");
-  const summary = $("trader-sleeves-summary");
-  const badgeEl = $("trader-sleeves-badge");
-  if (!grid || !sleeves || !sleeves.items) return;
+function normalizeCoinInput(raw) {
+  let token = String(raw || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (!token) return "";
+  if (!token.endsWith("USDT")) {
+    const withUsdt = `${token}USDT`;
+    if (!traderAvailableSymbols.length || traderAvailableSymbols.includes(withUsdt)) {
+      token = withUsdt;
+    } else if (traderAvailableSymbols.includes(`1000${withUsdt}`)) {
+      token = `1000${withUsdt}`;
+    } else {
+      token = withUsdt;
+    }
+  }
+  return token;
+}
 
+function syncTraderWatchlistFromServer(symbols) {
+  if (traderWatchlistDirty) return;
+  traderWatchlistDraft = Array.from(new Set((symbols || []).map((s) => String(s).toUpperCase()).filter(Boolean)));
+  renderTraderWatchlist();
+}
+
+function renderTraderWatchlist() {
+  const chipsHost = $("trader-watchlist-chips");
+  const badgeEl = $("trader-watchlist-badge");
+  const saveBtn = $("trader-watchlist-save");
+  if (!chipsHost) return;
+
+  const count = traderWatchlistDraft.length;
   if (badgeEl) {
-    badgeEl.textContent = sleeves.configured ? "Đang áp dụng" : "Chưa kích hoạt";
-    badgeEl.className = `badge ${sleeves.configured ? "done" : "blocked"}`;
+    badgeEl.textContent = `${count}/12 mã${traderWatchlistDirty ? " · Chưa lưu" : ""}`;
+    badgeEl.className = `badge ${traderWatchlistDirty ? "blocked" : count > 0 ? "done" : "error"}`;
   }
-  if (summary) {
-    summary.textContent = `Đã phân bổ ${dec(sleeves.allocated_pct, 1)}% vốn (${dec(sleeves.total_equity, 2)} USDT) · Dự phòng: ${dec(sleeves.reserve_pct, 1)}% (${dec(sleeves.reserve_capital, 2)} USDT)`;
-  }
+  if (saveBtn) saveBtn.disabled = count === 0;
 
-  const order = sleeves.order || Object.keys(sleeves.items);
-  const stateCls = {ACTIVE: "done", FULL: "blocked", PAUSED: "error", KILL_SWITCH: "error", OFF: ""};
-  grid.replaceChildren(...order.map((key) => {
-    const item = sleeves.items[key];
-    if (!item) return el("div");
-    const card = el("div", null, `sleeve-card${item.enabled ? "" : " is-off"}`);
-    const head = el("div", null, "sleeve-head");
-    head.append(
-      el("strong", `${item.label} (${dec(item.allocation_pct, 0)}%)`),
-      el("span", item.state, `badge ${stateCls[item.state] || ""}`),
-    );
-    const cap = el("div", `Vốn rổ: ${dec(item.allocated_capital, 2)} USDT · Khả dụng: ${dec(item.available_capital, 2)} USDT`, "sleeve-meta");
-    const pnl = el("div", null, "sleeve-meta");
-    pnl.append(
-      document.createTextNode("PnL hôm nay: "),
-      el("strong", signedDec(item.daily_pnl, 2), signedCls(item.daily_pnl)),
-      document.createTextNode(" · Đã chốt: "),
-      el("strong", signedDec(item.total_realized_pnl, 2), signedCls(item.total_realized_pnl)),
-      document.createTextNode(` · Mở: ${item.open_count}/${item.max_open_positions}`),
-    );
-    const rules = el(
-      "div",
-      `Risk ≤${dec(item.max_risk_pct, 2)}% · Lev ≤${dec(item.max_leverage, 1)}x · R/R ≥${dec(item.min_rr, 1)} · Trần lỗ ngày ${dec(item.daily_loss_limit_pct, 1)}% · ${item.trading_style}`,
-      "sleeve-rules",
-    );
-    const syms = el("div", (item.symbols || []).length ? item.symbols.join(", ") : "Chưa gán mã coin", "sleeve-syms");
-    card.append(head, cap, pnl, rules, syms);
-    if (item.profile) {
-      card.append(el("div", `Bộ chỉ báo: ${item.profile}`, "sleeve-profile"));
-    }
-    if (item.profit_sweep && item.profit_sweep.recommended) {
-      card.append(el("div", `Chốt lãi xoay vòng: ${item.profit_sweep.message}`, "sleeve-sweep"));
-    }
-    if (item.blocked_reasons && item.blocked_reasons.length && item.state !== "OFF") {
-      card.append(el("div", item.blocked_reasons.join(" · "), "sleeve-warn"));
-    }
-    return card;
+  if (!count) {
+    chipsHost.replaceChildren(el("span", "Chưa chọn coin nào. Hãy thêm ít nhất 1 mã USDT Perpetual.", "watchlist-empty"));
+    return;
+  }
+  chipsHost.replaceChildren(...traderWatchlistDraft.map((sym) => {
+    const chip = el("span", null, "coin-chip");
+    const label = el("span", sym, "coin-chip-name");
+    const removeBtn = button("×", () => {
+      traderWatchlistDraft = traderWatchlistDraft.filter((s) => s !== sym);
+      traderWatchlistDirty = true;
+      renderTraderWatchlist();
+    }, "coin-chip-remove");
+    removeBtn.title = `Gỡ ${sym}`;
+    removeBtn.setAttribute("aria-label", `Gỡ ${sym}`);
+    chip.append(label, removeBtn);
+    return chip;
   }));
+}
 
-  if (!sleevesEditorInitialized || !$("trader-sleeves-editor")?.open) {
-    renderSleevesEditor(sleeves);
-    sleevesEditorInitialized = true;
+async function loadTraderSymbolCatalog() {
+  if (traderSymbolsLoaded) return;
+  traderSymbolsLoaded = true;
+  try {
+    const res = await api("market/symbols");
+    traderAvailableSymbols = Array.isArray(res?.symbols) ? res.symbols : [];
+    const datalist = $("trader-coin-datalist");
+    if (datalist && traderAvailableSymbols.length) {
+      datalist.replaceChildren(...traderAvailableSymbols.map((sym) => {
+        const opt = document.createElement("option");
+        opt.value = sym;
+        return opt;
+      }));
+    }
+  } catch {
+    traderSymbolsLoaded = false;
   }
 }
+
+function addCoinsToDraft(rawTokens) {
+  const list = Array.isArray(rawTokens) ? rawTokens : String(rawTokens || "").split(/[,\s]+/);
+  let added = 0;
+  for (const raw of list) {
+    const sym = normalizeCoinInput(raw);
+    if (!sym) continue;
+    if (traderAvailableSymbols.length && !traderAvailableSymbols.includes(sym)) {
+      status("trader-watchlist-status", `Mã ${sym} không có trong danh sách Binance USDT Perpetual đang giao dịch.`, true);
+      continue;
+    }
+    if (traderWatchlistDraft.includes(sym)) continue;
+    if (traderWatchlistDraft.length >= 12) {
+      status("trader-watchlist-status", "Danh mục hỗ trợ tối đa 12 mã coin cùng lúc.", true);
+      break;
+    }
+    traderWatchlistDraft.push(sym);
+    added += 1;
+  }
+  if (added > 0) {
+    traderWatchlistDirty = true;
+    status("trader-watchlist-status", `Đã thêm ${added} mã vào danh mục (bấm "Lưu danh mục & Áp dụng" để kích hoạt).`);
+    renderTraderWatchlist();
+  }
+}
+
+function bindTraderWatchlistPicker() {
+  const card = $("trader-watchlist-card");
+  if (!card || card.dataset.bound) return;
+  card.dataset.bound = "1";
+  loadTraderSymbolCatalog();
+
+  const input = $("trader-coin-input");
+  const addBtn = $("trader-coin-add");
+  const saveBtn = $("trader-watchlist-save");
+  const presets = $("trader-watchlist-presets");
+
+  const handleAdd = () => {
+    if (!input) return;
+    const val = input.value.trim();
+    if (!val) return;
+    addCoinsToDraft(val);
+    input.value = "";
+    input.focus();
+  };
+
+  if (addBtn) addBtn.addEventListener("click", handleAdd);
+  if (input) {
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        handleAdd();
+      }
+    });
+  }
+
+  if (presets) {
+    presets.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-preset]");
+      if (!btn) return;
+      const key = btn.dataset.preset;
+      if (key === "clear") {
+        traderWatchlistDraft = [];
+        traderWatchlistDirty = true;
+        renderTraderWatchlist();
+        status("trader-watchlist-status", "Đã xóa danh mục tạm — hãy chọn ít nhất 1 mã rồi bấm Lưu.");
+        return;
+      }
+      if (key === "default10") {
+        traderWatchlistDraft = [...WATCHLIST_PRESETS.default10];
+        traderWatchlistDirty = true;
+        renderTraderWatchlist();
+        status("trader-watchlist-status", "Đã nạp 10 mã mặc định (bấm \"Lưu danh mục & Áp dụng\" để kích hoạt).");
+        return;
+      }
+      const presetSyms = WATCHLIST_PRESETS[key] || [];
+      addCoinsToDraft(presetSyms);
+    });
+  }
+
+  if (saveBtn) {
+    saveBtn.addEventListener("click", async () => {
+      if (!traderWatchlistDraft.length) {
+        status("trader-watchlist-status", "Vui lòng chọn ít nhất 1 mã coin để theo dõi và trade.", true);
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        const watchlistStr = traderWatchlistDraft.join(",");
+        const updated = await api("settings", "PUT", {watchlist_symbols: watchlistStr});
+        // Clear legacy 4-sleeve restriction so Trader freely trades all user-selected coins.
+        try {
+          await api("sleeves", "DELETE");
+        } catch {
+          // Ignore if already cleared
+        }
+        traderWatchlistDirty = false;
+        const savedSyms = String(updated?.watchlist_symbols || watchlistStr).split(",").filter(Boolean);
+        traderWatchlistDraft = savedSyms;
+        renderTraderWatchlist();
+        status("trader-watchlist-status", `Đã lưu và áp dụng ${savedSyms.length} mã coin (${savedSyms.join(", ")}). Bot sẽ theo dõi & trade theo danh mục mới.`);
+        if (typeof loadSettings === "function") loadSettings();
+        if (typeof loadMarketOverview === "function") loadMarketOverview();
+      } catch (err) {
+        status("trader-watchlist-status", err.message, true);
+      } finally {
+        saveBtn.disabled = traderWatchlistDraft.length === 0;
+      }
+    });
+  }
+}
+
+document.addEventListener("DOMContentLoaded", bindTraderWatchlistPicker);
 
 function renderQuantAndPortfolioRisk(quant, prisk) {
   const host = $("trader-quant-metrics");
@@ -523,116 +658,6 @@ function renderQuantAndPortfolioRisk(quant, prisk) {
     }
   }
 }
-
-function renderSleevesEditor(sleeves) {
-  const host = $("sleeves-form-rows");
-  if (!host || !sleeves || !sleeves.items) return;
-  const order = sleeves.order || Object.keys(sleeves.items);
-  host.replaceChildren(...order.map((key) => {
-    const item = sleeves.items[key];
-    const row = el("fieldset", null, "sleeve-editor-row");
-    row.dataset.sleeveKey = key;
-    const legend = el("legend", item.label);
-    const fields = el("div", null, "form-grid-4");
-
-    const mkCheck = (name, label, checked) => {
-      const wrap = el("label", null, "check");
-      const inp = el("input");
-      inp.type = "checkbox";
-      inp.name = name;
-      inp.checked = Boolean(checked);
-      wrap.append(inp, document.createTextNode(` ${label}`));
-      return wrap;
-    };
-    const mkInput = (name, label, type, value, attrs = {}) => {
-      const wrap = el("label", label);
-      const inp = el("input");
-      inp.type = type;
-      inp.name = name;
-      inp.value = value;
-      Object.entries(attrs).forEach(([k, v]) => inp.setAttribute(k, String(v)));
-      wrap.append(inp);
-      return wrap;
-    };
-    const mkSelect = (name, label, value, options) => {
-      const wrap = el("label", label);
-      const sel = el("select");
-      sel.name = name;
-      options.forEach(([val, text]) => {
-        const opt = el("option", text);
-        opt.value = val;
-        if (val === value) opt.selected = true;
-        sel.append(opt);
-      });
-      wrap.append(sel);
-      return wrap;
-    };
-
-    fields.append(
-      mkCheck("enabled", "Bật rổ", item.enabled),
-      mkInput("allocation_pct", "Phân bổ (%)", "number", item.allocation_pct, {min: 0, max: 100, step: 0.01}),
-      mkInput("max_risk_pct", "Risk/lệnh (%)", "number", item.max_risk_pct, {min: 0.25, max: 5, step: 0.01}),
-      mkInput("max_leverage", "Đòn bẩy tối đa (x)", "number", item.max_leverage, {min: 1, max: 10, step: 0.01}),
-      mkInput("min_rr", "R/R tối thiểu", "number", item.min_rr, {min: 1.2, max: 10, step: 0.01}),
-      mkInput("max_open_positions", "Lệnh mở tối đa", "number", item.max_open_positions, {min: 1, max: 3, step: 1}),
-      mkInput("daily_loss_limit_pct", "Trần lỗ ngày (%)", "number", item.daily_loss_limit_pct, {min: 1, max: 15, step: 0.01}),
-      mkSelect("trading_style", "Phong cách", item.trading_style, [
-        ["pullback", "Pullback (Hồi xu hướng)"],
-        ["intraday", "Intraday (Tất cả setup)"],
-        ["retest", "Retest (Kiểm định lại)"],
-      ]),
-    );
-    const symInput = mkInput("symbols", "Danh sách coin (phẩy)", "text", (item.symbols || []).join(","));
-    symInput.className = "span-all";
-    fields.append(symInput);
-    row.append(legend, fields);
-    return row;
-  }));
-}
-
-function bindSleevesForm() {
-  const form = $("sleeves-form");
-  if (!form || form.dataset.bound) return;
-  form.dataset.bound = "1";
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const rows = form.querySelectorAll(".sleeve-editor-row");
-    const expectedCount = (latestSleevesPayload?.order || []).length || 4;
-    if (rows.length < expectedCount) {
-      status("sleeves-status", "Cấu hình 4 rổ chưa tải xong, vui lòng đợi một chút rồi thử lại.", true);
-      return;
-    }
-    const sleeves = {};
-    rows.forEach((row) => {
-      const key = row.dataset.sleeveKey;
-      const getVal = (name) => row.querySelector(`[name="${name}"]`);
-      const baseItem = latestSleevesPayload?.items?.[key] || {};
-      sleeves[key] = {
-        enabled: getVal("enabled").checked,
-        allocation_pct: Number(getVal("allocation_pct").value),
-        max_risk_pct: Number(getVal("max_risk_pct").value),
-        max_leverage: Number(getVal("max_leverage").value),
-        min_rr: Number(getVal("min_rr").value),
-        max_open_positions: Number(getVal("max_open_positions").value),
-        daily_loss_limit_pct: Number(getVal("daily_loss_limit_pct").value),
-        trading_style: getVal("trading_style").value,
-        symbols: getVal("symbols").value,
-        allowed_regimes: baseItem.allowed_regimes,
-      };
-    });
-    const syncWatchlist = Boolean($("sleeves-sync-watchlist")?.checked);
-    try {
-      const updated = await api("sleeves", "PUT", {sleeves, sync_watchlist: syncWatchlist});
-      renderSleeves(updated);
-      status("sleeves-status", `Đã lưu phân bổ vốn (${dec(updated.allocated_pct, 1)}% phân bổ · ${dec(updated.reserve_pct, 1)}% dự phòng).`);
-      if (typeof loadSettings === "function" && syncWatchlist) loadSettings();
-    } catch (err) {
-      status("sleeves-status", err.message, true);
-    }
-  });
-}
-
-document.addEventListener("DOMContentLoaded", bindSleevesForm);
 
 function syncLogTimer(active) {
   if (logTimer) {
