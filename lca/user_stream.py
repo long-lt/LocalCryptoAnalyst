@@ -7,6 +7,7 @@ import logging
 import ssl
 from urllib.parse import quote
 
+import certifi
 from websockets.asyncio.client import connect
 from websockets.exceptions import WebSocketException
 
@@ -102,7 +103,7 @@ class BinanceUserStream:
                     ping_interval=20,
                     ping_timeout=20,
                     proxy=None,
-                    ssl=ssl.create_default_context(),
+                    ssl=ssl.create_default_context(cafile=certifi.where()),
                 ) as socket:
                     delay = 1.0
                     keepalive_task = asyncio.create_task(self._keepalive(listen_key, socket))
