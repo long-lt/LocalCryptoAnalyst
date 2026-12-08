@@ -798,14 +798,22 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             except ValidationError as exc:
                 detail = [{k: v for k, v in error.items() if k in {"loc", "msg", "type"}} for error in exc.errors()]
                 raise HTTPException(422, detail) from exc
-            # Allowlist applies only to a URL changed through the API; a remote URL from .env stays usable.
-            # Both sides are already normalised and parseable by the Settings validators.
-            if current.ollama_url != prev.ollama_url:
-                if urlsplit(current.ollama_url).hostname not in LOCAL_HOSTS:
-                    raise HTTPException(422, "OLLAMA_URL qua API chỉ cho phép localhost / 127.0.0.1")
-            if current.openai_base_url != prev.openai_base_url:
-                if urlsplit(current.openai_base_url).hostname not in ({"api.openai.com"} | LOCAL_HOSTS):
-                    raise HTTPException(422, "OPENAI_BASE_URL qua API chỉ cho phép api.openai.com hoặc localhost")
+            # URL checks apply only to a URL changed through the API; values from .env or already saved
+            # stay usable. Both are already parseable by the Settings validators.
+            for field, allowed, message in (
+                ("ollama_url", LOCAL_HOSTS, "OLLAMA_URL qua API chỉ cho phép localhost / 127.0.0.1"),
+                ("openai_base_url", {"api.openai.com"} | LOCAL_HOSTS,
+                 "OPENAI_BASE_URL qua API chỉ cho phép api.openai.com hoặc localhost"),
+            ):
+                if getattr(current, field) == getattr(prev, field):
+                    continue
+                url = urlsplit(getattr(current, field))
+                if url.hostname not in allowed:
+                    raise HTTPException(422, message)
+                try:
+                    url.port  # urlsplit only validates the port when it is read.
+                except ValueError as exc:
+                    raise HTTPException(422, f"{field.upper()} có port không hợp lệ") from exc
             state.store.save_settings(current.model_dump(include=set(PUBLIC)))
             open_syms = [p["symbol"] for p in state.store.list_positions(status="OPEN")]
             state.live.set_symbols((*current.watchlist(), *open_syms))

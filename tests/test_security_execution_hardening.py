@@ -203,3 +203,17 @@ def test_settings_api_rejects_malformed_url_with_422(tmp_path, field, url):
         response = client.put("/api/settings", json={field: url})
         assert response.status_code == 422
         assert client.get("/api/settings").json()[field] == getattr(settings, field)
+
+
+def test_saved_url_with_unusual_port_does_not_discard_other_overrides(tmp_path):
+    def upstream(request):
+        raise AssertionError("Đọc cài đặt không cần truy cập mạng")
+
+    db = tmp_path / "legacy-url.db"
+    Store(db).save_settings({"ollama_url": "http://127.0.0.1:+11434", "min_rr": 2.5})
+    app = create_app(Settings(db=db), transport=httpx.MockTransport(upstream), binance_interval=0)
+    with TestClient(app) as client:
+        assert client.get("/api/settings").json()["min_rr"] == 2.5
+        # The untouched legacy URL must not block saving another field either.
+        saved = client.put("/api/settings", json={"min_rr": 3.0})
+        assert saved.status_code == 200 and saved.json()["min_rr"] == 3.0
