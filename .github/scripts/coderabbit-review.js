@@ -3,6 +3,13 @@
 const REVIEWER_LOGIN = "coderabbitai[bot]";
 const BODY_FINDINGS = /Actionable comments posted:\**\s*[1-9]|Outside diff range comments|Actionable comments[\s\S]{0,400}(?:Critical|Major|Minor)/i;
 
+const PROTECTED = [
+  /^\.github\//,
+  /^\.coderabbit\.ya?ml$/,
+  /^lca\/(execution|trader|risk|config|store|api|monitor|binance|user_stream)\.py$/,
+  /^pyproject\.toml$/,
+];
+
 const SECRETS = [
   /\bgh[po]_[A-Za-z0-9]{20,}\b/,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/,
@@ -67,6 +74,7 @@ function evaluateForAutoMerge({
 
   const blocked = [];
   const waiting = [];
+  const manual = [];
 
   for (const [app, name] of REQUIRED_CHECKS) {
     const runs = (checkRuns || []).filter((r) => r.app?.slug === app && r.name === name);
@@ -87,6 +95,8 @@ function evaluateForAutoMerge({
     waiting.push("Chờ CodeRabbit hoàn tất review commit hiện tại");
   } else if (latestCr.state === "CHANGES_REQUESTED") {
     blocked.push("CodeRabbit yêu cầu chỉnh sửa (CHANGES_REQUESTED)");
+  } else if (latestCr.state !== "APPROVED") {
+    waiting.push("Chờ CodeRabbit APPROVED trên commit hiện tại");
   }
 
   const hasBodyFindings = crReviewsOnHead.some((r) => BODY_FINDINGS.test(r.body || ""));
@@ -108,14 +118,28 @@ function evaluateForAutoMerge({
     blocked.push("Còn đánh giá CHANGES_REQUESTED chưa được xử lý");
   }
 
-  blocked.push(...auditFiles(files || []));
+  const fileList = files || [];
+  blocked.push(...auditFiles(fileList));
+
+  if (typeof pr.changed_files === "number" && fileList.length !== pr.changed_files) {
+    manual.push("Không đọc đủ danh sách file thay đổi — cần kiểm tra thủ công");
+  }
+  if (fileList.some((f) => f.patch === undefined && (f.changes || 0) > 0)) {
+    manual.push("Có file diff quá lớn không thể quét tự động — cần kiểm tra thủ công");
+  }
+  const touched = fileList.flatMap((f) => [f.filename, f.previous_filename]).filter(Boolean);
+  const sensitive = [...new Set(touched.filter((n) => PROTECTED.some((re) => re.test(n))))];
+  if (sensitive.length) {
+    manual.push(`Đụng vùng nhạy cảm cần merge thủ công: ${sensitive.map((n) => `\`${n}\``).join(", ")}`);
+  }
 
   if (pr.mergeable === false) blocked.push("PR đang có xung đột merge (CONFLICTING)");
   else if (pr.mergeable !== true) waiting.push("GitHub đang tính trạng thái mergeable");
 
   if (blocked.length) return { decision: "blocked", reasons: blocked };
   if (waiting.length) return { decision: "waiting", reasons: waiting };
-  return { decision: "merge", reasons: ["0 vấn đề từ CodeRabbit · tất cả CI & Security checks đều xanh"] };
+  if (manual.length) return { decision: "manual", reasons: manual };
+  return { decision: "merge", reasons: ["0 vấn đề từ CodeRabbit (APPROVED) · tất cả CI & Security checks đều xanh"] };
 }
 
 async function countUnresolvedThreads(github, owner, repo, number) {
@@ -160,7 +184,7 @@ async function inspectPr(github, owner, repo, defaultBranch, number) {
     reviewerComments,
     unresolvedThreads,
   });
-  return { pr, verdict, unresolvedThreads, reviewerComments };
+  return { pr, verdict, unresolvedThreads, reviewerComments, reviews };
 }
 
 async function sleep(ms) {
@@ -199,15 +223,21 @@ async function run({ github, context, core }) {
     const { pr } = snapshot;
 
     if ((mode === "review" || mode === "full_review") && pr.state === "open" && !pr.draft) {
+      const prevMaxCrId = (snapshot.reviews || [])
+        .filter((r) => r.user?.login === REVIEWER_LOGIN)
+        .reduce((max, r) => Math.max(max, Number(r.id) || 0), 0);
       const cmd = mode === "full_review" ? "@coderabbitai full review" : "@coderabbitai review";
       core.info(`Triggering "${cmd}" on PR #${number} (${pr.head.sha.slice(0, 7)})`);
       await github.rest.issues.createComment({ owner, repo, issue_number: number, body: cmd });
 
-      // Wait up to 8 minutes for CodeRabbit & CI to finish when manually triggered.
+      // Wait up to 8 minutes for a NEW CodeRabbit review after our trigger comment.
       for (let attempt = 0; attempt < 16; attempt += 1) {
         await sleep(30_000);
         snapshot = await inspectPr(github, owner, repo, defaultBranch, number);
-        if (snapshot.verdict.decision !== "waiting") break;
+        const hasNewCrReview = (snapshot.reviews || []).some(
+          (r) => r.user?.login === REVIEWER_LOGIN && (Number(r.id) || 0) > prevMaxCrId && r.commit_id === snapshot.pr.head.sha,
+        );
+        if (hasNewCrReview && snapshot.verdict.decision !== "waiting") break;
       }
     }
 

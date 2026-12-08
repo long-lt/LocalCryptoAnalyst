@@ -71,3 +71,17 @@ test("skips draft PRs, forks, and no-auto-merge label", () => {
     pr: { ...baseInput().pr, labels: [{ name: "no-auto-merge" }] },
   })).decision, "skip");
 });
+
+test("requires manual review for protected files, truncated patches, and waits on COMMENTED", () => {
+  assert.equal(evaluateForAutoMerge(baseInput({
+    files: [{ filename: "lca/execution.py", status: "modified", patch: "+x = 1" }],
+  })).decision, "manual");
+
+  assert.equal(evaluateForAutoMerge(baseInput({
+    files: [{ filename: "lca/technicals.py", status: "modified", changes: 500 }],
+  })).decision, "manual");
+
+  assert.equal(evaluateForAutoMerge(baseInput({
+    reviews: [{ id: 12, user: { login: "coderabbitai[bot]" }, commit_id: "abc1234", state: "COMMENTED", body: "Looks fine" }],
+  })).decision, "waiting");
+});
