@@ -793,19 +793,19 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     async def update_settings(body: SettingsRequest):
         async with settings_lock:
             prev = settings()
-            if body.ollama_url is not None and body.ollama_url.strip().rstrip("/") != prev.ollama_url:
-                host = (urlsplit(body.ollama_url.strip()).hostname or "").lower()
-                if host not in LOCAL_HOSTS:
-                    raise HTTPException(422, "OLLAMA_URL qua API chỉ cho phép localhost / 127.0.0.1")
-            if body.openai_base_url is not None and body.openai_base_url.strip().rstrip("/") != prev.openai_base_url:
-                host = (urlsplit(body.openai_base_url.strip()).hostname or "").lower()
-                if host not in ({"api.openai.com"} | LOCAL_HOSTS):
-                    raise HTTPException(422, "OPENAI_BASE_URL qua API chỉ cho phép api.openai.com hoặc localhost")
             try:
                 current = Settings.model_validate({**prev.model_dump(), **body.model_dump(exclude_none=True)})
             except ValidationError as exc:
                 detail = [{k: v for k, v in error.items() if k in {"loc", "msg", "type"}} for error in exc.errors()]
                 raise HTTPException(422, detail) from exc
+            # Allowlist applies only to a URL changed through the API; a remote URL from .env stays usable.
+            # Both sides are already normalised and parseable by the Settings validators.
+            if current.ollama_url != prev.ollama_url:
+                if urlsplit(current.ollama_url).hostname not in LOCAL_HOSTS:
+                    raise HTTPException(422, "OLLAMA_URL qua API chỉ cho phép localhost / 127.0.0.1")
+            if current.openai_base_url != prev.openai_base_url:
+                if urlsplit(current.openai_base_url).hostname not in ({"api.openai.com"} | LOCAL_HOSTS):
+                    raise HTTPException(422, "OPENAI_BASE_URL qua API chỉ cho phép api.openai.com hoặc localhost")
             state.store.save_settings(current.model_dump(include=set(PUBLIC)))
             open_syms = [p["symbol"] for p in state.store.list_positions(status="OPEN")]
             state.live.set_symbols((*current.watchlist(), *open_syms))

@@ -185,3 +185,21 @@ def test_medium_save_trader_account_preserves_kill_switch(tmp_path):
     acc = store.save_trader_account(1000.0, 900.0, 1.0, 2.0, 4.0, False)
     assert acc["kill_switch"] == 1
     assert acc["kill_switch_reason"] == "Emergency stop"
+
+
+@pytest.mark.parametrize("field", ["ollama_url", "openai_base_url"])
+@pytest.mark.parametrize("url", [
+    "https://[::1",               # unbalanced bracket: urlsplit raises
+    "https://localhost:abc",      # non-numeric port: httpx rejects it later
+    "https://localhost:99999",    # port out of range
+])
+def test_settings_api_rejects_malformed_url_with_422(tmp_path, field, url):
+    def upstream(request):
+        raise AssertionError("Lưu cài đặt không cần truy cập mạng")
+
+    settings = Settings(db=tmp_path / "bad-url.db")
+    app = create_app(settings, transport=httpx.MockTransport(upstream), binance_interval=0)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.put("/api/settings", json={field: url})
+        assert response.status_code == 422
+        assert client.get("/api/settings").json()[field] == getattr(settings, field)

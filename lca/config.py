@@ -23,6 +23,10 @@ def _validate_base_url(value: str, *, allow_remote_http: bool, label: str) -> st
             raise ValueError(f"{label} phải dùng HTTPS (hoặc HTTP với localhost)")
     if not host:
         raise ValueError(f"{label} thiếu hostname hợp lệ")
+    try:
+        parsed.port  # urlsplit only validates the port when it is read.
+    except ValueError as exc:
+        raise ValueError(f"{label} có port không hợp lệ") from exc
     if parsed.username or parsed.password:
         raise ValueError(f"{label} không được chứa thông tin xác thực trong URL")
     if parsed.query or parsed.fragment:
