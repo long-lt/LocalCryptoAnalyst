@@ -1,0 +1,55 @@
+name: CodeRabbit Review & Auto-Merge
+
+# Runs from the default branch only (never checks out or executes PR code).
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Số PR cần review (để trống = tất cả PR đang mở vào main)"
+        required: false
+        default: ""
+        type: string
+      mode:
+        description: "Chế độ chạy"
+        required: true
+        default: "review"
+        type: choice
+        options:
+          - review
+          - full_review
+          - check_only
+      auto_merge:
+        description: "Tự động squash-merge nếu CodeRabbit & CI không phát hiện vấn đề"
+        required: true
+        default: true
+        type: boolean
+  workflow_run:
+    workflows: [CI, Security]
+    types: [completed]
+  schedule:
+    - cron: "*/20 * * * *"
+
+permissions: {}
+
+concurrency:
+  group: coderabbit-review-auto-merge
+  cancel-in-progress: false
+
+jobs:
+  review-and-merge:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      checks: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { run } = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/coderabbit-review.js`);
+            await run({ github, context, core });
