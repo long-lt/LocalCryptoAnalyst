@@ -111,9 +111,13 @@ def test_high_ssrf_blocked_on_settings_api_and_connectivity_sanitizes_errors(tmp
     def upstream(request):
         return httpx.Response(500, json={"msg": "internal-secret-backend-trace"})
 
-    settings = Settings(db=tmp_path / "sec.db")
+    settings = Settings(db=tmp_path / "sec.db", ollama_url="http://192.168.1.20:11434")
     with TestClient(create_app(settings, transport=httpx.MockTransport(upstream), binance_interval=0)) as client:
-        # SSRF / key exfiltration via openai_base_url & ollama_url must be rejected
+        # Unchanged remote URL from .env must still allow saving other settings (e.g. min_rr)
+        r_keep = client.put("/api/settings", json={"ollama_url": "http://192.168.1.20:11434", "min_rr": 2.0})
+        assert r_keep.status_code == 200 and r_keep.json()["min_rr"] == 2.0
+
+        # Changing URL to a new remote host via API must be rejected (SSRF / key exfiltration)
         r1 = client.put("/api/settings", json={"openai_base_url": "https://attacker.example/v1"})
         assert r1.status_code == 422
         r2 = client.put("/api/settings", json={"ollama_url": "http://169.254.169.254:11434"})
@@ -122,12 +126,13 @@ def test_high_ssrf_blocked_on_settings_api_and_connectivity_sanitizes_errors(tmp
         r3 = client.put("/api/settings", json={"openai_base_url": "https://api.openai.com/v1", "ollama_url": "http://127.0.0.1:11434"})
         assert r3.status_code == 200
 
-        # CodeQL: connectivity must not leak raw exception details
+        # CodeQL: connectivity must not leak raw Binance DataError route/status details
         conn = client.get("/api/system/connectivity")
         assert conn.status_code == 200
         body = conn.json()
         assert body["binance"]["status"] == "unavailable"
-        assert "internal-secret-backend-trace" not in body["binance"]["detail"]
+        detail = body["binance"]["detail"]
+        assert "/fapi/v1/time" not in detail and "HTTP 500" not in detail
 
 
 def test_high_trader_require_initial_reconcile_blocks_entries_until_reconciled(tmp_path):

@@ -115,27 +115,6 @@ class SettingsRequest(BaseModel):
     ai_max_revisions: int | None = None
 
 
-    @field_validator("ollama_url")
-    @classmethod
-    def safe_ollama_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        host = (urlsplit(value.strip()).hostname or "").lower()
-        if host not in LOCAL_HOSTS:
-            raise ValueError("OLLAMA_URL qua API chỉ cho phép localhost / 127.0.0.1")
-        return value
-
-    @field_validator("openai_base_url")
-    @classmethod
-    def safe_openai_base_url(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        host = (urlsplit(value.strip()).hostname or "").lower()
-        if host not in ({"api.openai.com"} | LOCAL_HOSTS):
-            raise ValueError("OPENAI_BASE_URL qua API chỉ cho phép api.openai.com hoặc localhost")
-        return value
-
-
 def create_app(config=None, transport=None, binance_interval=0.45):
     @asynccontextmanager
     async def lifespan(app):
@@ -813,8 +792,17 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     @app.put("/api/settings")
     async def update_settings(body: SettingsRequest):
         async with settings_lock:
+            prev = settings()
+            if body.ollama_url is not None and body.ollama_url.strip().rstrip("/") != prev.ollama_url:
+                host = (urlsplit(body.ollama_url.strip()).hostname or "").lower()
+                if host not in LOCAL_HOSTS:
+                    raise HTTPException(422, "OLLAMA_URL qua API chỉ cho phép localhost / 127.0.0.1")
+            if body.openai_base_url is not None and body.openai_base_url.strip().rstrip("/") != prev.openai_base_url:
+                host = (urlsplit(body.openai_base_url.strip()).hostname or "").lower()
+                if host not in ({"api.openai.com"} | LOCAL_HOSTS):
+                    raise HTTPException(422, "OPENAI_BASE_URL qua API chỉ cho phép api.openai.com hoặc localhost")
             try:
-                current = Settings.model_validate({**settings().model_dump(), **body.model_dump(exclude_none=True)})
+                current = Settings.model_validate({**prev.model_dump(), **body.model_dump(exclude_none=True)})
             except ValidationError as exc:
                 detail = [{k: v for k, v in error.items() if k in {"loc", "msg", "type"}} for error in exc.errors()]
                 raise HTTPException(422, detail) from exc

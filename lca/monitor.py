@@ -228,11 +228,13 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                 await asyncio.sleep(5)
 
         status["state"] = "running"
+        skip_first_reconcile = False
         if not once and getattr(getattr(trader, "broker", None), "mode", "paper") != "paper":
             eff_boot = _load_effective_settings(settings, store)
             try:
                 await trader.reconcile_exchange(settings=eff_boot)
                 status.pop("exchange_sync_error", None)
+                skip_first_reconcile = True
             except Exception as exc:
                 status["exchange_sync_error"] = type(exc).__name__
                 log.exception("Initial exchange reconciliation failed")
@@ -262,6 +264,8 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                         except Exception as exc:
                             status["funding_error"] = type(exc).__name__
                             log.exception("Funding reconciliation failed")
+                    elif skip_first_reconcile:
+                        skip_first_reconcile = False
                     else:
                         try:
                             await trader.reconcile_exchange(settings=eff)
