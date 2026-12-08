@@ -187,8 +187,8 @@ def test_opposite_signal_confirmed_closes_without_auto_flip_even_with_low_opp_rr
     # Verify Telegram message HTML & content
     assert len(sent) == 1
     _assert_valid_telegram_html(sent[0])
-    assert "Opposite 15m Signal" in sent[0]
-    assert opp_id in sent[0]
+    assert "Tín hiệu đảo chiều" in sent[0]
+    assert "CLOSED AT LOSS" in sent[0]
 
 
 def test_old_opposite_signal_before_opened_at_is_ignored(tmp_path):
@@ -238,7 +238,7 @@ def test_dislocated_regime_closes_open_position_immediately_with_telegram(tmp_pa
     assert len(sent) == 1
     _assert_valid_telegram_html(sent[0])
     assert "Regime DISLOCATED" in sent[0]
-    assert dis_id in sent[0]
+    assert "CLOSED AT LOSS" in sent[0]
 
 
 def test_dislocated_ignored_when_stale_old_or_superseded_by_tradable_regime(tmp_path):

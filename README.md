@@ -18,7 +18,7 @@ Hệ thống phân tích & giao dịch **Binance USDⓈ-M Futures** chạy cục
 - **Dòng tiền luân chuyển liên thị trường (`lca/market.py`)**: Phân loại 5 pha (`BTC_LEAD`, `ALT_ROTATION`, `EUPHORIA`, `RISK_OFF`, `NEUTRAL`) từ `BTCUSDT`, `ETH/BTC`, độ rộng thị trường và Funding trung bình toàn sàn, hiển thị trực tiếp trên Cockpit và điều chỉnh điểm `Signal Quality`.
 - **Quản trị rủi ro danh mục (`lca/risk.py`, `lca/portfolio_risk.py`)**: Tính cỡ lệnh bằng `Decimal` khớp `tickSize`/`stepSize`, kiểm tra Turbulence & giới hạn tương quan danh mục (FinRL-inspired), Circuit Breaker và **Gate 0 Emergency Kill Switch**.
 - **Thực thi an toàn (`lca/execution.py`, `lca/trader.py`, `lca/user_stream.py`)**:
-  - Hỗ trợ `paper` (mặc định), `testnet`, `live` (Binance USDⓈ-M One-way Mode).
+  - Hỗ trợ `paper` (mặc định), `testnet` (mở lệnh mới khi bật `ALLOW_TESTNET_ENTRIES=true`), và `live` (**lệnh vào mới ở `live` hiện đang bị chặn hoàn toàn**; chỉ cho phép quản lý/đóng vị thế đang mở khi `LIVE_TRADING_ARMED=true`) trên Binance USDⓈ-M One-way Mode.
   - Đặt `STOP_MARKET` / `TAKE_PROFIT_MARKET` qua Binance Algo Service (`/fapi/v1/algoOrder`), xác minh khớp lệnh thực tế qua `userTrades`, rollback `reduceOnly` nếu đặt SL lỗi, đối soát REST + Private User Data Stream.
 - **Hội đồng AI Agent tùy chọn (`lca/agents.py`)**: Hỗ trợ **Ollama local**, **OpenAI**, **Gemini** (Analyst + Critic) trên danh sách kịch bản đã được Python lọc & khóa cứng Entry/SL/TP; tự động fallback về Deterministic khi LLM lỗi.
 - **Strategy Replay Backtester (`lca/backtest.py`)**: Backtest nhân quả không lookahead trên dữ liệu lịch sử thật, hỗ trợ chia In-Sample / Out-of-Sample và stress-test `2x` phí/trượt giá.
@@ -37,7 +37,7 @@ Hệ thống phân tích & giao dịch **Binance USDⓈ-M Futures** chạy cục
    - Tự động khởi chạy server cục bộ và mở trình duyệt tại `http://127.0.0.1:8000/`.
 4. Khi muốn tắt, nhấn `Ctrl + C` hoặc đóng cửa sổ console.
 
-> **Tự build `.exe` ngay trên máy Windows:**
+> **Tự build `.exe` ngay trên máy Windows (yêu cầu cài sẵn Python 3.12):**
 > ```powershell
 > .\packaging\build_windows_exe.ps1
 > # Kết quả: dist\LocalCryptoAnalyst.exe
@@ -80,7 +80,7 @@ Mọi thiết lập mặc định đều **Fail-Closed**:
 | `TRADING_STYLE` | `intraday` | `intraday` \| `pullback` \| `retest` (tự động override theo từng rổ vốn) |
 | `DETERMINISTIC_STRICT` | `true` | Chặn breakout & đứng ngoài trong trạng thái `RANGE` |
 | `MONITOR_INTERVAL_SECONDS` | `120` | Chu kỳ quét nền tự động (giây) |
-| `BINANCE_API_KEY` / `BINANCE_API_SECRET` | *(trống)* | API Key Binance Futures (và `BINANCE_TESTNET_API_KEY` / `SECRET` cho Testnet) |
+| `BINANCE_API_KEY` / `BINANCE_API_SECRET` | *(trống)* | API Key Binance Futures (và `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET` cho Testnet) |
 | `TELEGRAM_TOKEN` / `TELEGRAM_CHAT_ID` | *(trống)* | Token & Chat ID nhận thông báo Telegram |
 | `AI_PROVIDER` | `off` | `off` \| `ollama` \| `openai` \| `gemini` |
 

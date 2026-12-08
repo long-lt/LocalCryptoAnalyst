@@ -74,6 +74,29 @@ def _open_browser_when_ready(url: str, delay: float = 1.2) -> None:
         pass
 
 
+def acquire_instance_lock(base_dir: Path):
+    """Ensure only one launcher instance runs per data directory (prevents duplicate manual entries)."""
+    lock_path = base_dir / "data" / ".desktop.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            if lock_path.stat().st_size == 0:
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fh
+    except OSError:
+        fh.close()
+        return None
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="LocalCryptoAnalyst Standalone Launcher")
     parser.add_argument("--host", default=DEFAULT_HOST, help="Bind host (default: 127.0.0.1)")
@@ -90,11 +113,31 @@ def main(argv: list[str] | None = None) -> None:
     os.chdir(base_dir)
     ensure_runtime_files(base_dir)
 
+    lock_handle = acquire_instance_lock(base_dir)
+    url_file = base_dir / "data" / ".desktop.url"
+    if lock_handle is None:
+        existing_url = (
+            url_file.read_text(encoding="utf-8").strip()
+            if url_file.exists()
+            else f"http://{args.host}:{args.port}/"
+        )
+        print(f"LocalCryptoAnalyst đã đang chạy tại {existing_url}")
+        if not args.no_browser:
+            try:
+                webbrowser.open(existing_url)
+            except Exception:
+                pass
+        return
+
     # Guarantee trusted CA bundle for HTTPS & WebSockets on fresh Windows machines.
     os.environ.setdefault("SSL_CERT_FILE", certifi.where())
 
     port = find_available_port(args.host, args.port)
     url = f"http://{args.host}:{port}/"
+    try:
+        url_file.write_text(url, encoding="utf-8")
+    except OSError:
+        pass
 
     print("=" * 60)
     print("  LocalCryptoAnalyst — Binance USD-M Futures Cockpit")
@@ -106,8 +149,14 @@ def main(argv: list[str] | None = None) -> None:
     if not args.no_browser:
         threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
 
-    app = create_app()
-    uvicorn.run(app, host=args.host, port=port, log_level="info")
+    try:
+        app = create_app()
+        uvicorn.run(app, host=args.host, port=port, log_level="info")
+    finally:
+        try:
+            lock_handle.close()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
