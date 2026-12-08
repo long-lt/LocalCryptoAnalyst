@@ -272,24 +272,18 @@ def test_full_paper_lifecycle_notifications_tp1_partial_close_and_tp2_hit(tmp_pa
     assert "UTC+7" in open_msg
     assert analysis_id in open_msg and pos["id"] in open_msg
 
-    # Partial TP1 must NEVER send PAPER TRADE CLOSED
-    assert "TP1 HIT (PARTIAL)" in tp1_msg
-    assert "PAPER TRADE CLOSED" not in tp1_msg
+    # Partial TP1 must NEVER send CLOSED AT WIN/LOSS
+    assert "Chốt lời TP1 (Chốt 1 phần)" in tp1_msg
+    assert "CLOSED AT WIN" not in tp1_msg
     assert "Breakeven" in tp1_msg
-    assert analysis_id in tp1_msg and pos["id"] in tp1_msg
+    assert "TỔNG VÍ:" in tp1_msg
 
-    assert "PAPER TRADE CLOSED" in close_msg
-    assert "• Entry: <code>99.6</code>" in close_msg
-    assert "• Exit: <code>96</code>" in close_msg  # weighted avg of 50% @ 98.0 + 50% @ 94.0
-    assert "• Close Reason: <code>TP2</code>" in close_msg
-    assert "• Gross PnL:" in close_msg
-    assert "• Trading Fees:" in close_msg
-    assert "• Funding:" in close_msg
-    assert "• Net PnL:" in close_msg
-    assert "• ROI (Margin):" in close_msg
-    assert "• Result:" in close_msg
-    assert "<code>WIN</code>" in close_msg
-    assert analysis_id in close_msg and pos["id"] in close_msg
+    assert "PAPER TRADE</b> - BTCUSDT | SHORT" in close_msg
+    assert "🟢 <b>Chốt lời (Chốt hết TP2) · CLOSED AT WIN</b>" in close_msg
+    assert "• Entry: <code>99.6</code> -&gt; Exit: <code>96</code>" in close_msg  # weighted avg of 50% @ 98.0 + 50% @ 94.0
+    assert "• Quantity:" in close_msg
+    assert "• Lãi:" in close_msg
+    assert "💼 <b>TỔNG VÍ:</b>" in close_msg
 
 
 def test_tp1_then_breakeven_sl_close_preserves_profit_and_funding_split(tmp_path):
@@ -355,9 +349,9 @@ def test_tp1_then_breakeven_sl_close_preserves_profit_and_funding_split(tmp_path
             return c
 
     asyncio.run(exercise())
-    assert "PAPER TRADE CLOSED" in sent[-1]
-    assert "• Close Reason: <code>SL (Breakeven)</code>" in sent[-1]
-    assert "<code>WIN</code>" in sent[-1]
+    assert "PAPER TRADE</b> - ETHUSDT | LONG" in sent[-1]
+    assert "🟢 <b>Cắt lỗ (Hòa vốn sau TP1) · CLOSED AT WIN</b>" in sent[-1]
+    assert "💼 <b>TỔNG VÍ:</b>" in sent[-1]
 
 
 def test_backup_roundtrip_with_tp1_and_legacy_v1_compatibility(tmp_path):

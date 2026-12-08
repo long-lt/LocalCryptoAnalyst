@@ -51,7 +51,7 @@ def test_background_cycle_sends_final_results_without_dashboard_and_has_one_owne
                            for row in status["results"])
                 assert len(status["results"]) == len(ANALYSIS_SYMBOLS)
                 assert standby["state"] == "standby"
-                assert len(sent) == 3 and all("NO TRADE" in msg for msg in sent)
+                assert len(sent) == len(ANALYSIS_SYMBOLS) and all("NO TRADE" in msg for msg in sent)
                 trader.sync_positions.assert_awaited()
                 trader.process_pending.assert_awaited()
             finally:
@@ -66,7 +66,7 @@ def test_background_cycle_sends_final_results_without_dashboard_and_has_one_owne
             assert dup_status["last_cycle"]["signals"] == 0
             assert dup_status["last_cycle"]["deduplicated"] == len(ANALYSIS_SYMBOLS)
             assert all(row["telegram"] == "deduplicated" for row in dup_status["results"])
-            assert len(sent) == 3
+            assert len(sent) == len(ANALYSIS_SYMBOLS)
 
             # Once the analysis info changes, notifications resume immediately
             reason_tag[0] = "Xu hướng khung lớn chuyển biến"
@@ -74,7 +74,7 @@ def test_background_cycle_sends_final_results_without_dashboard_and_has_one_owne
             await run_automation(*args, changed_status, once=True)
             assert changed_status["last_cycle"]["signals"] == len(ANALYSIS_SYMBOLS)
             assert changed_status["last_cycle"]["deduplicated"] == 0
-            assert len(sent) == 6
+            assert len(sent) == 2 * len(ANALYSIS_SYMBOLS)
     asyncio.run(exercise())
 
 
@@ -129,7 +129,7 @@ def test_trade_notifications_follow_actual_paper_fills(tmp_path):
             assert opened["status"] == "OPEN" and "PAPER TRADE OPENED" in delivered[0]
             _, closed = await trader.sync_positions(settings)
             assert closed[0]["close_reason"] == "TP"
-            assert len(delivered) == 2 and "PAPER TRADE CLOSED" in delivered[1] and "Net PnL" in delivered[1]
+            assert len(delivered) == 2 and "CLOSED AT WIN" in delivered[1] and "TỔNG VÍ:" in delivered[1]
             receipts = [store.get(row["id"])["payload"] for row in store.history("alert", 5)]
             assert all(r["status"] == "sent" and r["channel"] == "trader" for r in receipts)
     asyncio.run(exercise())

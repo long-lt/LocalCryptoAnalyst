@@ -13,7 +13,18 @@ MAINNET_URL = "https://fapi.binance.com"
 TESTNET_URL = "https://testnet.binancefuture.com"
 BASE_URL = MAINNET_URL
 INTERVALS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
-ANALYSIS_SYMBOLS = ("BTCUSDT", "ETHUSDT", "BNBUSDT")
+ANALYSIS_SYMBOLS = (
+    "BTCUSDT",
+    "ETHUSDT",
+    "BNBUSDT",
+    "XRPUSDT",
+    "SOLUSDT",
+    "LINKUSDT",
+    "ADAUSDT",
+    "AVAXUSDT",
+    "1000PEPEUSDT",
+    "TRXUSDT",
+)
 
 
 class DataError(ValueError):

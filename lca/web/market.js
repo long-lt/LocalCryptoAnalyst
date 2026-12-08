@@ -2,11 +2,12 @@
 // Market movers leaderboard, live mark quotes, multi-timeframe view and canvas chart.
 
 let moversData = null;
-let moversTab = "trending";
+let moversTab = "watchlist_items";
 let moversQuery = "";
 let moversLoading = false;
 
 const MOVERS_TABS = [
+  ["watchlist_items", "Theo dõi"],
   ["trending", "Đang Trend"],
   ["gainers", "Top Tăng"],
   ["losers", "Top Giảm"],
@@ -61,12 +62,16 @@ async function toggleWatchlistSymbol(symbol) {
     if (moversData) {
       moversData.watchlist = updatedList;
       const watchSet = new Set(updatedList);
-      for (const key of ["trending", "gainers", "losers", "volume", "funding"]) {
+      for (const key of ["watchlist_items", "trending", "gainers", "losers", "volume", "funding"]) {
         for (const item of moversData[key] || []) {
           item.in_watchlist = watchSet.has(item.symbol);
         }
       }
+      if (exists) {
+        moversData.watchlist_items = (moversData.watchlist_items || []).filter((item) => item.symbol !== symbol);
+      }
       renderMovers();
+      if (!exists && typeof loadMovers === "function") loadMovers(true);
     }
     overview();
     refreshLiveQuotes();
@@ -79,8 +84,10 @@ async function toggleWatchlistSymbol(symbol) {
 function renderMoversTabs() {
   const host = $("movers-tabs");
   if (!host) return;
+  const watchCount = (moversData?.watchlist_items || moversData?.watchlist || appWatchlist || []).length;
   host.replaceChildren(...MOVERS_TABS.map(([key, label]) => {
-    const tab = button(label, () => {
+    const text = key === "watchlist_items" && watchCount ? `${label} (${watchCount})` : label;
+    const tab = button(text, () => {
       moversTab = key;
       renderMoversTabs();
       renderMovers();

@@ -1,46 +1,100 @@
-# Local Crypto Trading Bot (`v0.5.0`)
+# LocalCryptoAnalyst (`v0.5.0`)
 
-Bot giao dịch **Binance USDⓈ-M Futures** chạy cục bộ theo kiến trúc **Hybrid An toàn**: kết hợp **Deterministic Core** (lọc kịch bản, tính toán mức giá & quản trị rủi ro bằng `Decimal`) với lớp **AI Agent Council** (`Analyst Selector` + `Critic Reviewer`, hỗ trợ **Ollama local**, **OpenAI-compatible**, **Gemini**, tùy chọn bật/tắt và fallback tự động về Deterministic khi LLM lỗi).
+Hệ thống phân tích & giao dịch **Binance USDⓈ-M Futures** chạy cục bộ theo kiến trúc **Deterministic Core + Quản trị vốn đa tầng (4 Sleeves) + AI Agent Council tùy chọn**. Mọi dữ liệu giá, nến, Funding Rate, Open Interest và Order Book đều lấy trực tiếp từ Binance — **không dùng dữ liệu giả lập (Zero Mock Data)** và mặc định **Fail-Closed (`paper` mode)**.
 
-## Tổng quan kiến trúc
+---
 
-1. **Dữ liệu, Stream Live & Market Movers (`binance.py`, `live.py`, `market.py`, `futures.py`, `archive.py`, `futures_archive.py`)**
-   - Kết nối trực tiếp Binance USDⓈ-M Futures REST & WebSocket (`@markPrice@1s` dùng CA bundle `certifi`, kèm cơ chế tự động fallback sang REST `/fapi/v1/premiumIndex` khi WS tạm gián đoạn và luôn giữ cả mã đang có vị thế mở trong feed giá live).
-   - Đồng bộ clock offset, lấy `symbol_filters()` (`tickSize`, `stepSize`, `minQty`, `minNotional`) và lưu trữ lịch sử nến/Futures cục bộ bằng SQLite (`archive.py`, `futures_archive.py`).
-   - Tổng hợp bảng xếp hạng toàn thị trường Binance USDT Perpetual qua `GET /api/market/movers` (`Market.movers()`, `build_market_movers()`): **Đang Trend**, **Top Tăng**, **Top Giảm**, **Top Volume**, **Funding**, thống kê độ rộng thị trường (`market_breadth`), thanh biên độ giá 24h và chuyển nhanh biểu đồ / Watchlist.
-   - Watchlist cấu hình động qua `WATCHLIST_SYMBOLS` (mặc định: `BTCUSDT,ETHUSDT,BNBUSDT`, tối đa 12 hợp đồng).
+## Tính năng nổi bật
 
-2. **Động cơ phân tích 4 khung & Hội đồng AI Agent (`indicators.py`, `structure.py`, `regime.py`, `decision.py`, `funding.py`, `agents.py`, `pipeline.py`)**
-   - Phân tích đồng thời `1d`, `4h`, `1h`, `15m`: EMA 20/50/200, RSI 14, MACD, ATR 14, cấu trúc giá (`BOS`, `CHOCH`, `SWEEP` trong `structure.py`), phân loại `MarketRegime` (`TRENDING_UP`, `TRENDING_DOWN`, `RANGING`, `HIGH_VOLATILITY`), và bộ lọc Futures (`Funding`, `OI`, `Mark/Index`).
-   - Áp dụng cổng R/R tối thiểu (`MIN_RR`), chế độ `DETERMINISTIC_STRICT` và xác nhận nến `15m` trước khi mở lệnh.
-   - **AI Agent Council (`agents.py`):** Khi bật `AI_PROVIDER` (`ollama` | `openai` | `gemini`), Python lọc trước các kịch bản hợp lệ (`eligible_deterministic_plans`), **AI Analyst** chọn 1 `plan_id` hoặc `NO TRADE`, **AI Critic** phản biện (`ACCEPT` / `REVISE` / `REJECT`). Mọi mức giá `Entry`/`SL`/`TP` đều khóa cứng từ dữ liệu Python và được kiểm tra lại hạn hiệu lực `expires_at` sau khi AI suy luận; khi LLM lỗi/timeout có thể fallback về Deterministic (`AI_FALLBACK_TO_DETERMINISTIC=true`).
+- **Phân bổ vốn đa tầng (`lca/sleeves.py`)**: Cô lập ngân sách, đòn bẩy, giới hạn rủi ro, R/R tối thiểu và trần lỗ ngày cho 4 rổ vốn riêng biệt:
 
-3. **Thực thi lệnh & Quản trị rủi ro (`execution.py`, `risk.py`, `trader.py`, `monitor.py`, `store.py`, `trader_backup.py`)**
-   - **Execution Modes (`execution.py`):**
-     - `paper` (mặc định): Mô phỏng trượt giá (`PAPER_SLIPPAGE_BPS`), làm tròn tick/lot theo `SymbolRules` của sàn.
-     - `testnet` / `live` (`BinanceFuturesBroker`): Ký HMAC-SHA256 (`Binance.signed()`), thiết lập isolated margin & đòn bẩy, đặt lệnh vào `MARKET`, và đặt SL/TP/TP1 conditional qua Binance Algo Service (`POST /fapi/v1/algoOrder`). Lệnh mới được đọc lại để xác minh trạng thái `NEW`; TP1 chỉ được ghi nhận sau khi đối soát Algo order, actual order và `userTrades` để lấy khối lượng/giá/phí khớp thực tế.
-     - Khi dời SL, bot đặt và xác minh SL mới trước, sau đó mới hủy SL cũ. Nếu hủy SL cũ chưa xác nhận được, bot giữ SL mới đang hoạt động và phát cảnh báo thay vì làm mất lớp bảo vệ.
-     - Khi đóng vị thế, bot dùng `newClientOrderId` xác định để truy hồi lệnh MARKET nếu mất phản hồi; chỉ ghi nhận giá/phí thoát sau khi order FILLED và `userTrades` xác nhận đủ khối lượng. Bot chỉ hủy order ID thuộc vị thế mình quản lý, không hủy toàn bộ lệnh thủ công trên symbol.
-     - REST reconciliation kiểm tra `positionRisk`, Algo/legacy open orders và SL native; phát hiện vị thế ngoài bot, sai chiều/khối lượng, SL mất/sai giá và Algo mồ côi. Trạng thái không khớp sẽ khóa entry; bot không tự đóng vị thế không rõ chủ sở hữu.
-     - Private User Data Stream (`ALGO_UPDATE`, `ACCOUNT_UPDATE`, `ORDER_TRADE_UPDATE`) kích hoạt REST reconciliation sớm. ListenKey được keepalive và reconnect; entry chỉ được mở khóa khi reconciliation sạch và private stream đã kết nối lại.
-     - Adapter yêu cầu Binance One-way Mode trước khi vào lệnh, dời SL hoặc đóng lệnh; Hedge Mode hiện bị chặn rõ ràng vì chiến lược chưa truyền `positionSide` cho từng leg.
-     - Các vị thế được tạo trước khi chuyển sang Algo Service vẫn có thể hủy order ID cũ thông qua fallback legacy `DELETE /fapi/v1/order`.
-   - **Fail-closed mặc định:** `EXECUTION_MODE=paper` và `LIVE_TRADING_ARMED=false`. **Lệnh vào mới ở `live` hiện bị chặn hoàn toàn**; `testnet` chỉ mở khi đặt `ALLOW_TESTNET_ENTRIES=true`. Đóng lệnh và quản lý SL của vị thế đang mở vẫn hoạt động.
-   - **Cỡ lệnh trên sàn:** tính trên số nhỏ hơn giữa tiền mặt local và số dư USDT khả dụng của Binance; không đọc được số dư thì không vào lệnh.
-   - **Ý định lệnh:** ở `testnet`/`live`, bot ghi vào DB trước khi gửi lệnh `MARKET`, tra theo `clientOrderId` khi mất phản hồi và không gửi lại. Lệnh khớp mà không có vị thế local được đóng `reduceOnly`; nếu khối lượng trên sàn không khớp, mã đó bị chặn để kiểm tra thủ công.
-   - **Risk Guard & Kill Switch (`risk.py`):** Kiểm tra giới hạn lỗ ngày, chuỗi thua, exposure, số vị thế mở và **Gate 0 Emergency Kill Switch** (`POST /api/trader/kill-switch`) để đóng vị thế và khóa mở lệnh khẩn cấp.
+| Rổ vốn | Tỷ trọng mặc định | Bộ công cụ phân tích cốt lõi | Mục tiêu & Chốt lời |
+|---|---:|---|---|
+| **Coin Top (`long_term`)** | 40% | Xu hướng `1D`/`4H` + **VPVR (POC/VAH/VAL)** + **Fibonacci Golden Pocket (0.5–0.618)** + Funding | Đánh xu hướng khung lớn, đòn bẩy thấp, TP1 `1.0R`. |
+| **Coin Trend (`trend`)** | 35% | Xu hướng `4H`/`1H` + **VPVR** + **SMC FVG** + **Phân kỳ RSI14** + **Volume Spike** + **SWEEP** + Dòng tiền `ETH/BTC` | Bắt sóng trung hạn theo dòng tiền luân chuyển, TP1 `1.0R`. |
+| **Coin Rác / Meme (`alt_meme`)** | 15% | **Bỏ hoàn toàn Fibonacci** · Tập trung **Volume Spike + Quét thanh khoản (SWEEP) + CVD/Volume Delta** (khung `1H`/`15m`) | Đánh nhanh rút gọn, chốt gốc sớm TP1 `0.75R`, cảnh báo rút lãi **Profit Sweep** khi ROI $\ge 15\%$. |
+| **Mạo hiểm (`high_risk`)** | 10% | **Bỏ Fibonacci** · **Volume Spike + SWEEP + FVG ngắn (`1H`/`15m`) + CVD** | Đánh nhịp biến động mạnh trong trần lỗ ngày riêng, TP1 `0.8R`. |
 
-4. **Strategy Replay Backtester (`backtest.py`)**
-   - Mô phỏng nhân quả (`build_snapshot_at` theo từng nến đánh giá `4h` / `1h` kết hợp nến `15m`) dùng đúng logic `regime.py` + `decision.py`, tách partial TP1/BE, thứ tự bảo thủ SL trước TP trong cùng nến, chia `70% In-Sample / 30% Out-of-Sample` và stress-test `2x` phí/trượt giá (`robustness.double_friction`).
+- **Dòng tiền luân chuyển liên thị trường (`lca/market.py`)**: Phân loại 5 pha (`BTC_LEAD`, `ALT_ROTATION`, `EUPHORIA`, `RISK_OFF`, `NEUTRAL`) từ `BTCUSDT`, `ETH/BTC`, độ rộng thị trường và Funding trung bình toàn sàn, hiển thị trực tiếp trên Cockpit và điều chỉnh điểm `Signal Quality`.
+- **Quản trị rủi ro danh mục (`lca/risk.py`, `lca/portfolio_risk.py`)**: Tính cỡ lệnh bằng `Decimal` khớp `tickSize`/`stepSize`, kiểm tra Turbulence & giới hạn tương quan danh mục (FinRL-inspired), Circuit Breaker và **Gate 0 Emergency Kill Switch**.
+- **Thực thi an toàn (`lca/execution.py`, `lca/trader.py`, `lca/user_stream.py`)**:
+  - Hỗ trợ `paper` (mặc định), `testnet` (mở lệnh mới khi bật `ALLOW_TESTNET_ENTRIES=true`), và `live` (**lệnh vào mới ở `live` hiện đang bị chặn hoàn toàn**; chỉ cho phép quản lý/đóng vị thế đang mở khi `LIVE_TRADING_ARMED=true`) trên Binance USDⓈ-M One-way Mode.
+  - Đặt `STOP_MARKET` / `TAKE_PROFIT_MARKET` qua Binance Algo Service (`/fapi/v1/algoOrder`), xác minh khớp lệnh thực tế qua `userTrades`, rollback `reduceOnly` nếu đặt SL lỗi, đối soát REST + Private User Data Stream.
+- **Hội đồng AI Agent tùy chọn (`lca/agents.py`)**: Hỗ trợ **Ollama local**, **OpenAI**, **Gemini** (Analyst + Critic) trên danh sách kịch bản đã được Python lọc & khóa cứng Entry/SL/TP; tự động fallback về Deterministic khi LLM lỗi.
+- **Strategy Replay Backtester (`lca/backtest.py`)**: Backtest nhân quả không lookahead trên dữ liệu lịch sử thật, hỗ trợ chia In-Sample / Out-of-Sample và stress-test `2x` phí/trượt giá.
+- **Giao diện Web Cockpit 5 tab (`lca/web/`) & Thông báo Telegram (`lca/notifications.py`)**: Quản lý vị thế realtime, Market Movers + Rotation Bar, phân tích đa khung, Backtest, và đa người nhận Telegram.
 
-5. **Giao diện Cockpit 5 tab (`lca/web/`)**
-   - `#trader` (mặc định): Bot Trader — Kill Switch, đối chiếu sàn, Risk Guard, vị thế đang mở (định giá realtime + ROE%), lịch sử đóng lệnh, sao lưu/khôi phục ví.
-   - `#market`: Bảng xếp hạng **Xếp hạng thị trường Futures** (5 nhóm: `Đang Trend`, `Top Tăng`, `Top Giảm`, `Top Volume`, `Funding`, tìm kiếm mã, `+ Watchlist`) kết hợp biểu đồ nến đa khung + EMA/S-R + cấu trúc giá + chỉ số Futures.
-   - `#analysis`: Quét tín hiệu deterministic và chi tiết 7 tầng quyết định theo mã (`#history` cho lịch sử tín hiệu).
-   - `#backtest`: Chạy Strategy Replay chuẩn UTC và theo dõi kết quả OOS / stress-test (`#backtest-history`).
-   - `#settings`: Cấu hình bot, trạng thái kết nối, người nhận Telegram (`#users`), log hệ thống (`#logs`) và lịch sử thông báo (`#alert-history`).
+---
 
-## Kết quả Replay thực nghiệm (Strict Mode, 211.2 ngày, khung `4h`, 1268 nến)
+## Cài đặt & Chạy nhanh trên Windows
+
+### Cách 1: Dùng file `.exe` độc lập — tải về click đúp là chạy (Không cần cài Python)
+
+1. Tải file **`LocalCryptoAnalyst.exe`** từ mục **GitHub Actions → `Build Windows EXE` (Artifacts)** hoặc **Releases** của repo.
+2. Đặt `LocalCryptoAnalyst.exe` vào một thư mục riêng (ví dụ `C:\LocalCryptoAnalyst\`).
+3. **Click đúp `LocalCryptoAnalyst.exe`**:
+   - Lần đầu chạy, app tự tạo file `.env` mặc định an toàn (`EXECUTION_MODE=paper`) và thư mục `data/` ngay cạnh file `.exe`.
+   - Tự động khởi chạy server cục bộ và mở trình duyệt tại `http://127.0.0.1:8000/`.
+4. Khi muốn tắt, nhấn `Ctrl + C` hoặc đóng cửa sổ console.
+
+> **Tự build `.exe` ngay trên máy Windows (yêu cầu cài sẵn Python 3.12):**
+> ```powershell
+> .\packaging\build_windows_exe.ps1
+> # Kết quả: dist\LocalCryptoAnalyst.exe
+> ```
+
+### Cách 2: Chạy từ mã nguồn trên Windows
+
+Yêu cầu cài sẵn Python 3.12 (`py -3.12`).
+
+```bat
+install.bat
+start.bat
+```
+
+### Cách 3: Chạy trên macOS / Linux
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[test]"
+cp .env.example .env
+uvicorn lca.api:app --host 127.0.0.1 --port 8000
+```
+
+Mở trình duyệt tại `http://127.0.0.1:8000/`.
+
+---
+
+## Cấu hình `.env` & Nguyên tắc an toàn
+
+Mọi thiết lập mặc định đều **Fail-Closed**:
+
+| Biến môi trường | Mặc định | Ý nghĩa |
+|---|---|---|
+| `EXECUTION_MODE` | `paper` | Chế độ thực thi: `paper` \| `testnet` \| `live` |
+| `LIVE_TRADING_ARMED` | `false` | Bắt buộc `true` mới cho phép quản lý/đóng vị thế `live` |
+| `ALLOW_TESTNET_ENTRIES` | `false` | Đặt `true` để cho phép mở lệnh mới trên `testnet` |
+| `WATCHLIST_SYMBOLS` | `BTCUSDT,ETHUSDT,BNBUSDT` | Danh sách mã theo dõi (tối đa 12 hợp đồng USDT Perp) |
+| `MIN_RR` | `1.5` | Tỷ lệ R/R tối thiểu |
+| `TRADING_STYLE` | `intraday` | `intraday` \| `pullback` \| `retest` (tự động override theo từng rổ vốn) |
+| `DETERMINISTIC_STRICT` | `true` | Chặn breakout & đứng ngoài trong trạng thái `RANGE` |
+| `MONITOR_INTERVAL_SECONDS` | `120` | Chu kỳ quét nền tự động (giây) |
+| `BINANCE_API_KEY` / `BINANCE_API_SECRET` | *(trống)* | API Key Binance Futures (và `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET` cho Testnet) |
+| `TELEGRAM_TOKEN` / `TELEGRAM_CHAT_ID` | *(trống)* | Token & Chat ID nhận thông báo Telegram |
+| `AI_PROVIDER` | `off` | `off` \| `ollama` \| `openai` \| `gemini` |
+
+---
+
+## Kiểm thử
+
+```bash
+pytest -q
+```
+
+---
+
+## Kết quả Replay thực nghiệm (Strict Mode, 211.2 ngày, khung `4h`)
 
 Chạy bằng `python -m research.tsfm_bench.decision_replay --symbols BTCUSDT ETHUSDT SOLUSDT BNBUSDT --timeframe 4h --max-evals 0 --strict --holdout-ratio 0.3 --stress-friction`:
 
@@ -51,85 +105,35 @@ Chạy bằng `python -m research.tsfm_bench.decision_replay --symbols BTCUSDT E
 | `SOLUSDT` | 89 | 44.9% | `+0.150R` | `+9.63%` | `5.89%` | `1.366` | `+0.068R` / `+2.65%` | `+0.044R` / `+0.32%` (`n=32`) |
 | `BNBUSDT` | 100 | 32.0% | `-0.236R` | `-16.71%` | `20.86%` | `0.781` | `-0.364R` / `-24.58%` | `+0.024R` / `+2.54%` (`n=34`) |
 
-> **Cảnh báo vận hành:** Biên lợi nhuận hiện tại vẫn mỏng khi chịu ma sát gấp đôi (`2x Friction`) và âm trên toàn lịch sử `BNBUSDT`. Chỉ nên chạy `paper` hoặc `testnet` để theo dõi dài hạn trước khi cân nhắc mở `live`.
+> **Lưu ý vận hành:** Luôn chạy thử nghiệm ở chế độ `paper` hoặc `testnet` để đánh giá thực tế trước khi cân nhắc giao dịch bằng vốn thật.
 
-## Binance USDⓈ-M Conditional / Algo Orders
+---
 
-Các lệnh conditional `STOP_MARKET`, `TAKE_PROFIT_MARKET`, `STOP`, `TAKE_PROFIT` và `TRAILING_STOP_MARKET` được gửi qua Algo Service, không gửi qua `POST /fapi/v1/order`.
-
-- Tạo lệnh: `POST /fapi/v1/algoOrder` với `algoType=CONDITIONAL` và `triggerPrice`.
-- Truy vấn lệnh: `GET /fapi/v1/algoOrder` bằng `algoId` hoặc `clientAlgoId`.
-- Danh sách lệnh đang mở: `GET /fapi/v1/openAlgoOrders`.
-- Hủy lệnh: `DELETE /fapi/v1/algoOrder` bằng `algoId` hoặc `clientAlgoId`.
-
-Mỗi conditional order được cấp `clientAlgoId` xác định. Nếu request tạo lệnh gặp lỗi kết nối, adapter truy vấn lại theo `clientAlgoId` trước khi cân nhắc gửi lại để giảm nguy cơ tạo lệnh trùng. TP1 live không được suy ra từ Mark Price đơn thuần: bot cần xác minh conditional order đã chuyển thành order thực, đọc khối lượng đã khớp và phí từ `userTrades`.
-
-Tài liệu tham chiếu: [Binance USDⓈ-M Futures Trade REST API](https://developers.binance.com/en/docs/derivatives/usds-margined-futures/trade/rest-api).
-
-## Cài đặt & Khởi chạy
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-cp .env.example .env
-uvicorn lca.api:app --host 127.0.0.1 --port 8000
-```
-
-Mở trình duyệt tại `http://127.0.0.1:8000/`.
-
-### Các biến môi trường chính (`.env`)
-
-- `LCA_DB`: đường dẫn SQLite (mặc định `data/analyst.sqlite3`)
-- `EXECUTION_MODE`: `paper` (mặc định) | `testnet` | `live`
-- `LIVE_TRADING_ARMED`: `false` (mặc định; cần `true` để đóng/quản lý vị thế `live`)
-- `ALLOW_TESTNET_ENTRIES`: `false` (mặc định; đặt `true` để cho phép lệnh vào mới trên `testnet`)
-- `WATCHLIST_SYMBOLS`: danh sách mã theo dõi, mặc định `BTCUSDT,ETHUSDT,BNBUSDT`
-- `MIN_RR`, `TRADING_STYLE`, `DETERMINISTIC_STRICT`, `FUTURES_OI_MARK_FILTER`, `AUTO_MANAGE_OPEN_POSITIONS`
-- `PAPER_SLIPPAGE_BPS`: độ trượt giá giả lập cho chế độ `paper` (mặc định `2.0`)
-- `MONITOR_INTERVAL_SECONDS`: chu kỳ quét nền mặc định `120` giây
-- `BINANCE_API_KEY` / `BINANCE_API_SECRET` (và `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET` cho Testnet)
-- `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_NOTIFY_NO_TRADE`: cấu hình thông báo Telegram
-- `AI_PROVIDER` (`off` | `ollama` | `openai` | `gemini`), `AI_FALLBACK_TO_DETERMINISTIC`, `AI_TIMEOUT`, `AI_MAX_REVISIONS`
-- `OLLAMA_URL`, `OLLAMA_MODEL`, `OLLAMA_THINK`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`, `GEMINI_API_KEY`, `GEMINI_MODEL`
-
-## Cấu trúc thư mục `lca/`
+## Cấu trúc thư mục
 
 ```text
 lca/
-├── __init__.py            # Package metadata & version (0.5.0)
-├── agents.py              # Multi-provider LLM client & Analyst/Critic Council
-├── api.py                 # FastAPI app, REST & WebSocket endpoints
-├── archive.py             # SQLite local candle archive
-├── backtest.py            # Strategy Replay backtester (causal 4h/1h + 15m, OOS, 2x friction)
-├── binance.py             # Binance USDⓈ-M Futures client (public + HMAC-SHA256 signed + filters)
-├── config.py              # Settings (Pydantic) & watchlist/execution helpers
-├── decision.py            # Deterministic decision engine & 15m entry confirmation
-├── execution.py           # SymbolRules, PaperBroker, BinanceFuturesBroker
-├── funding.py             # Funding settlement & rate helpers
-├── futures.py             # Funding rate, Open Interest & mark/index context
-├── futures_archive.py     # SQLite local OI & funding archive
-├── indicators.py          # EMA, RSI, MACD, ATR, S/R calculation
-├── live.py                # Binance WebSocket mark-price feed (certifi SSL + REST fallback)
-├── market.py              # Multi-timeframe market snapshot & Market Movers ranking
-├── monitor.py             # Background monitor loop (1s price watch + scheduled scans)
-├── notifications.py       # Telegram formatting & delivery
-├── pipeline.py            # 4-timeframe analysis orchestration
-├── regime.py              # Market regime classification & plan filtering
-├── risk.py                # Position sizing, circuit breaker & Gate 0 Kill Switch
-├── store.py               # SQLite WAL persistence & idempotent migrations
-├── structure.py           # BOS, CHOCH, Liquidity Sweep detection
-├── trader.py              # Paper/Live position lifecycle, TP1/BE & exchange reconciliation
-├── user_stream.py          # Binance USD-M private User Data Stream, listenKey keepalive/reconnect
-├── trader_backup.py       # Wallet & trade backup export/restore helpers
-└── web/                   # Cockpit UI 5 tab (HTML/CSS/JS thuần)
+├── api.py              # FastAPI REST & WebSocket server (hỗ trợ PyInstaller _MEIPASS)
+├── desktop.py          # Standalone Windows .exe launcher (tự tạo .env & mở trình duyệt)
+├── sleeves.py          # 4 rổ vốn đa tầng, SLEEVE_PROFILES & Profit Sweep Alert
+├── technicals.py       # VPVR (POC/VAH/VAL), Fibonacci, FVG, RSI Divergence, Mẫu nến & CVD
+├── market.py           # Snapshot 4 khung, Market Movers & Cross-Market Rotation
+├── structure.py        # Cấu trúc giá BOS / CHOCH / SWEEP
+├── regime.py           # Phân loại trạng thái thị trường (ADX, ATR, BB, Hurst)
+├── decision.py         # Động cơ quyết định Deterministic, TP1/TP2 & Signal Quality
+├── portfolio_risk.py   # FinRL-inspired Turbulence, giới hạn tương quan & Quant metrics
+├── risk.py             # Sizing Decimal, Circuit Breaker & Gate 0 Kill Switch
+├── execution.py        # PaperBroker & BinanceFuturesBroker (Algo SL/TP, reduceOnly rollback)
+├── trader.py           # Quản lý vòng đời vị thế, đối soát sàn & _exec_lock
+├── monitor.py          # Vòng quét tự động nền & watcher giá 1s
+├── user_stream.py      # Binance Private User Data Stream
+├── funding.py          # Đối soát phí funding thực tế
+├── agents.py           # Multi-provider AI Council (Ollama / OpenAI / Gemini)
+├── backtest.py         # Strategy Replay Backtester
+├── store.py            # SQLite WAL & idempotent migrations
+├── notifications.py    # Telegram Bot đa người nhận
+└── web/                # Giao diện Cockpit 5 tab (HTML/CSS/JS thuần, 0 XSS)
+packaging/
+├── LocalCryptoAnalyst.spec   # Cấu hình đóng gói PyInstaller (--onefile)
+└── build_windows_exe.ps1     # Script build .exe cục bộ trên Windows
 ```
-
-## Kiểm thử
-
-```bash
-.venv/bin/python -m pytest -q
-for f in lca/web/*.js; do node --check "$f"; done
-```
-
-Chạy bộ kiểm thử bằng lệnh trên trước khi đưa thay đổi vào vận hành. Các test mới bao phủ REST reconciliation, xác minh closing fills, native SL, User Data Stream và khóa entry khi mất đồng bộ; CI sẽ là nguồn xác nhận trạng thái sau khi push nhánh.

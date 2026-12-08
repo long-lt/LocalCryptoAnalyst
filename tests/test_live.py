@@ -17,9 +17,9 @@ def test_mark_update_accepts_only_verified_positive_values():
     parsed = parse_mark_update(json.dumps({"data": event}))
     assert parsed == {"symbol": "BNBUSDT", "mark_price": 553.12, "event_at": 12345}
     assert parse_mark_update(json.dumps({"data": {**event, "p": "NaN"}})) is None
-    assert parse_mark_update(json.dumps({"data": {**event, "s": "SOLUSDT"}})) is None
-    assert parse_mark_update(json.dumps({"data": {**event, "s": "SOLUSDT"}}), allowed_symbols=("SOLUSDT",)) == {
-        "symbol": "SOLUSDT", "mark_price": 553.12, "event_at": 12345
+    assert parse_mark_update(json.dumps({"data": {**event, "s": "DOGEUSDT"}})) is None
+    assert parse_mark_update(json.dumps({"data": {**event, "s": "DOGEUSDT"}}), allowed_symbols=("DOGEUSDT",)) == {
+        "symbol": "DOGEUSDT", "mark_price": 553.12, "event_at": 12345
     }
     assert parse_mark_update("invalid data") is None
 
@@ -30,10 +30,11 @@ def test_live_quote_retains_timestamp_when_connection_drops_and_updates_watchlis
     feed.connected = True
     feed.quotes["BNBUSDT"] = {"symbol": "BNBUSDT", "mark_price": 553.12, "event_at": now}
     snap = feed.snapshot()
-    assert snap["quotes"][-1]["status"] == "live"
+    bnb_live = next(q for q in snap["quotes"] if q["symbol"] == "BNBUSDT")
+    assert bnb_live["status"] == "live"
     assert snap["health"]["connected"] is True
     feed.connected = False
-    quote = feed.snapshot()["quotes"][-1]
+    quote = next(q for q in feed.snapshot()["quotes"] if q["symbol"] == "BNBUSDT")
     assert quote["status"] == "stale" and quote["event_at"] == now
 
     feed.set_symbols(("BTCUSDT", "SOLUSDT"))
