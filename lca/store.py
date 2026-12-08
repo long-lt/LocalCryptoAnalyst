@@ -270,6 +270,11 @@ class Store:
                 _pack(payload), record_id,
             ))
 
+    def delete_record(self, record_id: str, *, kind: str) -> bool:
+        with self.connection() as db:
+            cur = db.execute("DELETE FROM records WHERE id=? AND kind=?", (record_id, kind))
+            return cur.rowcount > 0
+
     def settings(self):
         with self.connection() as db:
             row = db.execute("SELECT payload FROM local_settings WHERE id=1").fetchone()

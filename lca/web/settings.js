@@ -188,6 +188,11 @@ async function connection() {
           ? "Đang tắt (dùng thuần Deterministic Core)"
           : `Model: ${aiInfo.model || "—"}`),
       }, aiInfo.provider !== "off" && aiReady),
+      connCard("ChatGPT Web Ẩn danh", {
+        status: data.chatgpt_web?.status || "no_browser",
+        base_url: data.chatgpt_web?.url || "https://chatgpt.com/?temporary-chat=true",
+        detail: data.chatgpt_web?.detail || "Chưa kiểm tra trình duyệt ẩn danh",
+      }, data.chatgpt_web?.status === "ok"),
     );
     $("connection-details").textContent = JSON.stringify(data, null, 2);
   } catch (error) {

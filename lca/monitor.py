@@ -111,6 +111,8 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
                 "symbol": sym,
                 "id": result.get("id"),
                 "direction": direction,
+                "decision_mode": result.get("decision_mode"),
+                "model": result.get("model"),
                 "summary": result.get("summary") or "; ".join(result["decision"].get("unresolved_issues") or []),
                 "expires_at": result["decision"].get("expires_at"),
                 "telegram": "pending",
@@ -212,7 +214,7 @@ async def watch_entries(trader, store, settings, symbols, status, live_quotes=No
 
 
 async def run_automation(symbols, store, market, pipeline, telegram, settings, trader,
-                         status, *, interval=None, once=False, live_quotes=None):
+                         status, *, interval=None, once=False, live_quotes=None, trigger_event=None):
     # A separate SQLite file holds the process lock without blocking wallet transactions.
     with closing(sqlite3.connect(str(settings.db.resolve()) + ".monitor.sqlite3", timeout=0)) as lock:
         while True:
@@ -296,7 +298,14 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                     return
                 delay = max(0, eff_interval - (time.monotonic() - started))
                 status["next_cycle_at"] = int((time.time() + delay) * 1000)
-                await asyncio.sleep(delay)
+                if trigger_event is not None:
+                    try:
+                        await asyncio.wait_for(trigger_event.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+                    trigger_event.clear()
+                else:
+                    await asyncio.sleep(delay)
         finally:
             if watcher is not None:
                 watcher.cancel()

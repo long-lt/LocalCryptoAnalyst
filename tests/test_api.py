@@ -110,7 +110,7 @@ def test_http_routes_and_audit(tmp_path):
                         telegram_token="123:test", telegram_chat_id="98765", telegram_notify_no_trade=True)
     with TestClient(create_app(settings, transport=httpx.MockTransport(upstream), binance_interval=0)) as client:
         assert client.get("/").status_code == 200
-        for asset in ("core.js", "market.js", "analysis.js", "trader.js", "settings.js", "app.js"):
+        for asset in ("core.js", "market.js", "analysis.js", "trader.js", "agent.js", "settings.js", "app.js"):
             assert client.get(f"/assets/{asset}").status_code == 200
         assert client.get("/api/health").json()["sqlite"] == "ok"
         assert client.get("/api/system/connectivity").json()["execution_mode"] == "paper"

@@ -20,9 +20,9 @@ Hệ thống phân tích & giao dịch **Binance USDⓈ-M Futures** chạy cục
 - **Thực thi an toàn (`lca/execution.py`, `lca/trader.py`, `lca/user_stream.py`)**:
   - Hỗ trợ `paper` (mặc định), `testnet` (mở lệnh mới khi bật `ALLOW_TESTNET_ENTRIES=true`), và `live` (**lệnh vào mới ở `live` hiện đang bị chặn hoàn toàn**; chỉ cho phép quản lý/đóng vị thế đang mở khi `LIVE_TRADING_ARMED=true`) trên Binance USDⓈ-M One-way Mode.
   - Đặt `STOP_MARKET` / `TAKE_PROFIT_MARKET` qua Binance Algo Service (`/fapi/v1/algoOrder`), xác minh khớp lệnh thực tế qua `userTrades`, rollback `reduceOnly` nếu đặt SL lỗi, đối soát REST + Private User Data Stream.
-- **Hội đồng AI Agent tùy chọn (`lca/agents.py`)**: Hỗ trợ **Ollama local**, **OpenAI**, **Gemini** (Analyst + Critic) trên danh sách kịch bản đã được Python lọc & khóa cứng Entry/SL/TP; tự động fallback về Deterministic khi LLM lỗi.
+- **Hội đồng AI Agent tùy chọn (`lca/agents.py`, `lca/chatgpt_web.py`, `lca/chatgpt_auto.py`)**: Hỗ trợ **Ollama local**, **OpenAI**, **Gemini**, và **ChatGPT Web Ẩn danh (`chatgpt_web`)** (chạy qua Playwright hiển thị hoặc cầu nối thủ công trên `chatgpt.com`) trên danh sách kịch bản đã được Python lọc & khóa cứng Entry/SL/TP; tự động fallback về Deterministic khi LLM lỗi.
 - **Strategy Replay Backtester (`lca/backtest.py`)**: Backtest nhân quả không lookahead trên dữ liệu lịch sử thật, hỗ trợ chia In-Sample / Out-of-Sample và stress-test `2x` phí/trượt giá.
-- **Giao diện Web Cockpit 5 tab (`lca/web/`) & Thông báo Telegram (`lca/notifications.py`)**: Quản lý vị thế realtime, Market Movers + Rotation Bar, phân tích đa khung, Backtest, và đa người nhận Telegram.
+- **Giao diện Web Cockpit 6 tab (`lca/web/`) & Thông báo Telegram (`lca/notifications.py`)**: Bot Trader (chọn danh mục coin & vị thế realtime), Thị trường (tab `Theo dõi` + Market Movers + Rotation Bar), Phân tích đa khung, **AI Agent (ChatGPT Web Ẩn danh)**, Backtest, và Cài đặt / đa người nhận Telegram.
 
 ---
 
@@ -82,7 +82,7 @@ Mọi thiết lập mặc định đều **Fail-Closed**:
 | `MONITOR_INTERVAL_SECONDS` | `120` | Chu kỳ quét nền tự động (giây) |
 | `BINANCE_API_KEY` / `BINANCE_API_SECRET` | *(trống)* | API Key Binance Futures (và `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET` cho Testnet) |
 | `TELEGRAM_TOKEN` / `TELEGRAM_CHAT_ID` | *(trống)* | Token & Chat ID nhận thông báo Telegram |
-| `AI_PROVIDER` | `off` | `off` \| `ollama` \| `openai` \| `gemini` |
+| `AI_PROVIDER` | `off` | `off` \| `ollama` \| `openai` \| `gemini` \| `chatgpt_web` (cùng tùy chọn `CHATGPT_WEB_BROWSER`) |
 
 ---
 
@@ -128,11 +128,13 @@ lca/
 ├── monitor.py          # Vòng quét tự động nền & watcher giá 1s
 ├── user_stream.py      # Binance Private User Data Stream
 ├── funding.py          # Đối soát phí funding thực tế
-├── agents.py           # Multi-provider AI Council (Ollama / OpenAI / Gemini)
+├── agents.py           # Multi-provider AI Council (Ollama / OpenAI / Gemini / ChatGPT Web)
+├── chatgpt_auto.py     # Trình chạy Playwright ẩn danh bán tự động cho ChatGPT Web
+├── chatgpt_web.py      # Cầu nối ChatGPT Web Ẩn danh (prompt builder, schema locker)
 ├── backtest.py         # Strategy Replay Backtester
 ├── store.py            # SQLite WAL & idempotent migrations
 ├── notifications.py    # Telegram Bot đa người nhận
-└── web/                # Giao diện Cockpit 5 tab (HTML/CSS/JS thuần, 0 XSS)
+└── web/                # Giao diện Cockpit 6 tab (HTML/CSS/JS thuần, 0 XSS)
 packaging/
 ├── LocalCryptoAnalyst.spec   # Cấu hình đóng gói PyInstaller (--onefile)
 └── build_windows_exe.ps1     # Script build .exe cục bộ trên Windows

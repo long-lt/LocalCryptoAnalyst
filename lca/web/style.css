@@ -1632,3 +1632,97 @@ td button, .skill-row button {
   font-weight: 600;
   padding: 0 0.35rem;
 }
+
+/* ChatGPT Web Incognito AI Agent */
+.span-3 { grid-column: span 3; }
+@media (max-width: 900px) {
+  .span-3 { grid-column: 1 / -1; }
+}
+.agent-mode-tabs {
+  margin-bottom: 14px;
+}
+.agent-textarea {
+  width: 100%;
+  min-height: 220px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  resize: vertical;
+}
+.agent-textarea-sm {
+  min-height: 140px;
+}
+.agent-textarea:focus {
+  outline: 2px solid var(--accent-line);
+  border-color: var(--accent);
+}
+.agent-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.agent-preset-chip {
+  font-size: 12px;
+  min-height: 30px;
+  padding: 4px 10px;
+  text-align: left;
+  white-space: normal;
+  line-height: 1.35;
+}
+.agent-action-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin-bottom: 14px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius);
+  background: var(--accent-dim);
+}
+.agent-qa-list {
+  display: grid;
+  gap: 12px;
+  margin-top: 10px;
+}
+.agent-qa-item {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  padding: 12px;
+}
+.agent-qa-item-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.agent-qa-q {
+  font-weight: 600;
+  color: var(--text);
+  margin: 0 0 6px;
+}
+.agent-qa-a {
+  margin: 0;
+  font-family: inherit;
+  color: var(--text);
+}
+.agent-auto-box {
+  border-color: var(--line-strong);
+  background: var(--panel);
+}
+.agent-auto-box.is-waiting {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+.agent-auto-box .panel-note {
+  margin: 8px 0 0;
+  color: var(--text);
+}

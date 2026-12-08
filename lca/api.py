@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
+import inspect
 import logging
 from pathlib import Path
 import sys
@@ -18,12 +19,22 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__
-from .agents import AgentCouncil, LLMClient
+from .agents import AgentCouncil, AgentError, LLMClient
 from .archive import CandleArchive
 from .backtest import Backtester, BacktestSpec
 from .binance import Binance, DataError, INTERVALS, MAINNET_URL, TESTNET_URL, VENUE, analysis_symbol
+from .chatgpt_auto import ChatGPTAutoRunner
+from .chatgpt_web import (
+    CHATGPT_WEB_MODEL_LABEL,
+    CHATGPT_WEB_URL,
+    ChatGPTWebBridge,
+    browser_status_summary,
+    build_qa_prompt,
+    copy_text_to_clipboard,
+    launch_incognito_browser,
+)
 from .config import LOCAL_HOSTS, Settings
-from .decision import plans
+from .decision import eligible_deterministic_plans, plans
 from .live import LIVE_BASE_URL, LiveQuotes, TESTNET_LIVE_BASE_URL
 from .market import Market, TIMEFRAMES
 from .monitor import build_broker, run_automation
@@ -55,7 +66,9 @@ PUBLIC = (
     "auto_manage_open_positions",
     "telegram_notify_no_trade",
     "ai_provider",
+    "ai_periodic_scope",
     "ai_fallback_to_deterministic",
+    "chatgpt_web_browser",
     "ollama_url",
     "ollama_model",
     "ollama_think",
@@ -71,6 +84,164 @@ CoreInterval = Literal["15m", "1h", "4h", "1d"]
 class AnalysisRequest(BaseModel):
     symbol: str = Field(default="BTCUSDT", max_length=24)
     notify: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoSignalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    browser: str = Field(default="auto", max_length=32)
+    notify: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoQARequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    question: str = Field(min_length=2, max_length=2000)
+    include_market: bool = True
+    include_trader: bool = True
+    include_risk: bool = True
+    browser: str = Field(default="auto", max_length=32)
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTOpenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    browser: str = Field(default="auto", max_length=32)
+    copy_text: str | None = Field(default=None, max_length=60000)
+
+
+class ChatGPTSignalPrepareRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoSignalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    browser: str = Field(default="auto", max_length=32)
+    notify: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoQARequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    question: str = Field(min_length=2, max_length=2000)
+    include_market: bool = True
+    include_trader: bool = True
+    include_risk: bool = True
+    browser: str = Field(default="auto", max_length=32)
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTSignalApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bridge_id: str = Field(min_length=8, max_length=64)
+    raw_response: str = Field(min_length=2, max_length=60000)
+    notify: bool = False
+
+
+class ChatGPTQAPrepareRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    question: str = Field(min_length=2, max_length=2000)
+    include_market: bool = True
+    include_trader: bool = True
+    include_risk: bool = True
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoSignalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    browser: str = Field(default="auto", max_length=32)
+    notify: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoQARequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    question: str = Field(min_length=2, max_length=2000)
+    include_market: bool = True
+    include_trader: bool = True
+    include_risk: bool = True
+    browser: str = Field(default="auto", max_length=32)
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTQASaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    question: str = Field(min_length=2, max_length=2000)
+    prompt: str = Field(default="", max_length=60000)
+    answer: str = Field(min_length=1, max_length=60000)
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoSignalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    browser: str = Field(default="auto", max_length=32)
+    notify: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoQARequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    question: str = Field(min_length=2, max_length=2000)
+    include_market: bool = True
+    include_trader: bool = True
+    include_risk: bool = True
+    browser: str = Field(default="auto", max_length=32)
 
     @field_validator("symbol")
     @classmethod
@@ -108,8 +279,10 @@ class SettingsRequest(BaseModel):
     monitor_interval_seconds: int | None = None
     auto_manage_open_positions: bool | None = None
     telegram_notify_no_trade: bool | None = None
-    ai_provider: Literal["off", "ollama", "openai", "gemini"] | None = None
+    ai_provider: Literal["off", "ollama", "openai", "gemini", "chatgpt_web"] | None = None
+    ai_periodic_scope: Literal["eligible", "candidates", "all"] | None = None
     ai_fallback_to_deterministic: bool | None = None
+    chatgpt_web_browser: str | None = None
     ollama_url: str | None = None
     ollama_model: str | None = None
     ollama_think: bool | None = None
@@ -142,6 +315,8 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             state.telegram = Telegram(http, state.store)
             state.llm = LLMClient(http, state.store)
             state.agent_council = AgentCouncil(state.llm)
+            state.chatgpt_bridge = ChatGPTWebBridge()
+            state.chatgpt_auto = ChatGPTAutoRunner()
             state.pipeline = Pipeline(state.market, state.store, agent_council=state.agent_council)
             state.backtester = Backtester(state.binance, state.store, archive=state.archive)
             open_syms = [p["symbol"] for p in state.store.list_positions(status="OPEN")]
@@ -172,15 +347,20 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                     )
                     user_stream_task = asyncio.create_task(user_stream.run())
             state.automation = {"state": "inactive", "last_wallet_check": None, "last_cycle_started": None}
+            state.automation_trigger = asyncio.Event()
             worker = None
             if transport is None:
+                worker_kwargs = {"live_quotes": state.live}
+                if "trigger_event" in inspect.signature(run_automation).parameters:
+                    worker_kwargs["trigger_event"] = state.automation_trigger
                 worker = asyncio.create_task(run_automation(
                     None, state.store, state.market, state.pipeline, state.telegram,
-                    state.base, state.trader, state.automation, live_quotes=state.live,
+                    state.base, state.trader, state.automation, **worker_kwargs,
                 ))
             try:
                 yield
             finally:
+                await state.chatgpt_auto.shutdown()
                 if worker is not None:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
@@ -356,6 +536,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 "status": "ok" if (current.telegram_token and current.telegram_chat_id) else "unconfigured",
             },
             "ai": ai_health,
+            "chatgpt_web": browser_status_summary(),
         }
 
     @app.get("/api/market/overview")
@@ -421,15 +602,28 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.get("/api/automation")
     async def automation_status():
+        current = settings()
         rows = state.automation.get("results", [])
         executions = state.store.executions([row["id"] for row in rows if row.get("id")])
         return {
             **state.automation,
-            "symbols": list(settings().watchlist()),
+            "ai_provider": current.ai_provider,
+            "active_ai_model": current.active_ai_model(),
+            "ai_periodic_scope": current.ai_periodic_scope,
+            "symbols": list(current.watchlist()),
             "results": [{**row, "execution": executions.get(row.get("id"))} for row in rows],
             "open_symbols": [p["symbol"] for p in state.store.list_positions(status="OPEN")],
             "auto_trade": state.store.trader_account()["auto_trade"],
         }
+
+    @app.post("/api/automation/run-now", status_code=202)
+    async def automation_run_now():
+        started = state.automation.get("last_cycle_started") or 0
+        finished = state.automation.get("last_cycle_finished") or 0
+        if state.automation.get("state") == "running" and started > finished:
+            return {"triggered": False, "already_running": True, "detail": "Vòng quét tự động đang chạy"}
+        state.automation_trigger.set()
+        return {"triggered": True, "already_running": False, "detail": "Đã kích hoạt vòng quét tự động ngay"}
 
     @app.get("/api/risk/status")
     async def risk_status():
@@ -654,6 +848,286 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         if session.strip():
             return state.store.session_turns(session.strip())
         return state.store.agent_turns(2**62, limit)
+
+    @app.get("/api/chatgpt-web/status")
+    async def chatgpt_web_status():
+        return {
+            **browser_status_summary(),
+            "active_sessions": state.chatgpt_bridge.active_count(),
+            "recent_qa_count": len(state.store.history("agent_qa", 20)),
+        }
+
+    @app.post("/api/chatgpt-web/open-incognito")
+    async def chatgpt_web_open_incognito(body: ChatGPTOpenRequest):
+        copied = False
+        if body.copy_text:
+            copied = copy_text_to_clipboard(body.copy_text)
+        try:
+            launched = launch_incognito_browser(body.browser, url=CHATGPT_WEB_URL)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {**launched, "copied": copied}
+
+    @app.post("/api/chatgpt-web/signal/prepare")
+    async def chatgpt_web_signal_prepare(body: ChatGPTSignalPrepareRequest):
+        return await state.chatgpt_bridge.prepare_signal(body.symbol, settings(), state.market, state.store)
+
+    @app.post("/api/chatgpt-web/signal/apply")
+    async def chatgpt_web_signal_apply(body: ChatGPTSignalApplyRequest):
+        current = settings()
+        try:
+            return await state.chatgpt_bridge.apply_signal(
+                body.bridge_id,
+                body.raw_response,
+                market=state.market,
+                store=state.store,
+                telegram=state.telegram,
+                settings=current,
+                notify=body.notify,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except AgentError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    async def _build_qa_context_and_prompt(body: ChatGPTQAPrepareRequest | ChatGPTAutoQARequest) -> dict:
+        current = settings()
+        sym = body.symbol
+        market_ctx = None
+        trader_ctx = None
+        risk_ctx = None
+        summary_parts: list[str] = []
+
+        if body.include_market:
+            snap = await state.market.snapshot(sym)
+            regime_state = detect_regime(snap)
+            raw_plans = plans(snap, current.min_rr, regime_state["regime"])
+            filtered_plans, _ = filter_plans_by_regime(raw_plans, regime_state, snap, current.min_rr)
+            eligible, _, _ = eligible_deterministic_plans(
+                filtered_plans,
+                regime_state,
+                snap,
+                strict_mode=current.deterministic_strict,
+                futures_oi_mark_filter=current.futures_oi_mark_filter,
+            )
+            frames = snap.get("timeframes") or {}
+            market_ctx = {
+                "as_of": snap.get("as_of"),
+                "regime": regime_state,
+                "timeframes": {
+                    tf: {
+                        "last_closed_at": frame.get("last_closed_at"),
+                        "indicators": frame.get("indicators") or {},
+                        "bias": (frame.get("structure") or {}).get("bias"),
+                        "latest_event": ((frame.get("structure") or {}).get("events") or [None])[-1],
+                    }
+                    for tf, frame in frames.items()
+                    if isinstance(frame, dict)
+                },
+                "futures": {
+                    k: v
+                    for k, v in (snap.get("futures") or {}).items()
+                    if k in ("funding", "oi_context", "taker", "order_book") and v is not None
+                },
+                "eligible_plans": {
+                    pid: {
+                        "direction": p.get("direction"),
+                        "trigger_kind": p.get("trigger_kind"),
+                        "entry": p.get("entry"),
+                        "stop": p.get("stop"),
+                        "tp1": p.get("tp1"),
+                        "target": p.get("target"),
+                        "risk_reward": p.get("risk_reward"),
+                    }
+                    for pid, p in eligible.items()
+                },
+            }
+            close_15m = ((frames.get("15m") or {}).get("indicators") or {}).get("close")
+            summary_parts.append(
+                f"Thị trường {sym} (Close 15m: {close_15m} · Regime: {regime_state.get('regime')} · {len(eligible)} kịch bản đạt lọc)"
+            )
+
+        if body.include_trader:
+            t_state = await state.trader.state(max_age=0.75)
+            acc = t_state.get("account") or {}
+            open_pos = t_state.get("open_positions") or []
+            trader_ctx = {
+                "execution_mode": current.execution_mode,
+                "account": {
+                    "cash": acc.get("cash"),
+                    "equity": acc.get("equity"),
+                    "initial_capital": acc.get("initial_capital"),
+                    "auto_trade": acc.get("auto_trade"),
+                    "risk_profile": acc.get("risk_profile"),
+                    "max_risk_pct": acc.get("max_risk_pct"),
+                    "max_leverage": acc.get("max_leverage"),
+                    "kill_switch": acc.get("kill_switch"),
+                },
+                "open_positions": [
+                    {
+                        "symbol": p.get("symbol"),
+                        "direction": p.get("direction"),
+                        "entry": p.get("entry"),
+                        "stop": p.get("stop"),
+                        "target": p.get("target"),
+                        "mark_price": p.get("mark_price"),
+                        "unrealized_pnl": p.get("unrealized_pnl"),
+                        "tp1_hit": p.get("tp1_hit"),
+                    }
+                    for p in open_pos
+                ],
+            }
+            summary_parts.append(
+                f"Ví Trader ({current.execution_mode.upper()} · {len(open_pos)} vị thế mở)"
+            )
+
+        if body.include_risk:
+            open_positions = await state.trader.value_open_positions()
+            now_ms = time.time_ns() // 1_000_000
+            risk_ctx = evaluate_circuit_breaker(
+                state.store.trader_account(),
+                open_positions,
+                closed_stats=state.store.closed_stats(now_ms),
+                now_ms=now_ms,
+            )
+            summary_parts.append("Risk Guard")
+
+        prompt = build_qa_prompt(
+            symbol=sym,
+            question=body.question,
+            market_context=market_ctx,
+            trader_context=trader_ctx,
+            risk_context=risk_ctx,
+        )
+        return {
+            "symbol": sym,
+            "question": body.question.strip(),
+            "prompt": prompt,
+            "char_count": len(prompt),
+            "context_summary": " · ".join(summary_parts) or "Không đính kèm ngữ cảnh bổ sung",
+            "chatgpt_url": CHATGPT_WEB_URL,
+            "created_at": time.time_ns() // 1_000_000,
+        }
+
+    @app.post("/api/chatgpt-web/qa/prepare")
+    async def chatgpt_web_qa_prepare(body: ChatGPTQAPrepareRequest):
+        return await _build_qa_context_and_prompt(body)
+
+    @app.post("/api/chatgpt-web/auto/signal", status_code=202)
+    async def chatgpt_web_auto_signal(body: ChatGPTAutoSignalRequest):
+        try:
+            return await state.chatgpt_auto.start_signal_job(
+                symbol=body.symbol,
+                browser_id=body.browser,
+                notify=body.notify,
+                settings=settings(),
+                market=state.market,
+                store=state.store,
+                bridge=state.chatgpt_bridge,
+                telegram=state.telegram,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/chatgpt-web/auto/qa", status_code=202)
+    async def chatgpt_web_auto_qa(body: ChatGPTAutoQARequest):
+        prep = await _build_qa_context_and_prompt(body)
+        try:
+            return await state.chatgpt_auto.start_qa_job(
+                symbol=prep["symbol"],
+                question=prep["question"],
+                prompt=prep["prompt"],
+                prep=prep,
+                browser_id=body.browser,
+                store=state.store,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/chatgpt-web/auto/{job_id}")
+    async def chatgpt_web_auto_status(job_id: str):
+        job = state.chatgpt_auto.get_job(job_id)
+        if not job:
+            raise HTTPException(404, "Không tìm thấy phiên ChatGPT Web tự động")
+        return job
+
+    @app.post("/api/chatgpt-web/auto/{job_id}/resume")
+    async def chatgpt_web_auto_resume(job_id: str):
+        try:
+            return state.chatgpt_auto.resume_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/chatgpt-web/auto/{job_id}/cancel")
+    async def chatgpt_web_auto_cancel(job_id: str):
+        try:
+            return await state.chatgpt_auto.cancel_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.post("/api/chatgpt-web/qa/save")
+    async def chatgpt_web_qa_save(body: ChatGPTQASaveRequest):
+        now_ms = time.time_ns() // 1_000_000
+        payload = {
+            "symbol": body.symbol,
+            "question": body.question.strip(),
+            "prompt": body.prompt,
+            "answer": body.answer.strip(),
+            "provider": "chatgpt_web",
+            "model": CHATGPT_WEB_MODEL_LABEL,
+            "created_at": now_ms,
+        }
+        record_id = state.store.save("agent_qa", body.symbol, payload)
+        state.store.save_agent_turn(
+            f"qa-{record_id}",
+            body.symbol,
+            "chatgpt_web_qa",
+            CHATGPT_WEB_MODEL_LABEL,
+            "chatgpt_web",
+            "assistant",
+            now_ms,
+            0,
+            {
+                "instructions": "ChatGPT Web Incognito Q&A",
+                "input": {"question": payload["question"]},
+                "output": {"answer": payload["answer"]},
+                "error": None,
+            },
+        )
+        state.store.add_log(body.symbol, "AI", f"Đã lưu hỏi đáp ChatGPT Ẩn danh ({body.symbol})", level="INFO")
+        return {"id": record_id, **payload}
+
+    @app.get("/api/chatgpt-web/qa/history")
+    async def chatgpt_web_qa_history(
+        symbol: str = Query("", max_length=24),
+        limit: int = Query(20, ge=1, le=50),
+    ):
+        rows = state.store.history("agent_qa", limit, 0, symbol=symbol)
+        items = []
+        for row in rows:
+            detail = state.store.get(row["id"])
+            payload = (detail or {}).get("payload") or {}
+            items.append({
+                "id": row["id"],
+                "symbol": row["symbol"],
+                "created_at": row["created_at"],
+                "question": payload.get("question") or "",
+                "answer": payload.get("answer") or "",
+                "prompt": payload.get("prompt") or "",
+                "model": payload.get("model") or CHATGPT_WEB_MODEL_LABEL,
+            })
+        return items
+
+    @app.delete("/api/chatgpt-web/qa/{record_id}", status_code=204)
+    async def chatgpt_web_qa_delete(record_id: str):
+        if not state.store.delete_record(record_id, kind="agent_qa"):
+            raise HTTPException(404, "Không tìm thấy bản ghi hỏi đáp")
 
     @app.delete("/api/logs", status_code=204)
     async def delete_logs():

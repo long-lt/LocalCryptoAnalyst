@@ -129,6 +129,7 @@ const sections = {
   trader: [["trader", "Bot Trader"]],
   market: [["market", "Thị trường"]],
   analysis: [["analysis", "Tín hiệu"], ["history", "Lịch sử tín hiệu"]],
+  agent: [["agent", "AI Agent (ChatGPT Ẩn danh)"]],
   backtest: [["backtest", "Strategy Replay"], ["backtest-history", "Lịch sử replay"]],
   settings: [["settings", "Cấu hình Bot"], ["users", "Telegram"], ["logs", "Nhật ký Bot"], ["alert-history", "Lịch sử thông báo"]],
 };
@@ -195,6 +196,14 @@ function renderCycle(data, scanning) {
     }
   }
   $("cycle-state").textContent = state;
+  if ($("cycle-ai-badge")) {
+    const scopeMap = {eligible: "đạt lọc", candidates: "đạt R/R", all: "toàn bộ"};
+    const aiText = data.ai_provider && data.ai_provider !== "off"
+      ? `AI: ${data.active_ai_model || data.ai_provider} (${scopeMap[data.ai_periodic_scope] || "đạt lọc"})`
+      : "Deterministic Core";
+    $("cycle-ai-badge").textContent = aiText;
+    $("cycle-ai-badge").className = `badge ${data.ai_provider && data.ai_provider !== "off" ? "done" : ""}`;
+  }
   $("cycle-step").textContent = active ? [active.symbol, active.step, active.output].filter(Boolean).join(" · ")
     : data.cycle_error || (data.next_cycle_at ? "Lần quét kế tiếp " + time(data.next_cycle_at) : state);
   const cycle = data.last_cycle;
@@ -206,7 +215,11 @@ function renderCycle(data, scanning) {
     const link = el("a", row.symbol);
     if (row.id) link.href = "#record/" + encodeURIComponent(row.id);
     const conclusion = el("div");
-    conclusion.append(el("strong", row.direction || "Lỗi", "badge " + dirBadgeCls(row.direction)), el("div", row.summary || row.error || ""));
+    const headRow = el("div", null, "decision-title");
+    headRow.append(el("strong", row.direction || "Lỗi", "badge " + dirBadgeCls(row.direction)));
+    if (row.decision_mode === "ai_agent") headRow.append(el("span", row.model || "AI Agent", "badge done"));
+    else if (row.decision_mode === "deterministic_fallback") headRow.append(el("span", "Fallback", "badge blocked"));
+    conclusion.append(headRow, el("div", row.summary || row.error || ""));
     return [link, conclusion, paper, delivery[row.telegram] || "—"];
   });
   $("cycle-results").replaceChildren(rows.length ? table(["Mã", "Kết luận", "Trader", "Telegram"], rows)
@@ -286,6 +299,7 @@ function route() {
       loadLatestAnalysis($("analysis-symbol").value);
     }
   }
+  if (id === "agent") loadAgentBridge();
   if (id === "history") {
     const picker = $("history-kind");
     picker.closest("label").hidden = Boolean(historyKind);
@@ -318,6 +332,19 @@ $("method-symbol").addEventListener("change", event => {
   const symbol = event.target.value;
   $("method-record").textContent = symbol + " · Đang tải kết quả…";
   syncSelectedMethods();
+});
+$("cycle-run-now")?.addEventListener("click", async () => {
+  const btn = $("cycle-run-now");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("automation/run-now", "POST");
+    $("cycle-step").textContent = res.detail || "Đã kích hoạt vòng quét tự động.";
+    await refreshOperations();
+  } catch (err) {
+    $("cycle-step").textContent = err.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 });
 $("nav-toggle")?.addEventListener("click", toggleMobileNav);
 $("nav-backdrop")?.addEventListener("click", closeMobileNav);

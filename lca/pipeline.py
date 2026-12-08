@@ -38,12 +38,20 @@ class Pipeline:
         self.agent_council = agent_council
 
     async def analyze(self, symbol, settings, universe=None, on_step=None, *, periodic=False, sleeve=_SLEEVE_UNSET, rotation=None):
-        _ = periodic
         symbol = analysis_symbol(symbol)
         session = uuid4().hex
-        return await self._analyze(symbol, settings, universe, on_step, session=session, sleeve=sleeve, rotation=rotation)
+        return await self._analyze(
+            symbol,
+            settings,
+            universe,
+            on_step,
+            session=session,
+            periodic=periodic,
+            sleeve=sleeve,
+            rotation=rotation,
+        )
 
-    async def _analyze(self, symbol, settings, universe, on_step, *, session, sleeve=_SLEEVE_UNSET, rotation=None):
+    async def _analyze(self, symbol, settings, universe, on_step, *, session, periodic=False, sleeve=_SLEEVE_UNSET, rotation=None):
         trace = []
         if sleeve is _SLEEVE_UNSET:
             active_sleeve = None
@@ -248,8 +256,18 @@ class Pipeline:
             details={"strict_mode": strict_mode, "futures_oi_mark_filter": fut_filter, "notes": det_notes},
         )
 
+        periodic_scope = getattr(settings, "ai_periodic_scope", "eligible")
+        if periodic:
+            if periodic_scope == "all":
+                should_run_ai = not issues
+            elif periodic_scope == "candidates":
+                should_run_ai = not issues and bool(proposals)
+            else:
+                should_run_ai = det_ready
+        else:
+            should_run_ai = det_ready or (not issues and ai_provider == "chatgpt_web")
         if ai_provider != "off":
-            if det_ready:
+            if should_run_ai:
                 council = self.agent_council or AgentCouncil(LLMClient(store=self.store))
                 method("ai", "running", f"Đang chạy {model_label}…")
 
@@ -266,12 +284,18 @@ class Pipeline:
                         proposals=eligible_proposals,
                         settings=settings,
                         on_event=on_ai_event,
+                        deterministic_blocks=det_blocks,
                     )
                     result["attempts"] = ai_res["attempts"]
                     decision = ai_res["decision"]
                     result["summary"] = ai_res["summary"]
                     result["decision_mode"] = "ai_agent"
-                    result["prompt_version"] = AGENT_PROMPT_VERSION
+                    if ai_provider == "chatgpt_web":
+                        from .chatgpt_web import CHATGPT_WEB_PROMPT_VERSION
+
+                        result["prompt_version"] = CHATGPT_WEB_PROMPT_VERSION
+                    else:
+                        result["prompt_version"] = AGENT_PROMPT_VERSION
                     method("ai", "done", f"{decision['direction']} · {decision.get('ai_verdict') or '—'}")
                 except AgentError as exc:
                     self.store.add_log(symbol, "AI", f"AI Agent không khả dụng ({exc})", level="WARN")
