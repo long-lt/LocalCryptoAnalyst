@@ -874,6 +874,7 @@ class ChatGPTWebBridge:
                 result["notification"] = await telegram.analysis(settings, result, dedup=False)
             except Exception as exc:
                 logging.getLogger("lca").warning("Failed to send Telegram notification for analysis %s: %s", result["id"], exc)
-                result["notification"] = {"sent": False, "error": f"Không thể gửi thông báo Telegram: {exc}"}
+                result["notification"] = "failed"
+                result["notification_error"] = f"Không thể gửi thông báo Telegram: {exc}"
 
         return result

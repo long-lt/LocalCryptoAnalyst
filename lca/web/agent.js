@@ -20,7 +20,8 @@ const agentBridgeState = {
   isDefaultAiProvider: false,
   autoJobId: "",
   autoJobActive: false,
-  autoPollInFlight: false,
+  autoPollInFlightJobId: "",
+  autoPollGen: 0,
   autoPollFailures: 0,
   autoTimer: null,
 };
@@ -346,13 +347,21 @@ const MAX_AUTO_POLL_RETRIES = 5;
 
 async function pollAutoJob(jobId) {
   stopAutoPolling();
-  if (!jobId || agentBridgeState.autoJobId !== jobId || !agentBridgeState.autoJobActive || agentBridgeState.autoPollInFlight) {
+  if (
+    !jobId
+    || agentBridgeState.autoJobId !== jobId
+    || !agentBridgeState.autoJobActive
+    || agentBridgeState.autoPollInFlightJobId === jobId
+  ) {
     return;
   }
-  agentBridgeState.autoPollInFlight = true;
+  const myGen = ++agentBridgeState.autoPollGen;
+  agentBridgeState.autoPollInFlightJobId = jobId;
   try {
     const job = await api("chatgpt-web/auto/" + encodeURIComponent(jobId));
-    if (agentBridgeState.autoJobId !== jobId || !agentBridgeState.autoJobActive) return;
+    if (agentBridgeState.autoJobId !== jobId || !agentBridgeState.autoJobActive || agentBridgeState.autoPollGen !== myGen) {
+      return;
+    }
     agentBridgeState.autoPollFailures = 0;
     renderAutoJob(job);
     if (AUTO_TERMINAL_STATES.has(job.status)) {
@@ -362,7 +371,9 @@ async function pollAutoJob(jobId) {
     }
     agentBridgeState.autoTimer = setTimeout(() => pollAutoJob(jobId), 1000);
   } catch (err) {
-    if (agentBridgeState.autoJobId !== jobId || !agentBridgeState.autoJobActive) return;
+    if (agentBridgeState.autoJobId !== jobId || !agentBridgeState.autoJobActive || agentBridgeState.autoPollGen !== myGen) {
+      return;
+    }
     stopAutoPolling();
     const isMissing = /404|Không tìm thấy/i.test(String(err?.message || ""));
     if (isMissing) {
@@ -396,7 +407,9 @@ async function pollAutoJob(jobId) {
       },
     );
   } finally {
-    agentBridgeState.autoPollInFlight = false;
+    if (agentBridgeState.autoPollGen === myGen) {
+      agentBridgeState.autoPollInFlightJobId = "";
+    }
   }
 }
 
@@ -747,7 +760,7 @@ async function loadAgentBridge() {
     agentBridgeState.autoJobId
     && agentBridgeState.autoJobActive
     && !agentBridgeState.autoTimer
-    && !agentBridgeState.autoPollInFlight
+    && agentBridgeState.autoPollInFlightJobId !== agentBridgeState.autoJobId
   ) {
     agentBridgeState.autoPollFailures = 0;
     pollAutoJob(agentBridgeState.autoJobId);

@@ -748,6 +748,8 @@ def test_review_hardening_gate_url_firefox_auto_cancel_and_lock_release(tmp_path
     assert store.session_turns(f"qa-{qa_id}") == []
 
     # 7. Driver AgentError (e.g., Chromium launch failure) must end as failed, not needs_manual_fix
+    from lca.agents import AgentError
+
     async def _broken_driver(**kwargs):
         raise AgentError("Chromium launch failed")
 
@@ -770,6 +772,7 @@ def test_review_hardening_gate_url_firefox_auto_cancel_and_lock_release(tmp_path
         await asyncio.sleep(0.05)
         snap = runner_fail.get_job(job["id"])
         assert snap["status"] == "failed"
+        assert "Chromium launch failed" in (snap.get("error") or "")
 
     asyncio.run(_run_driver_agent_error())
 
