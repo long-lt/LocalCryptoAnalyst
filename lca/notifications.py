@@ -508,6 +508,27 @@ class Telegram:
         ]
         return "\n".join(lines)
 
+    def _wallet_cash(self, cash_after=None):
+        if isinstance(cash_after, (int, float)) and not isinstance(cash_after, bool) and isfinite(cash_after):
+            return float(cash_after)
+        if self.store is not None and hasattr(self.store, "trader_account"):
+            try:
+                acct = self.store.trader_account()
+                if isinstance(acct, dict) and isinstance(acct.get("cash"), (int, float)) and isfinite(acct["cash"]):
+                    return float(acct["cash"])
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def _trade_mode_title(pos: dict) -> str:
+        mode = str((pos or {}).get("execution_mode") or "paper").lower()
+        if mode == "live":
+            return "LIVE TRADE"
+        if mode == "testnet":
+            return "TESTNET TRADE"
+        return "PAPER TRADE"
+
     def format_tp1_hit(
         self,
         pos,
@@ -518,58 +539,61 @@ class Telegram:
         tp1_exit_fee,
         old_stop,
         new_stop,
+        cash_after=None,
     ):
         _ = tp1_exit_fee
         symbol = str(pos["symbol"])
         base = _base_asset(symbol)
         direction = pos["direction"]
         dot = _dir_dot(direction)
+        mode_title = self._trade_mode_title(pos)
+        pnl_val = float(tp1_realized_pnl or 0.0)
+        pnl_label = "Lãi TP1" if pnl_val >= 0 else "Lỗ TP1"
+        res_emoji = "🟢" if pnl_val >= 0 else "🔴"
+        wallet_cash = self._wallet_cash(cash_after)
+        sl_note = "(Breakeven)" if new_stop != old_stop else "(giữ nguyên)"
+
         lines = [
-            "🎯 <b>TP1 HIT (PARTIAL)</b>",
-            f"{escape(symbol)} | {escape(direction)} {dot}",
+            f"🏁 <b>{mode_title}</b> - {escape(symbol)} | {escape(direction)} {dot}",
+            f"{res_emoji} <b>Chốt lời TP1 (Chốt 1 phần)</b>",
             "",
-            f"• Closed: <code>{_fmt_qty(closed_qty)} {escape(base)}</code> @ <code>{_fmt_price(tp1_price)}</code>",
-            f"• Remaining: <code>{_fmt_qty(pos['quantity'])} {escape(base)}</code>",
-            f"• TP1 Net PnL: <code>{_fmt_money_unit(tp1_realized_pnl, signed=True)}</code>",
-            f"• SL Updated: <code>{_fmt_price(old_stop)}</code> → <code>{_fmt_price(new_stop)}</code> "
-            + ("(Breakeven)" if new_stop != old_stop else "(chưa dời)"),
-            f"• Next Target (TP2): <code>{_fmt_price(pos['target'])}</code>",
-            "",
-            f"🔗 Signal ID: <code>{escape(str(pos['analysis_id']))}</code>",
-            f"🆔 Trade ID: <code>{escape(str(pos['id']))}</code>",
-            "",
-            "🤖 Vị thế vẫn đang mở và được theo dõi tới TP2.",
+            "💰 <b>TRADE RESULT</b>",
+            f"• Entry: <code>{_fmt_price(pos.get('entry'))}</code> -&gt; Exit (TP1): <code>{_fmt_price(tp1_price)}</code>",
+            f"• Quantity: <code>{_fmt_qty(closed_qty)} {escape(base)}</code> (còn <code>{_fmt_qty(pos['quantity'])} {escape(base)}</code>)",
+            f"• {pnl_label}: <code>{_fmt_money_unit(pnl_val, signed=True)}</code>",
+            f"• SL mới: <code>{_fmt_price(new_stop)}</code> {sl_note}",
         ]
+        if wallet_cash is not None:
+            lines.append(f"💼 <b>TỔNG VÍ:</b> <code>{_fmt_money_unit(wallet_cash)}</code>")
         return "\n".join(lines)
 
     def format_paper_trade_closed(self, pos, *, cash_after=None):
-        _ = cash_after
         symbol = str(pos["symbol"])
         base = _base_asset(symbol)
         direction = pos["direction"]
         dot = _dir_dot(direction)
+        mode_title = self._trade_mode_title(pos)
         reason = pos.get("close_reason") or "MANUAL"
         has_tp1 = pos.get("tp1") is not None
         tp1_hit = bool(pos.get("tp1_hit"))
 
         if reason == "TP":
-            reason_label = "TP2" if has_tp1 else "TP"
+            action_label = "Chốt lời (Chốt hết TP2)" if has_tp1 else "Chốt lời (Chốt hết)"
         elif reason == "SL":
-            reason_label = "SL (Breakeven)" if tp1_hit else "SL"
+            action_label = "Cắt lỗ (Hòa vốn sau TP1)" if tp1_hit else "Cắt lỗ (SL)"
         elif reason == "OPPOSITE_SIGNAL":
-            reason_label = "Opposite 15m Signal"
+            action_label = "Đóng lệnh (Tín hiệu đảo chiều)"
         elif reason == "REGIME_DISLOCATED":
-            reason_label = "Regime DISLOCATED"
+            action_label = "Đóng khẩn (Regime DISLOCATED)"
         elif reason == "KILL_SWITCH":
-            reason_label = "Kill Switch"
+            action_label = "Đóng khẩn (Kill Switch)"
         elif reason == "EXCHANGE_SYNC":
-            reason_label = "Exchange SL/TP Sync"
+            action_label = "Đóng lệnh (Đối soát sàn)"
         elif reason == "MANUAL":
-            reason_label = "Manual"
+            action_label = "Đóng thủ công"
         else:
-            reason_label = str(reason)
+            action_label = f"Đóng lệnh ({reason})"
 
-        sign = 1 if direction == "LONG" else -1
         avg_entry = float(pos["entry"])
         rem_qty = float(pos["quantity"])
         final_exit = float(pos.get("exit_price") if pos.get("exit_price") is not None else avg_entry)
@@ -579,60 +603,30 @@ class Telegram:
             tp1_price = float(pos["tp1_price"])
             total_qty = tp1_qty + rem_qty
             avg_exit = (tp1_qty * tp1_price + rem_qty * final_exit) / total_qty if total_qty > 0 else final_exit
-            gross_pnl = sign * (tp1_price - avg_entry) * tp1_qty + sign * (final_exit - avg_entry) * rem_qty
         else:
             total_qty = float(pos.get("initial_quantity") if pos.get("initial_quantity") is not None else rem_qty)
             avg_exit = final_exit
-            gross_pnl = sign * (final_exit - avg_entry) * total_qty
 
-        total_fees = float(pos.get("entry_fee") or 0.0) + float(pos.get("exit_fee") or 0.0)
-        funding_net = float(pos.get("funding_net") or 0.0)
         net_pnl = float(pos.get("realized_pnl") or 0.0)
-        init_margin = float(pos.get("initial_margin") if pos.get("initial_margin") is not None else pos["margin"])
-        roi_pct = (net_pnl / init_margin * 100.0) if init_margin > 0 else None
-        init_risk = pos.get("initial_risk_amount") if pos.get("initial_risk_amount") is not None else pos.get("risk_amount")
-        realized_r = (net_pnl / float(init_risk)) if isinstance(init_risk, (int, float)) and init_risk > 0 else None
-        held_ms = (
-            (pos["closed_at"] - pos["opened_at"])
-            if pos.get("closed_at") is not None and pos.get("opened_at") is not None
-            else None
-        )
-
         if net_pnl > 0:
-            result_code, res_emoji, res_text = "WIN", "🟢", "PROFITABLE TRADE"
+            res_emoji, res_text, pnl_label = "🟢", "CLOSED AT WIN", "Lãi"
         elif net_pnl < 0:
-            result_code, res_emoji, res_text = "LOSS", "🔴", "CLOSED AT LOSS"
+            res_emoji, res_text, pnl_label = "🔴", "CLOSED AT LOSS", "Lỗ"
         else:
-            result_code, res_emoji, res_text = "BREAKEVEN", "⚪", "BREAKEVEN"
+            res_emoji, res_text, pnl_label = "⚪", "BREAKEVEN", "Hòa vốn"
 
+        wallet_cash = self._wallet_cash(cash_after)
         lines = [
-            "🏁 <b>PAPER TRADE CLOSED</b>",
-            f"{escape(symbol)} | {escape(direction)} {dot}",
-            "",
-            f"<code>{result_code}</code>",
+            f"🏁 <b>{mode_title}</b> - {escape(symbol)} | {escape(direction)} {dot}",
+            f"{res_emoji} <b>{escape(action_label)} · {res_text}</b>",
             "",
             "💰 <b>TRADE RESULT</b>",
-            f"• Entry: <code>{_fmt_price(avg_entry)}</code>",
-            f"• Exit: <code>{_fmt_price(avg_exit)}</code>",
+            f"• Entry: <code>{_fmt_price(avg_entry)}</code> -&gt; Exit: <code>{_fmt_price(avg_exit)}</code>",
             f"• Quantity: <code>{_fmt_qty(total_qty)} {escape(base)}</code>",
-            f"• Close Reason: <code>{escape(reason_label)}</code>",
-            *([f"• Trigger: <code>{escape(str(pos['close_note']))}</code>"] if pos.get("close_note") else []),
-            "",
-            "📊 <b>PERFORMANCE</b>",
-            f"• Gross PnL: <code>{_fmt_money_unit(gross_pnl, signed=True)}</code>",
-            f"• Trading Fees: <code>{_fmt_money_unit(total_fees)}</code>",
-            f"• Funding: <code>{_fmt_money_unit(funding_net, signed=True)}</code>",
-            f"• Net PnL: <code>{_fmt_money_unit(net_pnl, signed=True)}</code>",
-            f"• ROI (Margin): <code>{_fmt_pct_unit(roi_pct, signed=True)}</code>",
-            f"• Result: <code>{f'{realized_r:+.2f}R' if realized_r is not None else '—'}</code>",
-            "",
-            f"⏱ Duration: <code>{_fmt_duration(held_ms)}</code>",
-            f"🔗 Signal ID: <code>{escape(str(pos['analysis_id']))}</code>",
-            *([f"🔗 Trigger Analysis: <code>{escape(str(pos['close_analysis_id']))}</code>"] if pos.get("close_analysis_id") else []),
-            f"🆔 Trade ID: <code>{escape(str(pos['id']))}</code>",
-            "",
-            f"{res_emoji} <b>{res_text}</b>",
+            f"• {pnl_label}: <code>{_fmt_money_unit(net_pnl, signed=True)}</code>",
         ]
+        if wallet_cash is not None:
+            lines.append(f"💼 <b>TỔNG VÍ:</b> <code>{_fmt_money_unit(wallet_cash)}</code>")
         return "\n".join(lines)
 
     async def analysis(self, settings, result, *, dedup: bool = True):
