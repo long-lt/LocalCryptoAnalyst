@@ -455,7 +455,7 @@ class Telegram:
             return f"🟡 <b>{symbol} | NO TRADE</b>\n{escape(str(reason)[:240])}"
         return self.format_new_signal(result, settings=settings, account=account)
 
-    def format_paper_trade_opened(self, pos, *, record=None, mark_price=None):
+    def format_paper_trade_opened(self, pos, *, record=None, mark_price=None, cash_after=None):
         _ = record
         symbol = str(pos["symbol"])
         base = _base_asset(symbol)
@@ -473,12 +473,12 @@ class Telegram:
         pnl_pct = (unrealized_pnl / margin * 100.0) if margin else None
         tp1 = pos.get("tp1")
         tp2 = pos["target"]
-        risk_pct = pos.get("risk_pct")
-        risk_pct_txt = f"{risk_pct:g}%" if isinstance(risk_pct, (int, float)) and isfinite(risk_pct) else "—"
+        mode_title = self._trade_mode_title(pos)
+        wallet_cash = self._wallet_cash(cash_after, pos=pos)
 
         lines = [
-            "✅ <b>PAPER TRADE OPENED</b>",
-            f"{escape(symbol)} | {escape(direction)} {dot}",
+            f"✅ <b>{mode_title} OPENED</b>",
+            f"{dot} <b>{escape(direction)}: {escape(symbol)}</b>",
             "",
             "💰 <b>EXECUTION</b>",
             f"• Entry: <code>{_fmt_price(fill_price)}</code>",
@@ -495,22 +495,18 @@ class Telegram:
             f"• Mark Price: <code>{_fmt_price(cur_mark)}</code>",
             f"• Unrealized PnL: <code>{_fmt_money_unit(unrealized_pnl, signed=True)}</code>",
             f"• PnL: <code>{_fmt_pct_unit(pnl_pct, signed=True)}</code>",
-            "",
-            f"🛡 Account Risk: <code>{escape(risk_pct_txt)}</code>",
-            f"💸 Estimated Fees: <code>{_fmt_money_unit(entry_fee)}</code>",
-            "",
-            f"⏱ Opened: <code>{_fmt_time(pos.get('opened_at'))}</code>",
-            f"🔗 Signal ID: <code>{escape(str(pos['analysis_id']))}</code>",
-            f"🆔 Trade ID: <code>{escape(str(pos['id']))}</code>",
-            "",
-            "🤖 Paper Trader đang theo dõi vị thế.",
-            "⚠️ Giao dịch mô phỏng, không sử dụng tiền thật.",
         ]
+        if wallet_cash is not None:
+            lines.extend(["", f"💼 <b>TỔNG VÍ:</b> <code>{_fmt_money_unit(wallet_cash)}</code>"])
         return "\n".join(lines)
 
-    def _wallet_cash(self, cash_after=None):
+    def _wallet_cash(self, cash_after=None, *, pos=None):
         if isinstance(cash_after, (int, float)) and not isinstance(cash_after, bool) and isfinite(cash_after):
             return float(cash_after)
+        mode_key = str((pos or {}).get("execution_mode") or "paper").lower()
+        if mode_key != "paper":
+            # Never fall back to fake local SQLite paper cash for Binance Demo/Live trades.
+            return None
         if self.store is not None and hasattr(self.store, "trader_account"):
             try:
                 acct = self.store.trader_account()
@@ -550,7 +546,7 @@ class Telegram:
         pnl_val = float(tp1_realized_pnl or 0.0)
         pnl_label = "Lãi TP1" if pnl_val >= 0 else "Lỗ TP1"
         res_emoji = "🟢" if pnl_val >= 0 else "🔴"
-        wallet_cash = self._wallet_cash(cash_after)
+        wallet_cash = self._wallet_cash(cash_after, pos=pos)
         sl_note = "(Breakeven)" if new_stop != old_stop else "(giữ nguyên)"
 
         lines = [
@@ -615,7 +611,7 @@ class Telegram:
         else:
             res_emoji, res_text, pnl_label = "⚪", "BREAKEVEN", "Hòa vốn"
 
-        wallet_cash = self._wallet_cash(cash_after)
+        wallet_cash = self._wallet_cash(cash_after, pos=pos)
         lines = [
             f"🏁 <b>{mode_title}</b> - {escape(symbol)} | {escape(direction)} {dot}",
             f"{res_emoji} <b>{escape(action_label)} · {res_text}</b>",
@@ -698,13 +694,13 @@ class Telegram:
             )
         return status
 
-    async def paper_trade_opened(self, settings, pos, *, record=None, mark_price=None, dedup: bool = True):
-        text = self.format_paper_trade_opened(pos, record=record, mark_price=mark_price)
+    async def paper_trade_opened(self, settings, pos, *, record=None, mark_price=None, cash_after=None, dedup: bool = True):
+        text = self.format_paper_trade_opened(pos, record=record, mark_price=mark_price, cash_after=cash_after)
         return await self._publish_tracked_trade(
             settings, pos, event_type="PAPER_OPENED", source_id=pos["id"], text=text, dedup=dedup,
         )
 
-    async def tp1_hit(self, settings, pos, *, closed_qty, tp1_price, tp1_realized_pnl, tp1_exit_fee, old_stop, new_stop, dedup: bool = True):
+    async def tp1_hit(self, settings, pos, *, closed_qty, tp1_price, tp1_realized_pnl, tp1_exit_fee, old_stop, new_stop, cash_after=None, dedup: bool = True):
         text = self.format_tp1_hit(
             pos,
             closed_qty=closed_qty,
@@ -713,6 +709,7 @@ class Telegram:
             tp1_exit_fee=tp1_exit_fee,
             old_stop=old_stop,
             new_stop=new_stop,
+            cash_after=cash_after,
         )
         return await self._publish_tracked_trade(
             settings, pos, event_type="TP1_HIT", source_id=f"{pos['id']}:tp1", text=text, dedup=dedup,

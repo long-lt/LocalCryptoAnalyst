@@ -337,6 +337,40 @@ class Trader:
                 self._report_once(("cleanup", sym_c, oid_c), sym_c, f"Chưa hủy được lệnh cũ {oid_c}: {exc}")
         self._pending_order_cleanups = still_pending
 
+    async def _telegram_wallet_balance(self, *, refresh: bool = True) -> float | None:
+        """Return real Binance Demo/Live wallet USDT balance for Telegram notifications (never fake local cash)."""
+        if getattr(self.broker, "mode", "paper") == "paper":
+            return self.store.trader_account()["cash"]
+        if refresh:
+            broker_client = getattr(self.broker, "binance", None)
+            if broker_client is not None and hasattr(broker_client, "signed") and broker_client.has_credentials():
+                try:
+                    rows = await broker_client.signed("GET", "/fapi/v2/balance")
+                    usdt = next(
+                        (b for b in (rows if isinstance(rows, list) else []) if isinstance(b, dict) and b.get("asset") == "USDT"),
+                        None,
+                    )
+                    if usdt is not None:
+                        wallet = float(usdt["balance"])
+                        available = float(usdt["availableBalance"])
+                        if isfinite(wallet) and isfinite(available):
+                            self._exchange_wallet = {
+                                "wallet": wallet,
+                                "available": available,
+                                "asset": "USDT",
+                                "as_of": time.time_ns() // 1_000_000,
+                                "mode": self.broker.mode,
+                            }
+                            self.invalidate_cache()
+                            return wallet
+                except Exception:
+                    pass
+        if isinstance(self._exchange_wallet, dict):
+            w = self._exchange_wallet.get("wallet")
+            if isinstance(w, (int, float)) and not isinstance(w, bool) and isfinite(w):
+                return float(w)
+        return None
+
     async def reconcile_exchange(self, settings=None):
         async with self._exec_lock:
             is_exchange = self.broker.mode != "paper"
@@ -429,7 +463,8 @@ class Trader:
                         level="WARN",
                     )
                 if self.telegram and settings:
-                    await self.telegram.paper_trade_closed(settings, closed, cash_after=self.store.trader_account()["cash"])
+                    wallet_bal = await self._telegram_wallet_balance(refresh=False)
+                    await self.telegram.paper_trade_closed(settings, closed, cash_after=wallet_bal)
 
             if is_exchange:
                 venue_blocked = bool(
@@ -917,7 +952,10 @@ class Trader:
             f"Đòn bẩy {leverage:g}x · Ký quỹ {margin:.2f} USDT",
         )
         if self.telegram and settings:
-            await self.telegram.paper_trade_opened(settings, pos, record=record, mark_price=fill_entry)
+            wallet_bal = await self._telegram_wallet_balance(refresh=True)
+            await self.telegram.paper_trade_opened(
+                settings, pos, record=record, mark_price=fill_entry, cash_after=wallet_bal,
+            )
         return pos
 
     async def process_pending(self, settings, symbols=ANALYSIS_SYMBOLS):
@@ -1053,6 +1091,7 @@ class Trader:
         for warning in move_warnings:
             self.store.add_log(pos["symbol"], "RISK", warning, level="WARN")
         if self.telegram and settings:
+            wallet_bal = await self._telegram_wallet_balance(refresh=True)
             await self.telegram.tp1_hit(
                 settings,
                 updated,
@@ -1062,6 +1101,7 @@ class Trader:
                 tp1_exit_fee=tp1_exit_fee,
                 old_stop=old_stop,
                 new_stop=new_stop,
+                cash_after=wallet_bal,
             )
         return updated
 
@@ -1133,8 +1173,8 @@ class Trader:
             level="WARN" if reason in ("SL", "REGIME_DISLOCATED", "OPPOSITE_SIGNAL", "KILL_SWITCH") else "INFO",
         )
         if self.telegram and settings:
-            cash_after = self.store.trader_account()["cash"]
-            await self.telegram.paper_trade_closed(settings, closed, cash_after=cash_after)
+            wallet_bal = await self._telegram_wallet_balance(refresh=True)
+            await self.telegram.paper_trade_closed(settings, closed, cash_after=wallet_bal)
         return closed
 
     async def _evaluate_position_intervention(self, pos, settings=None):

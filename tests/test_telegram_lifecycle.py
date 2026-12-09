@@ -267,10 +267,10 @@ def test_full_paper_lifecycle_notifications_tp1_partial_close_and_tp2_hit(tmp_pa
     assert "Trade ID" not in sig_msg
 
     assert "PAPER TRADE OPENED" in open_msg
-    assert "BTCUSDT | SHORT" in open_msg
+    assert "🔴 <b>SHORT: BTCUSDT</b>" in open_msg
     assert "• Entry: <code>99.6</code>" in open_msg
-    assert "UTC+7" in open_msg
-    assert analysis_id in open_msg and pos["id"] in open_msg
+    assert "TỔNG VÍ:" in open_msg
+    assert "LIVE PERFORMANCE" in open_msg
 
     # Partial TP1 must NEVER send CLOSED AT WIN/LOSS
     assert "Chốt lời TP1 (Chốt 1 phần)" in tp1_msg
@@ -439,8 +439,8 @@ def test_telegram_formatting_precision_units_and_vietnamese_localization(tmp_pat
     })
     _assert_valid_telegram_html(opened_text)
     assert "PAPER TRADE OPENED" in opened_text
+    assert "🔴 <b>SHORT: BTCUSDT</b>" in opened_text
     assert "• Entry: <code>53,071.9</code>" in opened_text
-    assert "UTC+7" in opened_text
     assert "— USDT" not in opened_text
 
     closed_text = tg.format_paper_trade_closed({
