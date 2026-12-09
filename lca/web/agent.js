@@ -134,24 +134,36 @@ function renderSymbolThreads(threads, watchlist = []) {
             const suggested = (agentState.desktopCurrentUrl || "").includes("/g/g-p-")
               ? agentState.desktopCurrentUrl
               : (item.project_url || "");
-            const url = prompt(
-              `Dán URL Project ChatGPT cho ${sym} (VD: https://chatgpt.com/g/g-p-.../project).\nMẹo: mở Project của ${sym} trên Tab 2 rồi bấm lại nút này để tự điền sẵn:`,
-              suggested,
-            );
+            const url = await showPromptDialog({
+              title: `URL Project ChatGPT cho ${sym}`,
+              lines: [
+                `Dán URL Project ChatGPT cho ${sym} (VD: https://chatgpt.com/g/g-p-.../project).`,
+                `Mẹo: mở Project của ${sym} trên Tab 2 rồi bấm lại nút này để tự điền sẵn.`,
+              ],
+              defaultValue: suggested,
+              placeholder: "https://chatgpt.com/g/g-p-.../project",
+              confirmLabel: "Lưu URL",
+            });
             if (url === null) return;
             try {
               await api(`chatgpt-web/threads/${encodeURIComponent(sym)}/project`, "PUT", {
                 project_url: url.trim() || null,
                 project_name: `LCA - ${sym}`,
               });
-              status("agent-status", `Đã lưu Project ChatGPT cho ${sym} vào SQLite DB.`);
+              status("agent-status", `Đã lưu Project ChatGPT cho ${sym}.`);
               await loadAgentBridge();
             } catch (err) {
               status("agent-status", err.message, true);
             }
           }, "secondary btn-xs"),
           button("Reset session", async () => {
-            if (!confirm(`Đóng session hiện tại của ${sym} và tạo session mới trong cùng Project ở lượt chạy tiếp theo?`)) return;
+            const ok = await showTraderConfirmDialog({
+              title: `Reset session ${sym}?`,
+              lines: [`Đóng session hiện tại của ${sym} và tạo session mới trong cùng Project ở lượt chạy tiếp theo.`],
+              confirmLabel: "Reset session",
+              confirmCls: "danger",
+            });
+            if (!ok) return;
             try {
               await api(`chatgpt-web/threads/${encodeURIComponent(sym)}?keep_project=true`, "DELETE");
               status("agent-status", `Đã reset session của ${sym} (giữ nguyên Project).`);
@@ -331,23 +343,71 @@ function renderQaPresets() {
   );
 }
 
+function normalizeAgentAnswer(raw) {
+  const text = String(raw || "").replace(/\r\n?/g, "\n").trim();
+  if (!text) return "";
+  const lines = text.split("\n");
+  const out = [];
+  let shortBurst = [];
+  const flushBurst = () => {
+    if (!shortBurst.length) return;
+    if (shortBurst.length >= 3) {
+      out.push(shortBurst.join(" "));
+    } else {
+      out.push(...shortBurst);
+    }
+    shortBurst = [];
+  };
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushBurst();
+      if (out.length && out[out.length - 1] !== "") out.push("");
+      continue;
+    }
+    const isStructural = /^([-*•#\d>|]|```)/.test(line) || line.length > 26;
+    if (isStructural) {
+      flushBurst();
+      out.push(line);
+    } else {
+      shortBurst.push(line);
+    }
+  }
+  flushBurst();
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+let agentQaVisibleCount = 5;
+
 async function loadAgentQaHistory() {
   const host = $("agent-qa-history");
+  const countBadge = $("agent-qa-count");
   if (!host) return;
   try {
     const items = await api("chatgpt-web/qa/history?limit=15");
+    if (countBadge) {
+      countBadge.hidden = !items.length;
+      countBadge.textContent = `${items.length} bản ghi`;
+    }
     if (!items.length) {
       host.replaceChildren(el("div", "Chưa có bản ghi hỏi đáp AI Agent nào.", "empty-state"));
       return;
     }
+    const visibleItems = items.slice(0, agentQaVisibleCount);
     const list = el("div", null, "agent-qa-list");
-    for (const item of items) {
+    for (const item of visibleItems) {
       const cardItem = el("div", null, "agent-qa-item");
       const head = el("div", null, "agent-qa-item-head");
       const titleWrap = el("div", null, "decision-title");
       titleWrap.append(el("strong", item.symbol), el("span", time(item.created_at), "step-meta"));
       const delBtn = button("Xóa", async () => {
-        if (!confirm("Xóa bản ghi hỏi đáp này?")) return;
+        const ok = await showTraderConfirmDialog({
+          title: "Xóa bản ghi hỏi đáp?",
+          lines: [`Bản ghi hỏi đáp cho ${item.symbol} sẽ bị xóa vĩnh viễn.`],
+          confirmLabel: "Xóa bản ghi",
+          confirmCls: "danger",
+        });
+        if (!ok) return;
         delBtn.disabled = true;
         try {
           await api("chatgpt-web/qa/" + encodeURIComponent(item.id), "DELETE");
@@ -358,11 +418,32 @@ async function loadAgentQaHistory() {
         }
       }, "danger btn-xs");
       head.append(titleWrap, delBtn);
-      cardItem.append(head, el("p", `Hỏi: ${item.question}`, "agent-qa-q"), el("pre", item.answer, "agent-qa-a"));
-      if (item.prompt) cardItem.append(detail("Xem Prompt ngữ cảnh đã gửi", item.prompt));
+
+      const normalizedAnswer = normalizeAgentAnswer(item.answer);
+      const ansEl = el("div", normalizedAnswer, "agent-qa-a");
+      const isLong = normalizedAnswer.length > 600 || normalizedAnswer.split("\n").length > 10;
+      const bodyNodes = [head, el("p", `Hỏi: ${item.question}`, "agent-qa-q"), ansEl];
+      if (isLong) {
+        const expandBtn = button("Mở rộng toàn bộ", () => {
+          const expanded = ansEl.classList.toggle("is-expanded");
+          expandBtn.textContent = expanded ? "Thu gọn" : "Mở rộng toàn bộ";
+        }, "secondary btn-xs agent-qa-expand");
+        bodyNodes.push(expandBtn);
+      }
+      if (item.prompt) bodyNodes.push(detail("Xem Prompt ngữ cảnh đã gửi", item.prompt));
+      cardItem.append(...bodyNodes);
       list.append(cardItem);
     }
-    host.replaceChildren(list);
+    const wrapperNodes = [list];
+    if (items.length > visibleItems.length) {
+      const moreWrap = el("div", null, "agent-qa-more");
+      moreWrap.append(button(`Xem thêm ${items.length - visibleItems.length} bản ghi cũ hơn`, () => {
+        agentQaVisibleCount += 5;
+        loadAgentQaHistory();
+      }, "secondary"));
+      wrapperNodes.push(moreWrap);
+    }
+    host.replaceChildren(...wrapperNodes);
   } catch (err) {
     host.replaceChildren(el("p", err.message, "status error"));
   }
@@ -374,7 +455,7 @@ function syncDefaultAiButton(activeProvider) {
   if (!btn) return;
   if (agentState.isDefaultAiProvider) {
     btn.textContent = "Đang dùng làm AI mặc định ✓ (Bấm để tắt)";
-    btn.className = "";
+    btn.className = "secondary is-active-state";
   } else {
     btn.textContent = "Dùng làm AI mặc định cho Tín hiệu";
     btn.className = "secondary";
@@ -410,7 +491,7 @@ $("agent-focus-tab-btn")?.addEventListener("click", async () => {
     await window.pywebview.api.focus_chatgpt();
     return;
   }
-  status("agent-status", "Hãy mở ứng dụng Desktop (`.venv/bin/python -m lca.cockpit_desktop`) để dùng Tab ChatGPT tích hợp.", true);
+  status("agent-status", "Tính năng này cần mở ứng dụng Desktop LocalCryptoAnalyst để dùng Tab ChatGPT tích hợp.", true);
 });
 
 $("agent-sync-projects-btn")?.addEventListener("click", async () => {
@@ -435,7 +516,13 @@ $("agent-sync-projects-btn")?.addEventListener("click", async () => {
 $("agent-threads-refresh-btn")?.addEventListener("click", () => loadAgentBridge());
 
 $("agent-threads-clear-all")?.addEventListener("click", async () => {
-  if (!confirm("Reset toàn bộ session ChatGPT riêng của tất cả các mã?")) return;
+  const ok = await showTraderConfirmDialog({
+    title: "Reset toàn bộ session ChatGPT?",
+    lines: ["Tất cả các mã sẽ đóng session hiện tại và tạo session mới ở lượt chạy tiếp theo (giữ nguyên Project)."],
+    confirmLabel: "Reset toàn bộ",
+    confirmCls: "danger",
+  });
+  if (!ok) return;
   try {
     await api("chatgpt-web/threads", "DELETE");
     status("agent-status", "Đã reset toàn bộ session ChatGPT theo mã.");

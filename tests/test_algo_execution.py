@@ -57,6 +57,10 @@ class FakeBinance:
                     "clientOrderId": params.get("newClientOrderId", ""),
                 }
                 self.orders[str(order_id)] = row
+                self.user_trades.append({
+                    "orderId": order_id, "side": params["side"], "qty": row["executedQty"],
+                    "price": "100", "commission": "0.002252", "commissionAsset": "USDT",
+                })
                 return row.copy()
             row = {
                 "orderId": order_id,
@@ -193,6 +197,7 @@ def test_live_entry_routes_sl_tp_and_tp1_through_algo_service():
     assert result["sl_order_id"] == "algo:100"
     assert result["tp_order_id"] == "algo:101"
     assert result["tp1_order_id"] == "algo:102"
+    assert result["entry_fee"] == 0.002252
     assert result["tp1"] == 110.0
     assert result["warnings"] == []
 
@@ -514,3 +519,66 @@ def test_exit_client_order_id_is_deterministic_and_exchange_safe():
     assert first == exit_client_order_id("position-1")
     assert first.startswith("lca_x_")
     assert len(first) <= 36
+
+
+def test_pending_close_survives_restart_and_waits_for_fills(tmp_path, monkeypatch):
+    from lca.execution import exit_client_order_id
+    from lca.store import Store
+
+    async def no_delay(_):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", no_delay)
+
+    class DelayedClose(FakeBinance):
+        visible = False
+        fills_ready = False
+
+        async def signed(self, method, route, **params):
+            if route.endswith("/order") and method == "POST":
+                order = await super().signed(method, route, **params)
+                self.position_amt = 1  # stale positionRisk on the next invocation
+                return {**order, "status": "NEW", "executedQty": "0", "avgPrice": "0"}
+            if route.endswith("/order") and method == "GET":
+                assert params["origClientOrderId"] == exit_client_order_id("p")
+                if not self.visible:
+                    raise DataError("HTTP 400 (-2013: Order does not exist)")
+            if route.endswith("/userTrades") and not self.fills_ready:
+                self.fills_ready = True
+                return []
+            return await super().signed(method, route, **params)
+
+    client = DelayedClose()
+    pos = {"id": "p", "symbol": "BTCUSDT", "direction": "LONG", "quantity": 1}
+    async def attempt():
+        broker = _broker(client)
+        broker.close_store = Store(tmp_path / "db")
+        return await broker.close_position(pos, mark_price=100, reason="MANUAL", fee_bps=5)
+
+    with pytest.raises(ExecutionUnknown):
+        asyncio.run(attempt())
+    client.visible = True
+    client.user_trades[0]["realizedPnl"] = "10.99999999"
+    confirmed = asyncio.run(attempt())
+    assert confirmed["exit_price"] == 111
+    assert confirmed["exit_fee"] == 0.00555
+    assert confirmed["gross_pnl"] == 10.99999999
+    assert len([1 for method, route, _ in client.calls if method == "POST" and route.endswith("/order")]) == 1
+
+
+def test_market_close_ack_without_fill_resolves_in_same_call():
+    class Acknowledged(FakeBinance):
+        async def signed(self, method, route, **params):
+            order = await super().signed(method, route, **params)
+            if route.endswith("/order") and method == "POST":
+                return {"orderId": order["orderId"], "executedQty": "0", "status": "NEW"}
+            return order
+
+    client = Acknowledged()
+    pos = {"id": "p", "symbol": "BTCUSDT", "direction": "LONG", "quantity": 1}
+    result = asyncio.run(_broker(client).close_position(pos, mark_price=100, reason="MANUAL", fee_bps=5))
+    assert result["exit_price"] == 111 and result["exit_fee"] == 0.00555
+    posts = [p for m, r, p in client.calls if m == "POST" and r.endswith("/order")]
+    lookups = [p for m, r, p in client.calls if m == "GET" and r.endswith("/order")]
+    assert len(posts) == 1
+    assert lookups == [{"symbol": "BTCUSDT", "origClientOrderId": posts[0]["newClientOrderId"]}]

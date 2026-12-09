@@ -79,9 +79,9 @@ Mọi thiết lập mặc định đều **Fail-Closed**:
 
 | Biến môi trường | Mặc định | Ý nghĩa |
 |---|---|---|
-| `EXECUTION_MODE` | `paper` | Chế độ thực thi: `paper` \| `testnet` \| `live` |
+| `EXECUTION_MODE` | `testnet` | Chế độ thực thi mặc định là Binance Demo (`testnet`): `testnet` \| `paper` \| `live` |
 | `LIVE_TRADING_ARMED` | `false` | Bắt buộc `true` mới cho phép quản lý/đóng vị thế `live` |
-| `ALLOW_TESTNET_ENTRIES` | `false` | Đặt `true` để cho phép mở lệnh mới trên `testnet` |
+| `ALLOW_TESTNET_ENTRIES` | `true` | Cho phép mở lệnh mới trên Binance Demo (`testnet`); có thể bật/tắt ngay trong tab **Cài đặt** |
 | `WATCHLIST_SYMBOLS` | `BTCUSDT,ETHUSDT,BNBUSDT` | Danh sách mã theo dõi (tối đa 12 hợp đồng USDT Perp) |
 | `MIN_RR` | `1.5` | Tỷ lệ R/R tối thiểu |
 | `TRADING_STYLE` | `intraday` | `intraday` \| `pullback` \| `retest` (tự động override theo từng rổ vốn) |

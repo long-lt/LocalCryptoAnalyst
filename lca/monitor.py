@@ -89,7 +89,11 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
             if rotation_ctx:
                 options["rotation"] = rotation_ctx
             if progress is not None:
-                current = {"symbol": sym, "step": "Đang lấy dữ liệu"}
+                current = {
+                    "symbol": sym,
+                    "step": "Đang lấy dữ liệu",
+                    "started_at": time.time_ns() // 1_000_000,
+                }
                 progress["current"] = current
 
                 def update_step(steps):
@@ -98,6 +102,7 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
                         item["id"].split(":")[1]: {"state": item["status"], "output": item["summary"]}
                         for item in steps if item.get("kind") == "method"
                     }
+                    current["trace"] = [dict(item) for item in steps if item.get("kind") != "method"]
                     current["step"] = step["title"]
                     current["output"] = step.get("summary", "")
 
@@ -113,6 +118,11 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
                 "direction": direction,
                 "decision_mode": result.get("decision_mode"),
                 "model": result.get("model"),
+                "regime": (result.get("regime") or {}).get("regime"),
+                "risk_reward": result["decision"].get("risk_reward"),
+                "confidence": result["decision"].get("confidence"),
+                "plans_count": len(result.get("plans") or {}),
+                "duration_ms": result.get("duration_ms"),
                 "summary": result.get("summary") or "; ".join(result["decision"].get("unresolved_issues") or []),
                 "expires_at": result["decision"].get("expires_at"),
                 "telegram": "pending",
@@ -253,6 +263,8 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                 status["next_cycle_at"] = None
                 status["last_cycle_started"] = time.time_ns() // 1_000_000
                 status["cycle_running"] = True
+                status["results"] = []
+                status["current"] = None
                 try:
                     if getattr(getattr(trader, "broker", None), "mode", "paper") == "paper":
                         try:

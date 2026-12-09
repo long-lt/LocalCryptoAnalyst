@@ -2,7 +2,7 @@ import asyncio
 import math
 from statistics import median
 
-from .binance import DataError
+from .binance import DataError, OI_CURRENT_ROUTE, OI_HISTORY_ROUTE
 
 METHOD_VERSION = "futures-1.0.0"
 
@@ -24,8 +24,8 @@ async def futures_snapshot(client, symbol, as_of, candles):
     specs = {
         "funding": ("/fapi/v1/premiumIndex", {}),
         "funding_history": ("/fapi/v1/fundingRate", {"limit": 12, "endTime": as_of}),
-        "open_interest": ("/fapi/v1/openInterest", {}),
-        "oi_history": ("/futures/data/openInterestHist", {"period": "15m", "limit": 8, "endTime": as_of}),
+        "open_interest": (OI_CURRENT_ROUTE, {}),
+        "oi_history": (OI_HISTORY_ROUTE, {"period": "15m", "limit": 8, "endTime": as_of}),
         "order_book": ("/fapi/v1/depth", {"limit": 20}),
     }
     results = await asyncio.gather(*(client.get(route, **params, symbol=symbol)
@@ -57,15 +57,20 @@ async def futures_snapshot(client, symbol, as_of, candles):
                 value = [{"rate": number(row["fundingRate"]), "at": row["fundingTime"]}
                          for row in result if type(row["fundingTime"]) is int and 0 < row["fundingTime"] <= as_of]
             elif name == "open_interest":
-                value = {"quantity": number(result["openInterest"], 0),
+                if result.get("symbol", symbol) != symbol:
+                    raise DataError("Sai symbol trong OI hiện tại")
+                value = {"network": "mainnet", "quantity": number(result["openInterest"], 0),
                          "at": timestamp(result["time"], observed_at, 120_000)}
             elif name == "oi_history":
                 value = sorted([{"quantity": number(row["sumOpenInterest"], 0),
                                  "at": row["timestamp"]}
                                 for row in result if type(row["timestamp"]) is int and row["timestamp"] <= as_of],
                                key=lambda row: row["at"])
+                if any(row.get("symbol", symbol) != symbol for row in result):
+                    raise DataError("Sai symbol trong lịch sử OI")
                 if not value or value[-1]["at"] < as_of - 45 * 60_000:
                     raise DataError("Lịch sử OI đã cũ")
+                snapshot["oi_history_network"] = "mainnet"
             else:
                 bids, asks = ([[number(price, 0), number(qty, 0)] for price, qty in result[side]]
                               for side in ("bids", "asks"))
@@ -92,6 +97,7 @@ async def futures_snapshot(client, symbol, as_of, candles):
         price_by_time = {c.end + 1: c for c in candles}
         price_a, price_b = price_by_time.get(a["at"]), price_by_time.get(b["at"])
         snapshot["oi_context"] = {
+            "oi_history_network": snapshot["oi_history_network"],
             "oi_change": b["quantity"] / a["quantity"] - 1, "from": a["at"], "to": b["at"],
             "price_change": price_b.close / price_a.close - 1 if price_a and price_b else None,
             "volume": price_b.volume if price_b else None,

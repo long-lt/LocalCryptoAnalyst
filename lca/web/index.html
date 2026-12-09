@@ -13,9 +13,48 @@
   <script src="/assets/trader.js" defer></script>
   <script src="/assets/agent.js" defer></script>
   <script src="/assets/settings.js" defer></script>
+  <script src="/assets/preflight.js" defer></script>
   <script src="/assets/app.js" defer></script>
 </head>
 <body>
+<div id="preflight-screen" class="pf-screen" role="dialog" aria-modal="true" aria-labelledby="pf-title" hidden>
+  <div class="pf-shell">
+    <div class="pf-head">
+      <div class="pf-brand">
+        <span class="mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15.5 8.5 10l4 3.5L21 5.5"/><path d="M16 5.5h5v5"/></svg>
+        </span>
+        <div>
+          <h1 id="pf-title">Kiểm tra Môi trường Hệ thống</h1>
+          <p id="pf-subtitle" class="pf-sub">Quét 1 lượt các thành phần cần thiết trên máy trước khi sử dụng. Các mục còn thiếu được chọn sẵn để cài chỉ với 1 nút bấm.</p>
+        </div>
+      </div>
+      <span id="pf-summary-badge" class="badge running">Đang kiểm tra…</span>
+    </div>
+
+    <div id="pf-progress" class="pf-progress" hidden>
+      <div class="pf-progress-bar"><span id="pf-progress-fill"></span></div>
+      <span id="pf-progress-text" class="pf-progress-text">Đang kiểm tra…</span>
+    </div>
+
+    <div id="pf-list" class="pf-list" aria-live="polite"></div>
+
+    <div id="pf-log-wrap" class="pf-log-wrap" hidden>
+      <div class="pf-log-title">Nhật ký cài đặt</div>
+      <pre id="pf-log-out"></pre>
+    </div>
+
+    <p id="pf-status" class="status" role="status" aria-live="polite"></p>
+
+    <div class="pf-footer">
+      <button type="button" id="pf-recheck" class="secondary">Kiểm tra lại</button>
+      <div class="pf-footer-right">
+        <button type="button" id="pf-install-btn" class="tr-btn-primary" hidden>Cài đặt tất cả mục đã chọn</button>
+        <button type="button" id="pf-enter-btn">Vào hệ thống →</button>
+      </div>
+    </div>
+  </div>
+</div>
 <a class="skip-link" href="#main">Bỏ qua đến nội dung chính</a>
 <div class="layout">
   <aside id="app-aside">
@@ -24,7 +63,7 @@
         <span class="mark" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 15.5 8.5 10l4 3.5L21 5.5"/><path d="M16 5.5h5v5"/></svg>
         </span>
-        <span class="brand-name">Crypto <span>Trading Bot</span></span>
+        <span class="brand-name">LocalCryptoAnalyst <span>Professional Trading</span></span>
       </a>
       <button type="button" id="nav-toggle" class="nav-toggle secondary" aria-expanded="false" aria-controls="primary-nav" aria-label="Mở menu điều hướng">
         <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
@@ -59,7 +98,21 @@
         </a>
       </div>
     </nav>
-    <div class="local"><span class="dot ok" aria-hidden="true"></span> Máy chủ local</div>
+    <div class="aside-footer">
+      <div id="aside-conn" class="aside-conn">
+        <div class="aside-conn-row"><span id="aside-bot-dot" class="dot"></span><span id="aside-bot-label">Bot: Đang kiểm tra…</span></div>
+        <div class="aside-conn-row"><span id="aside-binance-dot" class="dot"></span><span id="aside-binance-label">Binance: Đang kiểm tra…</span></div>
+      </div>
+      <div id="aside-account-card" class="aside-account">
+        <div class="aside-account-label">
+          <span id="aside-account-mode">Tài khoản</span>
+          <span id="aside-account-open">0 mở</span>
+        </div>
+        <div id="aside-account-balance" class="aside-account-val">—</div>
+        <div id="aside-account-pnl" class="aside-account-sub">Chưa có dữ liệu ví</div>
+      </div>
+      <div class="local"><span class="dot ok" aria-hidden="true"></span> Máy chủ local</div>
+    </div>
   </aside>
   <div id="nav-backdrop" class="nav-backdrop" hidden></div>
 
@@ -75,96 +128,271 @@
     <div id="section-links" class="section-links" role="navigation" aria-label="Trong mục này" hidden></div>
 
     <section id="trader" aria-labelledby="trader-title">
-      <div class="section-head">
-        <div>
-          <h1 id="trader-title">Bot Trader</h1>
-          <p>Tự động quét, xác nhận nến 15m, khớp lệnh, TP1 breakeven &amp; bảo vệ vốn theo Risk Engine.</p>
+      <header class="tr-hero-header">
+        <div class="tr-hero-left">
+          <div class="tr-hero-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3"/><rect x="4" y="6" width="16" height="13" rx="4"/><circle cx="9.5" cy="12" r="1.2" fill="currentColor"/><circle cx="14.5" cy="12" r="1.2" fill="currentColor"/><path d="M9 15.5h6"/></svg>
+          </div>
+          <div class="tr-hero-meta">
+            <div class="tr-title-row">
+              <h1 id="trader-title">Bot Trader</h1>
+              <span id="trader-mode-badge" class="badge tr-mode-badge tr-mode-testnet">TESTNET</span>
+            </div>
+            <p class="tr-subtitle">Trading Control Center – Giám sát, quản lý vị thế và kiểm soát rủi ro giao dịch.</p>
+          </div>
         </div>
-        <div class="controls">
-          <span id="trader-mode-badge" class="badge">PAPER</span>
-          <span id="trader-live-badge" class="badge done"><span class="dot ok" aria-hidden="true"></span> Tự động</span>
-          <span id="trader-sync-time" class="step-meta">WebSocket Realtime</span>
-          <button type="button" id="trader-reconcile" class="secondary" hidden>Đồng bộ sàn</button>
-          <button type="button" id="trader-kill-switch" class="danger">Kill Switch</button>
+        <div class="tr-hero-right">
+          <div class="tr-auto-pill" title="Auto Trade OFF ngừng tự mở lệnh mới; Kill Switch tắt auto trade và yêu cầu đóng vị thế đang mở.">
+            <span id="trader-live-badge" class="badge tr-auto-badge"><span class="dot" aria-hidden="true"></span><span>Đang tải…</span></span>
+            <label class="switch tr-auto-switch">
+              <input type="checkbox" id="trader-auto-toggle" aria-label="Bật hoặc tắt Auto Trade">
+              <span class="slider" aria-hidden="true"></span>
+            </label>
+          </div>
+        </div>
+      </header>
+
+      <div id="trader-ws-banner" class="tr-banner tr-banner-warn" role="alert" hidden></div>
+      <div id="trader-risk-guard" class="tr-banner tr-banner-risk" role="alert" hidden></div>
+      <div id="trader-demo-banner" class="tr-banner tr-banner-warn" role="status" hidden></div>
+      <p id="trader-status" class="status trader-banner-status" role="status" aria-live="polite"></p>
+
+      <section class="tr-account-overview" id="trader-stats" aria-label="Tổng quan tài khoản"></section>
+
+      <div class="tr-grid">
+        <div class="tr-main">
+          <article id="trader-perf-card" class="tr-card tr-perf-card">
+            <div class="panel-header tr-card-head">
+              <div class="tr-card-title">
+                <span class="tr-card-ico tr-ico-blue" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg>
+                </span>
+                <div>
+                  <h2>Hiệu suất Bot</h2>
+                  <p id="trader-perf-sub" class="sub-line">Đường PnL (%) &amp; Vốn tài khoản theo lịch sử lệnh đã chốt</p>
+                </div>
+              </div>
+              <div class="tr-perf-legend">
+                <span class="tr-legend-item"><span id="trader-perf-pnl-dot" class="tr-legend-dot is-pnl"></span>PnL tích lũy (%)</span>
+                <span id="trader-perf-badge" class="badge">—</span>
+              </div>
+            </div>
+            <div class="tr-perf-canvas-wrap">
+              <canvas id="trader-perf-chart" role="img" aria-label="Biểu đồ hiệu suất tài khoản Bot Trader"></canvas>
+              <div id="trader-perf-empty" class="tr-perf-empty" hidden></div>
+            </div>
+          </article>
+
+          <article id="trader-open-card" class="tr-card">
+            <div class="panel-header tr-card-head">
+              <div class="tr-card-title">
+                <span class="tr-card-ico tr-ico-cyan" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+                </span>
+                <h2>Vị thế đang mở</h2>
+                <span id="trader-open-count" class="badge">0</span>
+              </div>
+              <div class="controls">
+                <button type="button" id="trader-refresh" class="secondary btn-xs" aria-label="Làm mới dữ liệu Trader">Làm mới</button>
+              </div>
+            </div>
+            <div id="trader-open"></div>
+          </article>
+
+          <article id="trader-signals-card" class="tr-card">
+            <div class="panel-header tr-card-head">
+              <div class="tr-card-title">
+                <span class="tr-card-ico tr-ico-amber" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+                </span>
+                <div>
+                  <h2>Theo dõi vào lệnh</h2>
+                  <p class="sub-line">Trạng thái xác nhận nến 15m và thực thi tín hiệu gần đây.</p>
+                </div>
+              </div>
+              <a href="#analysis" class="tr-link-inline">Xem tất cả tín hiệu →</a>
+            </div>
+            <div id="trader-signals"></div>
+          </article>
+
+          <article id="trader-closed-card" class="tr-card">
+            <div class="panel-header tr-card-head">
+              <div class="tr-card-title">
+                <span class="tr-card-ico tr-ico-green" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                </span>
+                <div>
+                  <h2>Giao dịch đã đóng gần đây</h2>
+                  <p id="trader-closed-meta" class="sub-line">Lịch sử giao dịch đã đóng (5 lệnh gần nhất + mở rộng)</p>
+                </div>
+              </div>
+            </div>
+            <div id="trader-closed"></div>
+          </article>
+
+          <article id="trader-quant-card" class="tr-card" aria-label="Quant &amp; Portfolio Risk">
+            <div class="panel-header tr-card-head tr-card-head-wrap">
+              <div>
+                <h2>Quant &amp; Portfolio Risk</h2>
+                <p id="trader-quant-summary" class="sub-line">Đang tích lũy dữ liệu nến 1H để đánh giá độ nhiễu loạn và tương quan danh mục.</p>
+              </div>
+              <span id="trader-turbulence-badge" class="badge">Chưa đủ dữ liệu</span>
+            </div>
+            <div id="trader-turbulence-alert" class="tr-inline-warn" hidden></div>
+            <div class="tr-quant-grid" id="trader-quant-metrics"></div>
+            <div id="trader-corr-note" class="tr-corr-box"></div>
+          </article>
+        </div>
+
+        <div class="tr-side" role="complementary" aria-label="Kiểm soát rủi ro và cấu hình">
+          <article id="trader-control-card" class="tr-card tr-control-card">
+            <div class="panel-header tr-card-head">
+              <div class="tr-card-title">
+                <span class="tr-card-ico tr-ico-blue" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><path d="M8 21h8M12 18v3"/></svg>
+                </span>
+                <h2>Trạng thái Bot</h2>
+              </div>
+            </div>
+            <div class="tr-control-hero">
+              <div id="trader-status-orb" class="tr-status-orb is-off" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="8,5 19,12 8,19"/></svg>
+              </div>
+              <div class="tr-control-info">
+                <strong id="trader-control-state" class="tr-control-state">Đang tải…</strong>
+                <div class="tr-conn-list" aria-label="Trạng thái kết nối">
+                  <span id="trader-ws-status" class="tr-conn-item">Dashboard WS: Đang kết nối…</span>
+                  <span id="trader-market-status" class="tr-conn-item">Binance Live: Chờ dữ liệu</span>
+                  <span id="trader-sync-time" class="tr-conn-item">Cập nhật: —</span>
+                </div>
+              </div>
+            </div>
+            <div class="tr-control-btns">
+              <button type="button" id="trader-toggle-btn" class="tr-btn-primary">Tạm dừng</button>
+              <button type="button" id="trader-open-config" class="secondary">Cài đặt</button>
+              <button type="button" id="trader-reconcile" class="secondary tr-span-all" hidden>Đồng bộ sàn</button>
+            </div>
+            <div class="tr-emergency-zone">
+              <span class="tr-emergency-hint">Ngắt khẩn cấp: dừng Auto Trade &amp; đóng toàn bộ vị thế</span>
+              <button type="button" id="trader-kill-switch" class="danger tr-ks-btn">Kill Switch khẩn cấp</button>
+            </div>
+          </article>
+
+          <article id="trader-risk-card" class="tr-card tr-risk-card">
+            <div class="panel-header tr-card-head">
+              <div class="tr-card-title">
+                <span class="tr-card-ico tr-ico-green" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></svg>
+                </span>
+                <h2>Quản lý rủi ro</h2>
+              </div>
+              <span id="trader-cb-badge" class="badge">Đang tải…</span>
+            </div>
+            <div id="trader-risk-body"></div>
+          </article>
+
+          <article id="trader-config-card" class="tr-card">
+            <div class="panel-header tr-card-head">
+              <div class="tr-card-title">
+                <span class="tr-card-ico tr-ico-blue" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
+                </span>
+                <h2>Cấu hình Bot</h2>
+              </div>
+              <span id="trader-config-badge" class="badge done">Đã áp dụng</span>
+            </div>
+            <div id="trader-config-kv" class="tr-config-kv"></div>
+            <details id="trader-capital-details">
+              <summary id="trader-capital-summary">Chỉnh sửa cấu hình chi tiết</summary>
+              <p class="panel-note">Thiết lập vốn ban đầu, khẩu vị rủi ro và trượt giá mô phỏng. Khối lượng lệnh và giới hạn thanh lý được tính toán chính xác theo bước giá sàn.</p>
+              <form id="trader-form" class="tr-config-form">
+                <input type="checkbox" name="auto_trade" hidden>
+                <label>Vốn ban đầu (USDT)
+                  <input name="initial_capital" type="number" min="1" max="1000000000000" step="any" value="1000" required>
+                  <span class="field-hint">Không reset: chênh lệch vốn mới − cũ được cộng/trừ vào vốn khả dụng.</span>
+                </label>
+                <label>Risk Profile
+                  <select name="risk_profile" id="trader-risk-profile">
+                    <option value="safe">An toàn (≤0,75% · ≤2x)</option>
+                    <option value="balanced" selected>Cân bằng (≤1,5% · ≤3x)</option>
+                    <option value="aggressive">Mạo hiểm (≤2,5% · ≤5x)</option>
+                  </select>
+                </label>
+                <label>Rủi ro tối đa / lệnh (%)<input name="max_risk_pct" type="number" min="0.25" max="5" step="0.05" value="1.5" required></label>
+                <label>Đòn bẩy tối đa (x)<input name="max_leverage" type="number" min="1" max="10" step="0.5" value="3" required></label>
+                <label>Paper Slippage (bps)<input name="slippage_bps" type="number" min="0" max="50" step="0.5" value="2" required></label>
+                <div class="tr-config-actions tr-span-all">
+                  <button type="submit" class="tr-btn-primary">Lưu cấu hình</button>
+                </div>
+              </form>
+              <div class="tr-danger-zone">
+                <div>
+                  <strong>Vùng thao tác nguy hiểm</strong>
+                  <p class="field-hint">Reset sẽ đặt lại vốn khả dụng theo Initial Capital mới và xóa toàn bộ lịch sử vị thế Trader.</p>
+                </div>
+                <button type="button" id="trader-reset" class="danger">Reset Wallet</button>
+              </div>
+            </details>
+          </article>
+
+          <article id="trader-watchlist-card" class="tr-card" aria-label="Danh mục coin theo dõi và giao dịch">
+            <div class="panel-header tr-card-head">
+              <div>
+                <h2>Danh mục Coin theo dõi &amp; Trade</h2>
+                <p id="trader-watchlist-summary" class="sub-line">Chọn cặp Binance USDT Perpetual để bot quét và giao dịch (tối đa 12 mã).</p>
+              </div>
+              <span id="trader-watchlist-badge" class="badge done">0/12 mã</span>
+            </div>
+            <div id="trader-watchlist-chips" class="watchlist-chips"></div>
+            <div class="watchlist-picker-bar">
+              <input id="trader-coin-input" type="search" list="trader-coin-datalist" placeholder="Tìm hoặc nhập mã (VD: BTC, SOL, PEPE)…" aria-label="Chọn mã coin">
+              <datalist id="trader-coin-datalist"></datalist>
+              <button type="button" id="trader-coin-add" class="secondary">+ Thêm mã</button>
+              <button type="button" id="trader-watchlist-save" class="tr-btn-primary">Lưu danh mục &amp; Áp dụng</button>
+            </div>
+            <div class="watchlist-presets" id="trader-watchlist-presets">
+              <span class="preset-label">Chọn nhanh:</span>
+              <button type="button" class="secondary btn-xs" data-preset="default10">Mặc định (10 mã)</button>
+              <button type="button" class="secondary btn-xs" data-preset="top">Coin Top</button>
+              <button type="button" class="secondary btn-xs" data-preset="trend">Altcoin / Trend</button>
+              <button type="button" class="secondary btn-xs" data-preset="meme">Meme</button>
+              <button type="button" class="secondary btn-xs" data-preset="clear">Xóa hết</button>
+              <button type="button" id="trader-watchlist-undo" class="secondary btn-xs" hidden>Hoàn tác</button>
+            </div>
+            <p id="trader-watchlist-status" class="status" role="status"></p>
+          </article>
+
+          <article id="trader-tools-card" class="tr-card toolbar-card">
+            <details id="trader-tools-details">
+              <summary>Công cụ tài khoản · Sao lưu &amp; Khôi phục</summary>
+              <p class="panel-note">Xuất bản sao lưu JSON (tài khoản và vị thế Trader) hoặc khôi phục lại khi ở chế độ PAPER.</p>
+              <div class="tr-tools-actions">
+                <a href="/api/trader/backup" class="btn-link secondary" download>Tải bản sao lưu</a>
+                <button type="button" class="secondary" id="trader-restore">Khôi phục từ backup</button>
+                <input type="file" id="trader-restore-file" accept=".json,application/json" hidden>
+              </div>
+              <p id="trader-restore-note" class="field-hint" hidden></p>
+              <p id="trader-backup-status" class="status" role="status"></p>
+            </details>
+          </article>
         </div>
       </div>
-      <div id="trader-risk-guard" class="notice-strip" hidden></div>
-      <p id="trader-status" class="status trader-banner-status" role="status"></p>
-      <div class="metrics grid-4" id="trader-stats"></div>
-      <article id="trader-watchlist-card" aria-label="Danh mục coin theo dõi và giao dịch">
-        <div class="panel-header">
-          <div>
-            <h2>Danh mục Coin theo dõi &amp; Trade</h2>
-            <p id="trader-watchlist-summary" class="sub-line">Chọn các cặp Binance USDT Perpetual để bot tự động quét tín hiệu và giao dịch (tối đa 12 mã).</p>
-          </div>
-          <span id="trader-watchlist-badge" class="badge done">0/12 mã</span>
-        </div>
-        <div id="trader-watchlist-chips" class="watchlist-chips"></div>
-        <div class="watchlist-picker-bar">
-          <input id="trader-coin-input" type="search" list="trader-coin-datalist" placeholder="Tìm hoặc nhập mã coin (VD: BTCUSDT, SOL, PEPE)…" aria-label="Chọn mã coin">
-          <datalist id="trader-coin-datalist"></datalist>
-          <button type="button" id="trader-coin-add" class="secondary">+ Thêm mã</button>
-          <button type="button" id="trader-watchlist-save">Lưu danh mục &amp; Áp dụng</button>
-        </div>
-        <div class="watchlist-presets" id="trader-watchlist-presets">
-          <span class="preset-label">Chọn nhanh:</span>
-          <button type="button" class="secondary btn-xs" data-preset="default10">Mặc định (10 mã)</button>
-          <button type="button" class="secondary btn-xs" data-preset="top">Coin Top</button>
-          <button type="button" class="secondary btn-xs" data-preset="trend">Altcoin / Trend</button>
-          <button type="button" class="secondary btn-xs" data-preset="meme">Meme</button>
-          <button type="button" class="secondary btn-xs" data-preset="clear">Xóa hết</button>
-        </div>
-        <p id="trader-watchlist-status" class="status" role="status"></p>
-      </article>
-      <article id="trader-quant-card" aria-label="Hiệu suất Quant &amp; Rủi ro danh mục">
-        <div class="panel-header">
-          <div>
-            <h2>Hiệu suất Quant &amp; Rủi ro danh mục</h2>
-            <p id="trader-quant-summary" class="sub-line">Sharpe, Sortino, Max Drawdown, Profit Factor, Turbulence &amp; tương quan chéo.</p>
-          </div>
-          <span id="trader-turbulence-badge" class="badge">Chưa đủ dữ liệu</span>
-        </div>
-        <div class="metrics grid-4" id="trader-quant-metrics"></div>
-        <p id="trader-corr-note" class="panel-note"></p>
-      </article>
-      <article>
-        <h2>Vị thế đang mở</h2>
-        <div id="trader-open"></div>
-      </article>
-      <article>
-        <h2>Tín hiệu gần đây</h2>
-        <p class="panel-note">Các tín hiệu LONG/SHORT do động cơ Deterministic tạo ra và trạng thái khớp lệnh.</p>
-        <div id="trader-signals"></div>
-      </article>
-      <article>
-        <h2>Lịch sử lệnh đã đóng</h2>
-        <div id="trader-closed"></div>
-      </article>
-      <article class="toolbar-card">
-        <details id="trader-capital-details">
-          <summary id="trader-capital-summary">Cấu hình vốn &amp; rủi ro · Đang tải…</summary>
-          <p class="panel-note">Thiết lập vốn, khẩu vị rủi ro tối đa và trượt giá mô phỏng. Bộ Risk Engine tự tính khối lượng bằng Decimal và giới hạn đòn bẩy theo khoảng cách thanh lý.</p>
-          <form id="trader-form" class="form-grid-4 form-row trader-form-grid">
-            <label class="check"><input type="checkbox" name="auto_trade"> Tự mở lệnh mới</label>
-            <label>Số vốn ban đầu (USDT)<input name="initial_capital" type="number" min="1" step="any" value="1000" required></label>
-            <label>Khẩu vị rủi ro
-              <select name="risk_profile" id="trader-risk-profile">
-                <option value="safe">An toàn (≤0,75% · ≤2x)</option>
-                <option value="balanced" selected>Cân bằng (≤1,5% · ≤3x)</option>
-                <option value="aggressive">Mạo hiểm (≤2,5% · ≤5x)</option>
-              </select>
-            </label>
-            <label>Rủi ro tối đa / lệnh (%)<input name="max_risk_pct" type="number" min="0.25" max="5" step="0.05" value="1.5" required></label>
-            <label>Đòn bẩy tối đa (x)<input name="max_leverage" type="number" min="1" max="10" step="0.5" value="3" required></label>
-            <label>Trượt giá Paper (bps)<input name="slippage_bps" type="number" min="0" max="50" step="0.5" value="2" required></label>
-            <div class="form-actions span-all trader-form-actions">
-              <button type="submit">Lưu cấu hình</button>
-              <button type="button" id="trader-reset" class="danger">Reset ví theo vốn này</button>
-            </div>
-          </form>
-        </details>
-      </article>
     </section>
+
+    <dialog id="trader-confirm-dialog" class="tr-dialog" aria-labelledby="tr-dialog-title" aria-describedby="tr-dialog-body">
+      <div class="tr-dialog-card">
+        <h2 id="tr-dialog-title">Xác nhận thao tác</h2>
+        <div id="tr-dialog-body" class="tr-dialog-body"></div>
+        <div id="tr-dialog-input-wrap" class="tr-dialog-input-wrap" hidden>
+          <label class="sr" for="tr-dialog-input">Giá trị nhập</label>
+          <input id="tr-dialog-input" type="text">
+        </div>
+        <div class="tr-dialog-actions">
+          <button type="button" id="tr-dialog-cancel" class="secondary">Hủy</button>
+          <button type="button" id="tr-dialog-confirm" class="danger">Xác nhận</button>
+        </div>
+      </div>
+    </dialog>
 
     <section id="market" hidden aria-labelledby="market-title">
       <div class="section-head">
@@ -218,7 +446,7 @@
           <canvas id="chart" role="img" aria-label="Biểu đồ nến giá theo thời gian"></canvas>
           <p id="chart-empty">Đang tải biểu đồ nến &amp; chỉ báo…</p>
         </div>
-        <div class="metrics grid-4" id="indicators"></div>
+        <div class="indicator-groups" id="indicators"></div>
       </article>
       <div class="pair">
         <article>
@@ -233,55 +461,159 @@
     </section>
 
     <section id="analysis" hidden aria-labelledby="analysis-title">
-      <div class="section-head">
-        <div>
-          <h1 id="analysis-title">Tín hiệu</h1>
-          <p>Quét tự động theo chu kỳ khi máy chủ chạy. Python Core tính xác định Regime, Kịch bản, R/R và chuyển qua AI Agent (nếu bật).</p>
+      <div class="si-shell">
+        <header class="si-header">
+          <div class="si-title-wrap">
+            <span class="si-title-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h4l3-7 4 14 3-7h6"/></svg>
+            </span>
+            <div>
+              <h1 id="analysis-title">Phân tích Tín hiệu</h1>
+              <p class="si-subtitle">Giám sát Live Signal Pipeline theo dữ liệu thật trên Binance USDⓈ-M Futures</p>
+            </div>
+          </div>
+          <div class="si-header-right">
+            <span id="cycle-ai-badge" class="badge">Deterministic Core</span>
+            <span id="cycle-state" class="si-pill">Đang tải…</span>
+            <span id="si-last-updated" class="si-pill">Cập nhật: — · 15m</span>
+            <button type="button" id="cycle-run-now" class="si-btn-primary">Quét ngay</button>
+            <a href="#settings" class="btn-link compact">Cài đặt</a>
+          </div>
+        </header>
+
+        <div class="si-metrics" id="si-metrics">
+          <article class="si-metric-card">
+            <span class="si-metric-ico green" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+            </span>
+            <div class="si-metric-body">
+              <div class="si-metric-val" id="si-metric-signals">0</div>
+              <div class="si-metric-label">Tín hiệu LONG / SHORT</div>
+              <div class="si-metric-sub" id="si-metric-signals-sub">Đạt điều kiện vào lệnh trong chu kỳ</div>
+            </div>
+          </article>
+          <article class="si-metric-card">
+            <span class="si-metric-ico blue" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+            </span>
+            <div class="si-metric-body">
+              <div class="si-metric-val" id="si-metric-candidates">0</div>
+              <div class="si-metric-label">Setup đạt R/R</div>
+              <div class="si-metric-sub" id="si-metric-candidates-sub">Hợp lệ sau lọc Regime &amp; phong cách</div>
+            </div>
+          </article>
+          <article class="si-metric-card">
+            <span class="si-metric-ico purple" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+            </span>
+            <div class="si-metric-body">
+              <div class="si-metric-val" id="si-metric-scanned">0 / 0</div>
+              <div class="si-metric-label">Coin đã quét</div>
+              <div class="si-metric-sub" id="si-metric-scanned-sub">Tổng trong chu kỳ hiện tại</div>
+            </div>
+          </article>
+          <article class="si-metric-card">
+            <span class="si-metric-ico amber" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+            </span>
+            <div class="si-metric-body">
+              <div class="si-metric-val" id="si-metric-rate">0%</div>
+              <div class="si-metric-label">Tỷ lệ tín hiệu đạt chuẩn</div>
+              <div class="si-mini-progress"><span id="si-metric-rate-bar" style="width:0%"></span></div>
+            </div>
+          </article>
+        </div>
+
+        <article class="si-pipeline-card" id="si-pipeline-card" aria-label="Live Signal Pipeline">
+          <div class="si-pipe-head">
+            <div class="si-pipe-title">
+              <span class="si-pipe-bolt" aria-hidden="true">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8Z"/></svg>
+              </span>
+              <h2>Live Signal Pipeline</h2>
+              <span id="si-pipe-status-badge" class="badge">Chờ dữ liệu</span>
+            </div>
+            <div class="si-pipe-right">
+              <span id="si-pipe-symbol" class="si-pipe-symbol">—</span>
+              <span id="si-pipe-elapsed">—</span>
+            </div>
+          </div>
+          <div class="si-pipeline-track-wrap">
+            <div id="si-pipeline-nodes" class="si-pipeline-nodes" role="list"></div>
+          </div>
+          <div class="si-pipe-progress-row">
+            <span>Pipeline Progress</span>
+            <div class="si-pipe-bar"><span id="si-pipe-bar" style="width:0%"></span></div>
+            <strong id="si-pipe-progress-text">0 / 7</strong>
+            <span id="cycle-step" role="status"></span>
+          </div>
+          <div id="si-node-detail" class="si-node-detail" hidden></div>
+        </article>
+
+        <div class="si-split">
+          <div class="si-left-col">
+            <article class="si-card" id="si-table-card" aria-label="Bảng tín hiệu">
+              <div class="si-card-head">
+                <div class="si-card-title">
+                  <h2>Bảng tín hiệu</h2>
+                </div>
+                <div class="si-table-controls">
+                  <select id="si-filter-dir" aria-label="Lọc hướng tín hiệu">
+                    <option value="">Tất cả hướng</option>
+                    <option value="TRADE">Chỉ LONG / SHORT</option>
+                    <option value="LONG">LONG</option>
+                    <option value="SHORT">SHORT</option>
+                    <option value="NO TRADE">NO TRADE</option>
+                  </select>
+                  <select id="si-sort-by" aria-label="Sắp xếp bảng tín hiệu">
+                    <option value="default">Thứ tự Watchlist</option>
+                    <option value="rr">R/R cao nhất</option>
+                    <option value="expiry">Hết hạn gần nhất</option>
+                  </select>
+                  <span class="badge">15m · 1H · 4H · 1D</span>
+                </div>
+              </div>
+              <div id="si-signal-table" class="table-scroll"></div>
+              <div class="si-table-footer">
+                <span id="si-table-summary">Đang tải danh sách mã…</span>
+                <div class="controls">
+                  <button type="button" id="si-page-prev" class="secondary si-btn-sm" disabled>‹</button>
+                  <span id="si-page-info">1</span>
+                  <button type="button" id="si-page-next" class="secondary si-btn-sm" disabled>›</button>
+                </div>
+              </div>
+            </article>
+
+            <article class="si-card" id="si-manual-card" aria-label="Phân tích thủ công">
+              <div class="si-card-head">
+                <div>
+                  <h2>Phân tích thủ công</h2>
+                  <p class="sub-line">Kiểm tra nhanh một coin cụ thể bằng đúng cấu hình AI Provider hiện tại</p>
+                </div>
+              </div>
+              <form id="analysis-form" class="si-manual-form">
+                <input id="analysis-symbol" list="analysis-symbol-list" value="BTCUSDT" maxlength="24" placeholder="Nhập symbol (ví dụ: BTCUSDT)" aria-label="Mã hợp đồng phân tích thủ công" required>
+                <datalist id="analysis-symbol-list">
+                  <option value="BTCUSDT"></option>
+                  <option value="ETHUSDT"></option>
+                  <option value="BNBUSDT"></option>
+                </datalist>
+                <label class="check"><input type="checkbox" id="analysis-notify"> Gửi Telegram</label>
+                <button type="submit" class="si-btn-primary">Phân tích</button>
+                <button type="button" id="analysis-cancel" class="secondary" hidden>Ngừng theo dõi</button>
+              </form>
+              <p class="status" id="analysis-status" role="status"></p>
+              <div id="analysis-out"></div>
+            </article>
+          </div>
+
+          <div class="si-card" id="si-detail-card" aria-label="Chi tiết tín hiệu">
+            <div id="si-detail-body">
+              <div class="empty-state">Chọn một coin trong Bảng tín hiệu để xem phân tích chi tiết.</div>
+            </div>
+          </div>
         </div>
       </div>
-      <article>
-        <div class="panel-header">
-          <div class="decision-title">
-            <h2>Vòng quét tự động</h2>
-            <span class="badge" id="cycle-ai-badge">Deterministic Core</span>
-          </div>
-          <div class="controls">
-            <button type="button" id="cycle-run-now" class="secondary">Quét ngay</button>
-            <span class="badge" id="cycle-state">Đang tải…</span>
-          </div>
-        </div>
-        <ul id="cycle-symbols" aria-label="Tiến độ theo mã"></ul>
-        <p id="cycle-step" role="status"></p>
-        <p id="cycle-summary" class="panel-note"></p>
-        <div id="cycle-results"></div>
-      </article>
-      <article aria-labelledby="methods-title">
-        <div class="panel-header"><h2 id="methods-title">Chi tiết động cơ theo mã</h2>
-          <label>Mã hợp đồng <select id="method-symbol"><option>BTCUSDT</option><option>ETHUSDT</option><option>BNBUSDT</option></select></label>
-        </div>
-        <p class="panel-note" id="method-record" role="status">Đang tải bản phân tích gần nhất…</p>
-        <div id="method-results"></div>
-      </article>
-      <details class="workspace-details"><summary>Phân tích thủ công theo mã</summary>
-      <article class="toolbar-card">
-        <p class="panel-note">Phân tích thủ công sử dụng trực tiếp AI Provider đang cấu hình trong tab <strong>Cài đặt</strong> (bao gồm Tab ChatGPT tích hợp).</p>
-        <form id="analysis-form" class="controls">
-          <label>Mã hợp đồng
-            <input id="analysis-symbol" list="analysis-symbol-list" value="BTCUSDT" maxlength="24" required>
-            <datalist id="analysis-symbol-list">
-              <option value="BTCUSDT"></option>
-              <option value="ETHUSDT"></option>
-              <option value="BNBUSDT"></option>
-            </datalist>
-          </label>
-          <label class="check"><input type="checkbox" id="analysis-notify"> Gửi Telegram</label>
-          <button type="submit">Chạy phân tích</button>
-          <button type="button" id="analysis-cancel" class="secondary" hidden>Ngừng theo dõi</button>
-        </form>
-        <p class="status" id="analysis-status" role="status"></p>
-      </article>
-      <div id="analysis-out"></div>
-      </details>
     </section>
 
     <section id="agent" hidden aria-labelledby="agent-title">
@@ -297,21 +629,6 @@
         </div>
       </div>
       <p id="agent-status" class="status" role="status"></p>
-
-      <article id="agent-threads-card">
-        <div class="panel-header">
-          <div>
-            <h2>Project &amp; Session ChatGPT theo từng mã (lưu trong SQLite DB)</h2>
-            <p id="agent-threads-summary" class="sub-line">Mỗi mã dùng 1 Project riêng và giữ nguyên 1 session liên tục cho tới khi ChatGPT chạm giới hạn độ dài mới tự động tạo session mới trong cùng Project đó.</p>
-          </div>
-          <div class="controls">
-            <button type="button" id="agent-sync-projects-btn" class="primary btn-xs">Tự tạo Project cho tất cả mã</button>
-            <button type="button" id="agent-threads-refresh-btn" class="secondary btn-xs">Làm mới</button>
-            <button type="button" id="agent-threads-clear-all" class="danger secondary btn-xs">Reset session tất cả mã</button>
-          </div>
-        </div>
-        <div id="agent-threads-list"></div>
-      </article>
 
       <article id="agent-auto-box" class="agent-auto-box" hidden aria-live="polite">
         <div class="panel-header">
@@ -338,10 +655,12 @@
             <label class="span-3">Câu hỏi dành cho AI Agent
               <input id="agent-qa-question" maxlength="2000" placeholder="VD: Đánh giá rủi ro vào lệnh BTCUSDT lúc này theo 4 khung và Funding?" required>
             </label>
-            <div class="form-actions span-all">
+            <div class="settings-toggles span-all">
               <label class="check"><input type="checkbox" id="agent-qa-ctx-market" checked> Thị trường 4 khung &amp; Futures</label>
               <label class="check"><input type="checkbox" id="agent-qa-ctx-trader" checked> Ví &amp; Vị thế Trader</label>
               <label class="check"><input type="checkbox" id="agent-qa-ctx-risk" checked> Risk Guard</label>
+            </div>
+            <div class="form-actions span-all">
               <button type="submit" id="agent-qa-auto-btn">Hỏi tự động qua Tab ChatGPT</button>
             </div>
           </form>
@@ -349,47 +668,145 @@
         </article>
 
         <article>
-          <h2>Nhật ký Hỏi đáp AI Agent</h2>
+          <div class="panel-header">
+            <h2>Nhật ký Hỏi đáp AI Agent</h2>
+            <span id="agent-qa-count" class="badge" hidden>0</span>
+          </div>
           <div id="agent-qa-history"></div>
         </article>
       </div>
+
+      <article id="agent-threads-card">
+        <details id="agent-threads-details">
+          <summary>Quản lý Project &amp; Session ChatGPT theo từng mã</summary>
+          <div class="panel-header agent-threads-head">
+            <div>
+              <p id="agent-threads-summary" class="sub-line">Mỗi mã dùng 1 Project riêng và giữ nguyên 1 session liên tục cho tới khi ChatGPT chạm giới hạn độ dài mới tự động tạo session mới trong cùng Project đó.</p>
+            </div>
+            <div class="controls">
+              <button type="button" id="agent-sync-projects-btn" class="primary btn-xs">Tự tạo Project cho tất cả mã</button>
+              <button type="button" id="agent-threads-refresh-btn" class="secondary btn-xs">Làm mới</button>
+              <button type="button" id="agent-threads-clear-all" class="danger secondary btn-xs">Reset session tất cả mã</button>
+            </div>
+          </div>
+          <div id="agent-threads-list"></div>
+        </details>
+      </article>
     </section>
 
     <section id="backtest" hidden aria-labelledby="backtest-title">
-      <div class="section-head">
-        <div>
-          <h1 id="backtest-title">Strategy Replay</h1>
-          <p>Kiểm thử đúng bộ luật của Bot (Regime + Decision + xác nhận 15m + TP1/Breakeven) trên dữ liệu lịch sử thật.</p>
-        </div>
-      </div>
-      <article>
-        <form id="backtest-form" class="form-grid-5">
-          <label>Symbol<input name="symbol" list="analysis-symbol-list" value="BTCUSDT" maxlength="24" required></label>
-          <label>Khung đánh giá
-            <select name="interval">
-              <option value="4h" selected>4H</option>
-              <option value="1h">1H</option>
-            </select>
-          </label>
-          <label>Bắt đầu (UTC)<input name="start" type="date" required></label>
-          <label>Kết thúc (UTC)<input name="end" type="date" required></label>
-          <label>Vốn ban đầu<input name="initial_equity" type="number" min="1" value="1000" required></label>
-          <label>Rủi ro (%)<input name="risk_fraction" type="number" min="0.25" max="5" step="0.25" value="1" required></label>
-          <label>Phí (bps)<input name="fee_bps" type="number" min="0" max="100" step="0.5" value="4" required></label>
-          <label>Trượt giá (bps)<input name="slippage_bps" type="number" min="0" max="100" step="0.5" value="2" required></label>
-          <label>R/R tối thiểu<input name="min_rr" type="number" min="1" max="10" step="0.1" value="1.5" required></label>
-          <label>Giữ tối đa (giờ)<input name="max_hold_hours" type="number" min="1" max="72" step="1" value="12" required></label>
-          <div class="form-actions span-all">
-            <label class="check"><input type="checkbox" name="strict_mode" checked> Lọc chặt Deterministic</label>
-            <label class="check"><input type="checkbox" name="enable_tp1_be" checked> Chốt 50% TP1 &amp; dời SL hòa vốn</label>
-            <label class="check"><input type="checkbox" name="funding" checked> Tính funding thật</label>
-            <button type="submit">Chạy Strategy Replay</button>
+      <div class="replay-shell">
+        <header class="replay-header">
+          <div class="replay-title-wrap">
+            <span class="replay-title-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+            </span>
+            <div>
+              <div class="replay-title-row">
+                <h1 id="backtest-title">Strategy Replay</h1>
+                <div class="replay-chips" aria-label="Đặc tính kiểm thử">
+                  <span class="badge replay-chip">HISTORICAL DATA</span>
+                  <span class="badge replay-chip">NO LOOK-AHEAD</span>
+                  <span id="replay-method-chip" class="badge replay-chip replay-chip-method" hidden></span>
+                </div>
+              </div>
+              <p class="replay-subtitle">Kiểm chứng bộ luật Deterministic trên dữ liệu lịch sử Binance USDⓈ-M Futures.</p>
+            </div>
           </div>
-        </form>
-        <p class="status" id="backtest-status" role="status"></p>
-      </article>
-      <div id="backtest-out">
-        <div class="empty-state">Chọn cặp, khoảng thời gian (tối thiểu ~10 ngày) rồi bấm <strong>Chạy Strategy Replay</strong> để đánh giá In-Sample / Out-of-Sample và 2x chi phí.</div>
+          <div class="replay-header-actions">
+            <a href="#backtest-history" class="btn-link compact">Lịch sử Replay</a>
+          </div>
+        </header>
+
+        <article class="replay-setup-card" aria-label="Thiết lập Strategy Replay">
+          <form id="backtest-form" class="replay-form" novalidate>
+            <div class="replay-primary-row">
+              <label class="replay-field">
+                <span>Symbol</span>
+                <input name="symbol" list="analysis-symbol-list" value="BTCUSDT" maxlength="24" autocomplete="off" placeholder="VD: BTCUSDT" required>
+              </label>
+              <div class="replay-field">
+                <span class="replay-field-label" id="replay-interval-label">Khung đánh giá</span>
+                <div class="replay-seg" role="radiogroup" aria-labelledby="replay-interval-label">
+                  <label class="replay-seg-opt">
+                    <input type="radio" name="interval" value="4h" checked>
+                    <span>4H</span>
+                  </label>
+                  <label class="replay-seg-opt">
+                    <input type="radio" name="interval" value="1h">
+                    <span>1H</span>
+                  </label>
+                </div>
+              </div>
+              <label class="replay-field">
+                <span>Bắt đầu (UTC)</span>
+                <input name="start" type="date" required>
+              </label>
+              <label class="replay-field">
+                <span>Kết thúc (UTC)</span>
+                <input name="end" type="date" required>
+              </label>
+              <label class="replay-field">
+                <span>Vốn ban đầu (USDT)</span>
+                <span class="replay-unit-input">
+                  <input name="initial_equity" type="number" min="1" max="1000000000000" step="any" value="1000" required>
+                  <span class="replay-unit" aria-hidden="true">USDT</span>
+                </span>
+              </label>
+              <div class="replay-cta-wrap">
+                <button type="submit" id="backtest-submit" class="replay-cta">Chạy Strategy Replay</button>
+              </div>
+            </div>
+
+            <details id="replay-advanced" class="replay-advanced">
+              <summary>Cấu hình nâng cao (Rủi ro, Phí, Trượt giá, R/R, Bộ lọc)</summary>
+              <div class="replay-adv-body">
+                <div class="replay-adv-grid">
+                  <label class="replay-field">
+                    <span>Rủi ro / lệnh (%)</span>
+                    <input name="risk_fraction" type="number" min="0.25" max="5" step="0.25" value="1" required>
+                    <span class="field-hint">Tỷ lệ rủi ro trên vốn mỗi lệnh (0,25%–5%).</span>
+                  </label>
+                  <label class="replay-field">
+                    <span>Phí (bps)</span>
+                    <input name="fee_bps" type="number" min="0" max="100" step="0.5" value="4" required>
+                    <span class="field-hint">1 bps = 0,01% mỗi chiều khớp lệnh.</span>
+                  </label>
+                  <label class="replay-field">
+                    <span>Trượt giá (bps)</span>
+                    <input name="slippage_bps" type="number" min="0" max="100" step="0.5" value="2" required>
+                    <span class="field-hint">1 bps = 0,01% ước tính trượt giá vào/thoát.</span>
+                  </label>
+                  <label class="replay-field">
+                    <span>R/R tối thiểu</span>
+                    <input name="min_rr" type="number" min="1" max="10" step="0.1" value="1.5" required>
+                    <span class="field-hint">Tỷ lệ Lợi nhuận / Rủi ro tối thiểu để chọn kịch bản.</span>
+                  </label>
+                  <label class="replay-field">
+                    <span>Giữ tối đa (giờ)</span>
+                    <input name="max_hold_hours" type="number" min="1" max="72" step="1" value="12" required>
+                    <span class="field-hint">Đóng lệnh theo thời gian nếu chưa chạm SL/TP.</span>
+                  </label>
+                </div>
+                <div class="replay-adv-toggles">
+                  <label class="check"><input type="checkbox" name="strict_mode" checked> Lọc chặt Deterministic</label>
+                  <label class="check"><input type="checkbox" name="enable_tp1_be" checked> Chốt 50% TP1 &amp; dời SL hòa vốn</label>
+                  <label class="check"><input type="checkbox" name="funding" checked> Tính funding lịch sử thật</label>
+                </div>
+              </div>
+            </details>
+
+            <div id="backtest-form-error" class="replay-inline-error" role="alert" hidden></div>
+            <p class="status replay-status" id="backtest-status" role="status" aria-live="polite"></p>
+          </form>
+        </article>
+
+        <div id="backtest-out" class="replay-results">
+          <div class="empty-state replay-empty-state">
+            <p><strong>Sẵn sàng kiểm chứng Strategy Replay</strong></p>
+            <p>Chọn cặp hợp đồng, khung đánh giá (4H/1H) và khoảng thời gian UTC (khung 4H cần tối thiểu 40 nến ~7+ ngày, khung 1H cần tối thiểu 120 nến ~5+ ngày) rồi bấm <strong>Chạy Strategy Replay</strong> để đánh giá <strong>Out-of-Sample (30%)</strong>, đối chiếu <strong>In-Sample (70%)</strong> và kiểm tra độ bền <strong>2× chi phí</strong>.</p>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -406,6 +823,20 @@
             <select id="history-kind">
               <option value="analysis">Tín hiệu</option>
               <option value="backtest">Replay</option>
+            </select>
+          </label>
+          <label>Lọc mã
+            <select id="history-symbol">
+              <option value="">Tất cả mã</option>
+            </select>
+          </label>
+          <label id="history-decision-wrap">Kết luận
+            <select id="history-decision">
+              <option value="">Tất cả</option>
+              <option value="TRADE">Chỉ LONG / SHORT</option>
+              <option value="LONG">LONG</option>
+              <option value="SHORT">SHORT</option>
+              <option value="NO TRADE">NO TRADE</option>
             </select>
           </label>
           <button id="history-prev" class="secondary">Trang trước</button>
@@ -486,9 +917,47 @@
       <div class="section-head">
         <div>
           <h1 id="settings-title">Cài đặt Bot</h1>
-          <p>Cấu hình bộ lọc chiến lược, chu kỳ quét, AI Agent và cảnh báo Telegram. Danh mục coin theo dõi quản lý trực tiếp tại tab <strong>Bot Trader</strong>.</p>
+          <p>Kết nối tài khoản Binance Demo, cấu hình bộ lọc chiến lược, chu kỳ quét, AI Agent và cảnh báo Telegram.</p>
         </div>
       </div>
+      <article id="binance-demo-card">
+        <div class="panel-header">
+          <div>
+            <h2>Kết nối Tài khoản Binance Demo (Futures Testnet)</h2>
+            <p class="sub-line">Lấy số dư ví và đặt lệnh thật qua <code>https://demo-fapi.binance.com</code>. Hệ thống luôn dùng dữ liệu ví Binance Demo, không dùng ví giả.</p>
+          </div>
+          <span id="binance-demo-badge" class="badge">Đang kiểm tra…</span>
+        </div>
+        <div id="binance-demo-summary" class="metrics grid-4"></div>
+        <form id="binance-demo-form" class="form-grid-4" autocomplete="off">
+          <label class="span-2">Binance Demo API Key
+            <input name="api_key" id="binance-demo-key" type="text" maxlength="256" autocomplete="off" spellcheck="false" placeholder="Nhập Binance Futures Demo API Key">
+            <span id="binance-demo-key-hint" class="field-hint">Để trống nếu muốn giữ nguyên API Key đang lưu.</span>
+          </label>
+          <label class="span-2">Binance Demo API Secret
+            <div class="secret-input-wrap">
+              <input name="api_secret" id="binance-demo-secret" type="password" maxlength="256" autocomplete="new-password" spellcheck="false" placeholder="Nhập Binance Futures Demo API Secret">
+              <button type="button" id="binance-demo-toggle-secret" class="secondary btn-xs">Hiện</button>
+            </div>
+            <span id="binance-demo-secret-hint" class="field-hint">Secret chỉ lưu cục bộ trong <code>.env</code> và không bao giờ hiển thị lại.</span>
+          </label>
+          <div class="settings-toggles span-all">
+            <label class="check"><input type="checkbox" name="enabled" id="binance-demo-enabled" checked> Kích hoạt chế độ giao dịch Binance Demo (Testnet)</label>
+            <label class="check"><input type="checkbox" name="allow_entries" id="binance-demo-allow-entries" checked> Cho phép Bot mở lệnh mới trên Binance Demo (<code>ALLOW_TESTNET_ENTRIES</code>)</label>
+          </div>
+          <div class="form-actions span-all">
+            <button type="button" id="binance-demo-clear" class="danger" hidden>Xóa API Key</button>
+            <button type="button" id="binance-demo-test" class="secondary">Kiểm tra kết nối</button>
+            <button type="submit" id="binance-demo-save">Lưu &amp; Kết nối Demo</button>
+          </div>
+        </form>
+        <p id="binance-demo-status" class="status" role="status" aria-live="polite"></p>
+        <div id="binance-demo-test-result" class="demo-check-box" hidden></div>
+        <details>
+          <summary>Hướng dẫn lấy Binance Futures Demo API Key</summary>
+          <p class="panel-note">1) Đăng nhập tài khoản Demo tại <code>demo.binance.com</code> (Futures Testnet). 2) Vào mục <strong>API Management</strong> để tạo cặp API Key &amp; Secret và bật quyền <strong>Enable Futures</strong>. 3) Chuyển Position Mode sang <strong>One-way Mode</strong> để bot tự đặt lệnh và SL/TP an toàn.</p>
+        </details>
+      </article>
       <article>
         <form id="settings-form" class="form-grid-4">
           <label class="span-2">Phong cách giao dịch
@@ -523,13 +992,15 @@
           <label data-ai-providers="openai">OpenAI Model<input name="openai_model" placeholder="gpt-4o-mini" maxlength="120" required></label>
           <label data-ai-providers="openai">OpenAI Base URL<input name="openai_base_url" placeholder="https://api.openai.com/v1" required></label>
           <label data-ai-providers="gemini">Gemini Model<input name="gemini_model" placeholder="gemini-2.5-flash" maxlength="120" required></label>
-          <div class="form-actions span-all">
+          <div class="settings-toggles span-all">
             <label class="check"><input type="checkbox" name="deterministic_strict"> Lọc chặt Deterministic (chặn RANGE/Breakout, thuận 4H)</label>
             <label class="check"><input type="checkbox" name="futures_oi_mark_filter"> Lọc Futures chặt (OI 15m tăng &amp; Mark basis cùng chiều)</label>
             <label class="check"><input type="checkbox" name="auto_manage_open_positions"> Tự quản lý lệnh mở theo phân tích mới (đảo chiều 15m / DISLOCATED)</label>
             <label class="check"><input type="checkbox" name="telegram_notify_no_trade"> Gửi NO TRADE qua Telegram</label>
             <label class="check" data-ai-providers="ollama"><input type="checkbox" name="ollama_think"> Bật chế độ Think trên Ollama</label>
             <label class="check" data-ai-providers="ollama,openai,gemini,chatgpt_web"><input type="checkbox" name="ai_fallback_to_deterministic"> Fallback sang Deterministic nếu AI lỗi / timeout</label>
+          </div>
+          <div class="form-actions span-all">
             <button type="submit">Lưu cài đặt</button>
           </div>
         </form>
@@ -542,7 +1013,10 @@
             <p id="telegram-config" class="sub-line"></p>
             <p id="ai-config" class="sub-line"></p>
           </div>
-          <button id="connection-check" class="secondary">Kiểm tra lại</button>
+          <div class="controls">
+            <button type="button" id="open-preflight-btn" class="secondary">Kiểm tra &amp; Cài đặt môi trường</button>
+            <button id="connection-check" class="secondary">Kiểm tra lại</button>
+          </div>
         </div>
         <div id="connection-cards" class="conn-grid"></div>
         <details id="connection-raw-wrap">
@@ -550,20 +1024,15 @@
           <pre id="connection-details"></pre>
         </details>
       </article>
-      <details class="workspace-details"><summary>Sao lưu và khôi phục ví</summary><article>
+      <article class="toolbar-card">
         <div class="panel-header">
           <div>
-            <h2>Sao lưu Trader</h2>
-            <p class="sub-line">Xuất/nhập số dư, vị thế và lịch sử lệnh.</p>
+            <h2>Công cụ tài khoản &amp; Sao lưu Trader</h2>
+            <p class="sub-line">Sao lưu và khôi phục dữ liệu ví Trader đã được chuyển sang khu vực Công cụ tài khoản trên tab <strong>Bot Trader</strong>.</p>
           </div>
-          <div class="controls">
-            <a href="/api/trader/backup" class="btn-link secondary" download>Tải backup</a>
-            <button type="button" class="secondary" id="trader-restore">Nhập backup</button>
-            <input type="file" id="trader-restore-file" accept=".json,application/json" hidden>
-          </div>
+          <a href="#trader" class="btn-link compact">Mở Bot Trader →</a>
         </div>
-        <p id="trader-backup-status" class="status" role="status"></p>
-      </article></details>
+      </article>
     </section>
   </main>
 </div>

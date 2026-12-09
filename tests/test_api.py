@@ -13,8 +13,8 @@ from test_market import row
 
 
 def test_trader_backup_restores_into_another_database(tmp_path):
-    source_settings = Settings(db=tmp_path / "source.db")
-    target_settings = Settings(db=tmp_path / "target.db")
+    source_settings = Settings(db=tmp_path / "source.db", execution_mode="paper")
+    target_settings = Settings(db=tmp_path / "target.db", execution_mode="paper")
     source = Store(source_settings.db)
     source.upsert_subscriber("1111", "private", "source-user", "Source User")
     source.save_trader_account(2000, 2000, 1.5, 2, 5, False, risk_profile="safe")
@@ -113,7 +113,7 @@ def test_http_routes_and_audit(tmp_path):
         for asset in ("core.js", "market.js", "analysis.js", "trader.js", "agent.js", "settings.js", "app.js"):
             assert client.get(f"/assets/{asset}").status_code == 200
         assert client.get("/api/health").json()["sqlite"] == "ok"
-        assert client.get("/api/system/connectivity").json()["execution_mode"] == "paper"
+        assert client.get("/api/system/connectivity").json()["execution_mode"] == "testnet"
         assert "123:test" not in client.get("/api/settings").text
         assert client.put("/api/settings", json={"watchlist_symbols": "INVALID"}).status_code == 422
         assert client.put("/api/settings", json={"min_rr": 2}).json()["min_rr"] == 2
@@ -137,6 +137,11 @@ def test_http_routes_and_audit(tmp_path):
         run = client.post("/api/analysis", json={"symbol": "BTCUSDT"}).json()
         assert run["decision"]["direction"] == "NO TRADE"
         assert client.get("/api/history/" + run["id"]).json()["payload"]["model"] == "Deterministic Core"
+        hist_all = client.get("/api/history?kind=analysis").json()
+        assert len(hist_all) >= 2
+        assert all("decision_mode" in item and "regime" in item and "summary" in item for item in hist_all)
+        assert all(item["decision"] == "NO TRADE" for item in client.get("/api/history?kind=analysis&decision=NO+TRADE").json())
+        assert client.get("/api/history?kind=analysis&decision=TRADE").json() == []
         result = client.post("/api/analysis", json={"symbol": "ETHUSDT", "notify": True}).json()
         assert result["notification"] == "sent"
         assert any("ETHUSDT | NO TRADE" in n["text"] for n in notices)
@@ -171,6 +176,18 @@ def test_http_routes_and_audit(tmp_path):
         assert polled["status"] == "completed"
         assert polled["result"]["symbol"] == "BNBUSDT"
         assert client.get("/api/jobs/nonexistent").status_code == 404
+
+        # /api/automation hydrates latest analysis summary from SQLite when live cycle results are empty
+        auto_res = client.get("/api/automation")
+        assert auto_res.status_code == 200
+        auto_body = auto_res.json()
+        assert auto_body["hydrated_from_history"] is True
+        by_sym = {item["symbol"]: item for item in auto_body["results"]}
+        assert set(by_sym) == {"BTCUSDT", "ETHUSDT", "BNBUSDT"}
+        assert all(
+            "regime" in item and "confidence" in item and "risk_reward" in item and "plans_count" in item
+            for item in by_sym.values()
+        )
 
 
 def test_legacy_settings_and_database_load_cleanly(tmp_path):

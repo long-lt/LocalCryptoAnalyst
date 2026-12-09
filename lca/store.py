@@ -115,6 +115,7 @@ class Store:
                 ON trader_positions(status, opened_at DESC);
                 CREATE INDEX IF NOT EXISTS trader_positions_closed_at
                 ON trader_positions(status, closed_at);
+                CREATE TABLE IF NOT EXISTS close_intents (client_order_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS order_intents (
                     analysis_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
                     client_order_id TEXT NOT NULL, status TEXT NOT NULL, note TEXT,
@@ -515,20 +516,103 @@ class Store:
             )
         return record_id
 
-    def history(self, kind, limit, offset=0, symbol=""):
+    def history(self, kind, limit, offset=0, symbol="", decision=""):
         sym = (symbol or "").strip().upper()
+        dec_filter = (decision or "").strip().upper()
+        dec_expr = "COALESCE(decision, CASE WHEN typeof(payload) = 'text' THEN json_extract(payload, '$.decision.direction') END)"
+        clauses = ["kind=?"]
+        params: list[object] = [kind]
+        if sym:
+            clauses.append("symbol=?")
+            params.append(sym)
+        if dec_filter == "TRADE":
+            clauses.append(f"{dec_expr} IN ('LONG', 'SHORT')")
+        elif dec_filter in ("LONG", "SHORT", "NO TRADE"):
+            clauses.append(f"{dec_expr}=?")
+            params.append(dec_filter)
+        where_sql = " AND ".join(clauses)
+        cols = f"id, kind, symbol, created_at, {dec_expr} AS decision"
+        if kind == "analysis":
+            cols += ", payload"
         with self.connection() as db:
-            if sym:
-                return [dict(row) for row in db.execute("""
-                    SELECT id, kind, symbol, created_at,
-                        COALESCE(decision, CASE WHEN typeof(payload) = 'text' THEN json_extract(payload, '$.decision.direction') END) AS decision
-                    FROM records WHERE kind=? AND symbol=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
-                """, (kind, sym, limit, offset))]
-            return [dict(row) for row in db.execute("""
-                SELECT id, kind, symbol, created_at,
-                    COALESCE(decision, CASE WHEN typeof(payload) = 'text' THEN json_extract(payload, '$.decision.direction') END) AS decision
-                FROM records WHERE kind=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
-            """, (kind, limit, offset))]
+            rows = [
+                dict(row)
+                for row in db.execute(
+                    f"SELECT {cols} FROM records WHERE {where_sql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (*params, limit, offset),
+                )
+            ]
+        if kind == "analysis":
+            for item in rows:
+                raw_payload = item.pop("payload", None)
+                try:
+                    payload = _unpack(raw_payload) if raw_payload is not None else {}
+                except (ValueError, zlib.error, TypeError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                summary = str(payload.get("summary") or "").strip()
+                if len(summary) > 140:
+                    summary = summary[:137].rstrip() + "…"
+                item["decision_mode"] = payload.get("decision_mode") or "deterministic"
+                item["model"] = payload.get("model") or "Deterministic Core"
+                regime = payload.get("regime")
+                item["regime"] = regime.get("regime") if isinstance(regime, dict) else None
+                item["summary"] = summary
+        return rows
+
+    def latest_analysis_summary(self, symbols: list[str] | tuple[str, ...]) -> list[dict]:
+        """Return the latest saved analysis summary row for each requested symbol (hydrates /api/automation)."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in symbols:
+            sym = str(raw or "").strip().upper()
+            if sym and sym not in seen:
+                seen.add(sym)
+                cleaned.append(sym)
+        if not cleaned:
+            return []
+        rows_out: list[dict] = []
+        with self.connection() as db:
+            for sym in cleaned:
+                row = db.execute(
+                    "SELECT id, symbol, created_at, payload, decision FROM records "
+                    "WHERE kind='analysis' AND symbol=? ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (sym,),
+                ).fetchone()
+                if not row:
+                    continue
+                try:
+                    payload = _unpack(row["payload"]) if row["payload"] is not None else {}
+                except (ValueError, zlib.error, TypeError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                decision_obj = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
+                regime_obj = payload.get("regime") if isinstance(payload.get("regime"), dict) else {}
+                plans_obj = payload.get("plans") if isinstance(payload.get("plans"), dict) else {}
+                direction = decision_obj.get("direction") or row["decision"] or "NO TRADE"
+                summary = str(payload.get("summary") or "").strip()
+                if not summary:
+                    issues = decision_obj.get("unresolved_issues") or []
+                    summary = "; ".join(str(x) for x in issues) if isinstance(issues, list) else ""
+                rows_out.append({
+                    "symbol": sym,
+                    "id": row["id"],
+                    "direction": direction,
+                    "decision_mode": payload.get("decision_mode") or "deterministic",
+                    "model": payload.get("model") or "Deterministic Core",
+                    "regime": regime_obj.get("regime"),
+                    "risk_reward": decision_obj.get("risk_reward"),
+                    "confidence": decision_obj.get("confidence"),
+                    "plans_count": len(plans_obj),
+                    "duration_ms": payload.get("duration_ms"),
+                    "summary": summary,
+                    "expires_at": decision_obj.get("expires_at"),
+                    "telegram": "—",
+                    "created_at": row["created_at"],
+                })
+        return rows_out
 
     def get(self, record_id):
         with self.connection() as db:
@@ -1126,6 +1210,14 @@ class Store:
                     (limit,),
                 ).fetchall()
         return [dict(row) for row in rows]
+
+    def claim_close(self, client_id):
+        with self.connection() as db:
+            return bool(db.execute("INSERT OR IGNORE INTO close_intents VALUES (?)", (client_id,)).rowcount)
+
+    def release_close(self, client_id):
+        with self.connection() as db:
+            db.execute("DELETE FROM close_intents WHERE client_order_id=?", (client_id,))
 
     def close_position(
         self, pos_id, exit_price, exit_fee, realized_pnl, close_reason, cash_return,

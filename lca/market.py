@@ -275,8 +275,10 @@ class Market:
         futures = await futures_snapshot(self.client, symbol, as_of, all_candles["15m"]) if include_futures else None
         if futures is not None and self.futures_archive is not None:
             points = [("oi", row["at"], row["quantity"]) for row in futures.get("oi_history", []) if row["quantity"] > 0]
-            points.extend(("funding", row["at"], row["rate"]) for row in futures.get("funding_history", []))
-            self.futures_archive.save(symbol, points)
+            if points:
+                self.futures_archive.save(symbol, points, network=futures["oi_history_network"])
+            funding = [("funding", row["at"], row["rate"]) for row in futures.get("funding_history", [])]
+            self.futures_archive.save(symbol, funding)
         return {"symbol": symbol, "venue": VENUE, "as_of": as_of, "timeframes": frames,
                 "indicator_method": METHOD_VERSION, "futures": futures}
 

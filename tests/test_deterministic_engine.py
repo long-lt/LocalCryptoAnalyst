@@ -225,7 +225,7 @@ def test_api_deterministic_settings_regime_and_analysis(tmp_path):
         assert client.app.state.live.symbols == ("BTCUSDT", "SOLUSDT")
 
         conn = client.get("/api/system/connectivity").json()
-        assert conn["execution_mode"] == "paper"
+        assert conn["execution_mode"] == "testnet"
         assert conn["binance"]["status"] == "ok"
 
         reg = client.get("/api/market/regime/BTCUSDT")

@@ -36,14 +36,16 @@ from .cockpit_desktop import (
     extract_chatgpt_project_url,
     fetch_desktop_chatgpt_status,
 )
-from .config import LOCAL_HOSTS, Settings
+from .config import LOCAL_HOSTS, Settings, mask_api_key, persist_env_updates
 from .decision import eligible_deterministic_plans, plans
+from .execution import BinanceFuturesBroker
 from .live import LIVE_BASE_URL, LiveQuotes, TESTNET_LIVE_BASE_URL
 from .market import Market, TIMEFRAMES
 from .monitor import build_broker, run_automation
 from .notifications import Telegram
 from .pipeline import Pipeline
 from .portfolio_risk import btc_baseline_return, compute_quant_metrics, evaluate_portfolio_risk
+from .preflight import PreflightInstaller, run_preflight_checks
 from .regime import detect_regime, filter_plans_by_regime
 from .risk import evaluate_circuit_breaker
 from .sleeves import SLEEVE_ORDER, active_sleeve_symbols, compute_sleeve_metrics, sleeve_for_symbol, validate_sleeves
@@ -201,20 +203,48 @@ class SettingsRequest(BaseModel):
     ai_max_revisions: int | None = None
 
 
-def create_app(config=None, transport=None, binance_interval=0.45):
+class BinanceDemoTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    api_key: str | None = Field(default=None, max_length=256)
+    api_secret: str | None = Field(default=None, max_length=256)
+
+
+class BinanceDemoConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    api_key: str | None = Field(default=None, max_length=256)
+    api_secret: str | None = Field(default=None, max_length=256)
+    enabled: bool = True
+    allow_entries: bool = True
+    verify: bool = True
+    clear_credentials: bool = False
+
+
+class PreflightInstallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[str] = Field(min_length=1, max_length=10)
+
+
+def create_app(config=None, transport=None, binance_interval=0.45, env_path=None):
     @asynccontextmanager
     async def lifespan(app):
         state = app.state
         state.base = config or Settings.load()
+        if not hasattr(state, "remote_manager"):
+            state.remote_manager = None
         state.store = Store(state.base.db)
+        state.transport = transport
+        state.env_path = Path(env_path) if env_path is not None else (Path(".env") if transport is None else None)
+        state.user_stream_task = None
         state.locks = {name: asyncio.Lock() for name in ("analysis", "backtest")}
         state.jobs = OrderedDict()
         state.job_tasks = set()
+        state.preflight = PreflightInstaller()
         try:
             eff = Settings.model_validate({**state.base.model_dump(), **state.store.settings()})
         except (ValueError, TypeError):
             eff = state.base
         async with httpx.AsyncClient(timeout=12, trust_env=False, transport=transport) as http:
+            state.http = http
             network = "testnet" if eff.execution_mode == "testnet" else "mainnet"
             market_url = TESTNET_URL if network == "testnet" else MAINNET_URL
             state.binance = Binance(http, min_interval=binance_interval, base_url=market_url)
@@ -237,7 +267,6 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 require_initial_reconcile=(transport is None),
             )
             live_task = asyncio.create_task(state.live.run()) if transport is None else None
-            user_stream_task = None
             if transport is None and state.broker.mode != "paper":
                 # First reconciliation is a startup gate: never scan/enter before checking venue state.
                 try:
@@ -253,7 +282,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                         on_reconnect=state.trader.user_stream_connected,
                         on_disconnect=state.trader.user_stream_disconnected,
                     )
-                    user_stream_task = asyncio.create_task(user_stream.run())
+                    state.user_stream_task = asyncio.create_task(user_stream.run())
             state.automation = {"state": "inactive", "last_wallet_check": None, "last_cycle_started": None}
             state.automation_trigger = asyncio.Event()
             worker = None
@@ -275,9 +304,9 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 if live_task is not None:
                     live_task.cancel()
                     await asyncio.gather(live_task, return_exceptions=True)
-                if user_stream_task is not None:
-                    user_stream_task.cancel()
-                    await asyncio.gather(user_stream_task, return_exceptions=True)
+                if state.user_stream_task is not None:
+                    state.user_stream_task.cancel()
+                    await asyncio.gather(state.user_stream_task, return_exceptions=True)
                 for task in list(state.job_tasks):
                     task.cancel()
                 if state.job_tasks:
@@ -317,17 +346,194 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     def output_settings(current):
         key, secret = current.active_binance_credentials()
+        demo_key = current.binance_testnet_api_key.strip() or current.binance_api_key.strip()
         return {
             **current.model_dump(include=set(PUBLIC)),
             "watchlist": list(current.watchlist()),
             "execution_mode": current.execution_mode,
+            "allow_testnet_entries": current.allow_testnet_entries,
             "live_trading_armed": current.live_trading_armed,
             "binance_credentials_configured": bool(key and secret),
+            "binance_demo_api_key_masked": mask_api_key(demo_key),
             "telegram_configured": bool(current.telegram_token and current.telegram_chat_id),
             "active_ai_model": current.active_ai_model(),
             "openai_api_key_configured": bool(current.openai_api_key.strip()),
             "gemini_api_key_configured": bool(current.gemini_api_key.strip()),
         }
+
+    def _demo_credentials(current: Settings) -> tuple[str, str]:
+        key = current.binance_testnet_api_key.strip() or current.binance_api_key.strip()
+        secret = current.binance_testnet_api_secret.strip() or current.binance_api_secret.strip()
+        return key, secret
+
+    def _demo_status_payload(current: Settings) -> dict:
+        key, secret = _demo_credentials(current)
+        configured = bool(key and secret)
+        return {
+            "execution_mode": current.execution_mode,
+            "demo_active": current.execution_mode == "testnet",
+            "allow_testnet_entries": bool(current.allow_testnet_entries),
+            "credentials_configured": configured,
+            "api_key_masked": mask_api_key(key) if configured else "",
+            "base_url": TESTNET_URL,
+            "wallet": state.trader._exchange_wallet if state.broker.mode == "testnet" else None,
+            "entries_enabled": bool(getattr(state.broker, "entries_enabled", False)),
+            "entries_blocked": bool(getattr(state.trader, "_exchange_entries_blocked", False))
+            if state.broker.mode != "paper" else False,
+        }
+
+    async def _probe_binance_demo(api_key: str, api_secret: str) -> dict:
+        key = (api_key or "").strip()
+        secret = (api_secret or "").strip()
+        if not key or not secret:
+            raise HTTPException(422, "Vui lòng nhập đầy đủ Binance Demo API Key và API Secret")
+        probe = Binance(state.http, min_interval=0, base_url=TESTNET_URL, api_key=key, api_secret=secret)
+        try:
+            server_time = await probe.clock()
+            clock_offset_ms = server_time - (time.time_ns() // 1_000_000)
+            balances = await probe.signed("GET", "/fapi/v2/balance")
+            dual_resp = await probe.signed("GET", "/fapi/v1/positionSide/dual")
+            risk_rows = await probe.signed("GET", "/fapi/v2/positionRisk")
+        except DataError as exc:
+            msg = str(exc)
+            # Never echo secret back; surface exact Binance error message.
+            if secret and secret in msg:
+                msg = msg.replace(secret, "***")
+            status_code = 422 if "HTTP 4" in msg else 502
+            raise HTTPException(status_code, msg) from exc
+
+        if not isinstance(balances, list):
+            raise HTTPException(502, "Phản hồi số dư từ Binance Demo không đúng định dạng")
+        usdt = next((b for b in balances if isinstance(b, dict) and b.get("asset") == "USDT"), None)
+        if not usdt:
+            raise HTTPException(502, "Tài khoản Binance Demo không trả về số dư ví USDT")
+        try:
+            wallet_usdt = float(usdt.get("balance"))
+            available_usdt = float(usdt.get("availableBalance"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(502, "Số dư USDT từ Binance Demo không hợp lệ") from exc
+
+        dual = dual_resp.get("dualSidePosition") if isinstance(dual_resp, dict) else False
+        is_hedge = dual is True or str(dual).strip().lower() == "true"
+        open_positions = []
+        if isinstance(risk_rows, list):
+            for row in risk_rows:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    amt = float(row.get("positionAmt") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if abs(amt) > 0:
+                    open_positions.append({
+                        "symbol": str(row.get("symbol") or ""),
+                        "positionAmt": amt,
+                        "entryPrice": float(row.get("entryPrice") or 0.0),
+                        "unrealizedProfit": float(row.get("unRealizedProfit") or 0.0),
+                    })
+        assets = []
+        for row in balances:
+            if not isinstance(row, dict):
+                continue
+            try:
+                bal = float(row.get("balance") or 0.0)
+                avail = float(row.get("availableBalance") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if bal > 0 or row.get("asset") == "USDT":
+                assets.append({"asset": str(row.get("asset") or ""), "wallet": bal, "available": avail})
+        warning = (
+            "Tài khoản Binance Demo đang bật Hedge Mode. Vui lòng chuyển sang One-way Mode trong cài đặt Futures của Binance để bot có thể mở/đóng lệnh an toàn."
+            if is_hedge else None
+        )
+        return {
+            "ok": True,
+            "base_url": TESTNET_URL,
+            "server_time": server_time,
+            "clock_offset_ms": clock_offset_ms,
+            "wallet_usdt": wallet_usdt,
+            "available_usdt": available_usdt,
+            "assets": assets,
+            "position_mode": "HEDGE" if is_hedge else "ONE_WAY",
+            "one_way_ok": not is_hedge,
+            "open_exchange_positions": len(open_positions),
+            "exchange_positions": open_positions,
+            "warning": warning,
+        }
+
+    async def _apply_execution_runtime(
+        *,
+        execution_mode: Literal["paper", "testnet", "live"],
+        allow_testnet_entries: bool,
+        testnet_api_key: str,
+        testnet_api_secret: str,
+    ) -> dict | None:
+        # Update base settings in-place so background automation & watcher share the new config immediately.
+        state.base.execution_mode = execution_mode
+        state.base.allow_testnet_entries = bool(allow_testnet_entries)
+        state.base.binance_testnet_api_key = testnet_api_key
+        state.base.binance_testnet_api_secret = testnet_api_secret
+
+        if state.user_stream_task is not None:
+            state.user_stream_task.cancel()
+            await asyncio.gather(state.user_stream_task, return_exceptions=True)
+            state.user_stream_task = None
+
+        eff = settings()
+        network = "testnet" if eff.execution_mode == "testnet" else "mainnet"
+        market_url = TESTNET_URL if network == "testnet" else MAINNET_URL
+        state.binance.base_url = market_url
+        state.binance.cache.clear()
+        state.archive.network = network
+
+        ws_base = TESTNET_LIVE_BASE_URL if eff.execution_mode == "testnet" else LIVE_BASE_URL
+        if state.live.base_url != ws_base:
+            state.live.base_url = ws_base
+            if state.live._socket is not None:
+                try:
+                    await state.live._socket.close()
+                except Exception:
+                    pass
+
+        new_broker = build_broker(state.http, state.binance, eff)
+        if isinstance(new_broker, BinanceFuturesBroker):
+            new_broker.close_store = state.store
+
+        async with state.trader._exec_lock:
+            state.broker = new_broker
+            state.trader.broker = new_broker
+            state.trader._exchange_wallet = None
+            state.trader._exchange_entries_blocked = (new_broker.mode != "paper")
+            state.trader._exchange_stream_required = False
+            state.trader._exchange_stream_connected = True
+            state.trader.invalidate_cache()
+
+        reconcile_summary = None
+        if new_broker.mode != "paper" and new_broker.binance.has_credentials():
+            try:
+                reconcile_summary = await state.trader.reconcile_exchange(settings=eff)
+            except Exception as exc:
+                log.warning("Binance Demo reconcile after config update failed: %s", exc)
+                reconcile_summary = {"synced": False, "error": str(exc)}
+            if state.transport is None:
+                state.trader.enable_user_stream_gate()
+                user_stream = BinanceUserStream(
+                    new_broker.binance,
+                    mode=eff.execution_mode,
+                    on_event=state.trader.handle_exchange_event,
+                    on_reconnect=state.trader.user_stream_connected,
+                    on_disconnect=state.trader.user_stream_disconnected,
+                )
+                state.user_stream_task = asyncio.create_task(user_stream.run())
+
+        state.store.add_log(
+            "SYSTEM",
+            "TRADER",
+            f"Cập nhật kết nối Binance Demo · mode={eff.execution_mode.upper()} · "
+            f"entries={'BẬT' if getattr(new_broker, 'entries_enabled', False) else 'TẮT'} · "
+            f"API Key={'Đã nạp' if new_broker.mode != 'paper' and new_broker.binance.has_credentials() else 'Chưa có'}",
+        )
+        return reconcile_summary
 
     async def run_single(kinds, operation, *args):
         names = (kinds,) if isinstance(kinds, str) else tuple(sorted(set(kinds)))
@@ -396,8 +602,25 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             db.execute("SELECT 1").fetchone()
         return {"status": "ok", "sqlite": "ok", "version": __version__}
 
+    def _remote_status() -> dict:
+        mgr = getattr(state, "remote_manager", None)
+        if mgr is not None and hasattr(mgr, "snapshot"):
+            return mgr.snapshot()
+        return {
+            "enabled": False,
+            "status": "inactive",
+            "mode": "disabled",
+            "readonly": True,
+            "auth_required": False,
+            "local_port": None,
+            "local_url": None,
+            "public_url": None,
+            "cloudflared_found": False,
+            "detail": "Chạy qua LocalCryptoAnalyst.exe hoặc Desktop App để tự mở cổng xem từ xa (Cloudflare Tunnel).",
+        }
+
     @app.get("/api/system")
-    async def system():
+    async def system(request: Request):
         current = settings()
         return {
             "venue": VENUE,
@@ -406,11 +629,13 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             "watchlist": list(current.watchlist()),
             "execution_mode": current.execution_mode,
             "live_trading_armed": current.live_trading_armed,
+            "remote_readonly": bool(request.scope.get("lca_remote_readonly", False)),
+            "remote": _remote_status(),
             "settings": output_settings(current),
         }
 
     @app.get("/api/system/connectivity")
-    async def connectivity():
+    async def connectivity(request: Request):
         current = settings()
         try:
             remote = await state.binance.clock()
@@ -435,8 +660,12 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         desk_ok = bool(desk_tab and desk_tab.get("logged_in"))
         return {
             "execution_mode": current.execution_mode,
+            "allow_testnet_entries": current.allow_testnet_entries,
             "live_trading_armed": current.live_trading_armed,
             "binance_credentials_configured": bool(key and secret),
+            "binance_demo_api_key_masked": mask_api_key(key) if (key and secret) else "",
+            "remote_readonly": bool(request.scope.get("lca_remote_readonly", False)),
+            "remote": _remote_status(),
             "binance": binance,
             "live_feed": {
                 "status": "ok" if live_health.get("connected") else "connecting",
@@ -526,14 +755,20 @@ def create_app(config=None, transport=None, binance_interval=0.45):
     @app.get("/api/automation")
     async def automation_status():
         current = settings()
+        watchlist = list(current.watchlist())
         rows = state.automation.get("results", [])
+        hydrated = False
+        if not rows and not state.automation.get("cycle_running"):
+            rows = state.store.latest_analysis_summary(watchlist)
+            hydrated = bool(rows)
         executions = state.store.executions([row["id"] for row in rows if row.get("id")])
         return {
             **state.automation,
+            "hydrated_from_history": hydrated,
             "ai_provider": current.ai_provider,
             "active_ai_model": current.active_ai_model(),
             "ai_periodic_scope": current.ai_periodic_scope,
-            "symbols": list(current.watchlist()),
+            "symbols": watchlist,
             "results": [{**row, "execution": executions.get(row.get("id"))} for row in rows],
             "open_symbols": [p["symbol"] for p in state.store.list_positions(status="OPEN")],
             "auto_trade": state.store.trader_account()["auto_trade"],
@@ -745,8 +980,9 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         limit: int = Query(20, ge=1, le=100),
         offset: int = Query(0, ge=0),
         symbol: str = Query("", max_length=24),
+        decision: str = Query("", max_length=24),
     ):
-        return state.store.history(kind, limit, offset, symbol=symbol)
+        return state.store.history(kind, limit, offset, symbol=symbol, decision=decision)
 
     @app.get("/api/history/{record_id}")
     async def history_detail(record_id: str):
@@ -1219,6 +1455,106 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {"position": closed, "state": await state.trader.state()}
+
+    @app.get("/api/preflight/check")
+    async def preflight_check():
+        current = settings()
+        return await run_preflight_checks(
+            http=state.http,
+            settings=current,
+            llm=state.llm,
+            env_path=state.env_path,
+        )
+
+    @app.post("/api/preflight/install", status_code=202)
+    async def preflight_install(body: PreflightInstallRequest):
+        current = settings()
+
+        def _after_install(installed_ids: list[str]):
+            if "cloudflared" in installed_ids:
+                mgr = getattr(state, "remote_manager", None)
+                if mgr is not None and mgr.snapshot().get("status") == "missing_cloudflared":
+                    mgr.stop()
+                    mgr.start()
+
+        try:
+            return await state.preflight.start_install(
+                body.items,
+                http=state.http,
+                settings=current,
+                llm=state.llm,
+                env_path=state.env_path,
+                on_after_install=_after_install,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/preflight/install/{job_id}")
+    async def preflight_install_status(job_id: str):
+        job = state.preflight.get_job(job_id)
+        if not job:
+            raise HTTPException(404, "Không tìm thấy tiến trình cài đặt")
+        return job
+
+    @app.get("/api/binance/demo")
+    async def get_binance_demo():
+        return _demo_status_payload(settings())
+
+    @app.post("/api/binance/demo/test")
+    async def test_binance_demo(body: BinanceDemoTestRequest):
+        current = settings()
+        existing_key, existing_secret = _demo_credentials(current)
+        key = (body.api_key or "").strip() or existing_key
+        secret = (body.api_secret or "").strip() or existing_secret
+        return await _probe_binance_demo(key, secret)
+
+    @app.put("/api/binance/demo")
+    async def update_binance_demo(body: BinanceDemoConfigRequest):
+        async with settings_lock:
+            current = settings()
+            existing_key, existing_secret = _demo_credentials(current)
+            if body.clear_credentials:
+                next_key = ""
+                next_secret = ""
+            else:
+                next_key = (body.api_key or "").strip() if body.api_key is not None and body.api_key.strip() else existing_key
+                next_secret = (body.api_secret or "").strip() if body.api_secret is not None and body.api_secret.strip() else existing_secret
+                if (body.api_key and body.api_key.strip()) and not next_secret:
+                    raise HTTPException(422, "Vui lòng nhập kèm Binance Demo API Secret khi thay đổi API Key")
+
+            # Always keep Binance Demo (testnet) mode; never fall back to fake paper wallet.
+            next_mode: Literal["paper", "testnet", "live"] = "testnet"
+            next_allow_entries = bool(body.enabled and body.allow_entries and next_key and next_secret)
+
+            check_result = None
+            if body.verify and not body.clear_credentials and body.enabled:
+                check_result = await _probe_binance_demo(next_key, next_secret)
+
+            if state.env_path is not None:
+                persist_env_updates(
+                    {
+                        "EXECUTION_MODE": next_mode,
+                        "ALLOW_TESTNET_ENTRIES": "true" if next_allow_entries else "false",
+                        "BINANCE_TESTNET_API_KEY": next_key,
+                        "BINANCE_TESTNET_API_SECRET": next_secret,
+                    },
+                    env_path=state.env_path,
+                )
+
+            reconcile_summary = await _apply_execution_runtime(
+                execution_mode=next_mode,
+                allow_testnet_entries=next_allow_entries,
+                testnet_api_key=next_key,
+                testnet_api_secret=next_secret,
+            )
+            payload = _demo_status_payload(settings())
+            return {
+                **payload,
+                "check": check_result,
+                "reconcile": reconcile_summary,
+            }
 
     @app.get("/api/settings")
     async def get_settings():

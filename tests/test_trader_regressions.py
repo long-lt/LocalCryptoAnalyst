@@ -53,7 +53,7 @@ def test_new_entry_respects_dashboard_risk_state(tmp_path, mark, reason):
 
 
 def api(tmp_path):
-    settings = Settings(db=tmp_path / "wallet.db")
+    settings = Settings(db=tmp_path / "wallet.db", execution_mode="paper")
     return TestClient(create_app(settings, transport=httpx.MockTransport(
         lambda request: pytest.fail(f"Unexpected network request: {request.url.path}")
     )))

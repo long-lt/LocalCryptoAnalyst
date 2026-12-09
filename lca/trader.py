@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .binance import ANALYSIS_SYMBOLS, INTERVALS, DataError
 from .decision import MIN_AUTO_TRADE_RR, checked_fill_rr, evaluate_confirmation_candle, signal_quality
-from .execution import ExecutionError, ExecutionUnknown, PaperBroker, entry_client_id
+from .execution import BinanceFuturesBroker, ExecutionError, ExecutionUnknown, PaperBroker, entry_client_id
 from .indicators import normalize
 from .live import STALE_MS
 from .portfolio_risk import btc_baseline_return, compute_quant_metrics, evaluate_portfolio_risk
@@ -61,9 +61,12 @@ class Trader:
         self.telegram = telegram
         self.live_quotes = live_quotes
         self.broker = broker if broker is not None else PaperBroker(binance, slippage_bps=0.0)
+        if isinstance(self.broker, BinanceFuturesBroker):
+            self.broker.close_store = store
         self.archive = archive
         self._entry_checks = {}
         self._exit_checks = {}
+        self._exchange_wallet = None
         self._exchange_checks = {}
         self._reported_errors = {}
         self._exchange_entries_blocked = bool(
@@ -351,10 +354,21 @@ class Trader:
                     if raw.get("execution_mode", self.broker.mode) == self.broker.mode:
                         await self._book_filled_tp1(raw, settings=settings)
                 open_positions = self.store.list_positions(status="OPEN")
-            report = await self.broker.reconcile(
-                open_positions,
-                fee_bps=self.store.trader_account()["fee_bps"],
+            try:
+                report = await self.broker.reconcile(
+                    open_positions,
+                    fee_bps=self.store.trader_account()["fee_bps"],
+                )
+            except Exception:
+                self._exchange_wallet = None
+                self.invalidate_cache()
+                raise
+            balance = report.get("balance")
+            self._exchange_wallet = (
+                {**balance, "asset": "USDT", "as_of": time.time_ns() // 1_000_000, "mode": self.broker.mode}
+                if is_exchange and balance else None
             )
+            self.invalidate_cache()
 
             if is_exchange:
                 for item_c in report.get("pending_order_cleanups") or ():
@@ -383,6 +397,7 @@ class Trader:
                 final_exit_fee = float(item["exit_fee"])
                 sign = 1 if pos["direction"] == "LONG" else -1
                 gross = sign * (exit_price - pos["entry"]) * pos["quantity"]
+                gross = item.get("gross_pnl", gross)
                 returned = max(0.0, pos["margin"] + gross - final_exit_fee)
                 tp1_cash_return = float(pos.get("tp1_cash_return") or 0.0)
                 tp1_exit_fee = float(pos.get("tp1_exit_fee") or 0.0)
@@ -586,8 +601,20 @@ class Trader:
                 raise EntryBlocked(f"Không đọc được số dư sàn: {exc}") from exc
             if not isfinite(available) or available < 0:
                 raise EntryBlocked("Số dư khả dụng trên sàn không hợp lệ")
-            # The local wallet stays an upper limit; the exchange can only make sizing smaller.
-            account = {**account, "cash": min(account["cash"], available)}
+            # Always size from the real Binance exchange balance (never cap by fake local paper cash).
+            wallet_cap = (
+                float(self._exchange_wallet["wallet"])
+                if isinstance(self._exchange_wallet, dict)
+                and isinstance(self._exchange_wallet.get("wallet"), (int, float))
+                and isfinite(self._exchange_wallet["wallet"])
+                and self._exchange_wallet["wallet"] > 0
+                else available
+            )
+            account = {
+                **account,
+                "cash": available,
+                "initial_capital": wallet_cap if wallet_cap > 0 else available,
+            }
             if self.binance is not None:
                 opened_at = await self.binance.clock()
                 clock_mono_at = time.monotonic()
@@ -1061,6 +1088,7 @@ class Trader:
         account = self.store.trader_account()
         fee_rate = account["fee_bps"] / 10_000.0
         ref_price = exit_price if exit_price is not None else await self.mark_price(pos["symbol"])
+        close_res = {}
         if self.broker.mode != "paper" or exit_price is None:
             close_res = await self.broker.close_position(
                 pos,
@@ -1077,6 +1105,7 @@ class Trader:
             final_exit_fee = price * pos["quantity"] * fee_rate
         sign = 1 if pos["direction"] == "LONG" else -1
         gross = sign * (price - pos["entry"]) * pos["quantity"]
+        gross = close_res.get("gross_pnl", gross)
         returned = max(0.0, pos["margin"] + gross - final_exit_fee)
         tp1_cash_return = float(pos.get("tp1_cash_return") or 0.0)
         tp1_exit_fee = float(pos.get("tp1_exit_fee") or 0.0)
@@ -1306,28 +1335,60 @@ class Trader:
 
     async def _build_state(self, open_positions, closed_now=()):
         account = self.store.trader_account()
+        broker_mode = getattr(self.broker, "mode", "paper")
+        is_exchange = broker_mode != "paper"
         closed_positions = self.store.list_positions(status="CLOSED", limit=50)
         used_margin = sum(p["margin"] for p in open_positions)
         missing_price_symbols = [p["symbol"] for p in open_positions if p.get("mark_price") is None]
         valuation_complete = len(missing_price_symbols) == 0
         now = time.time_ns() // 1_000_000
         history = self.store.closed_stats(now)
-        if valuation_complete:
-            unrealized_total = sum(p["unrealized_pnl"] for p in open_positions)
-            equity = account["cash"] + used_margin + sum(p["price_pnl"] for p in open_positions)
-            total_return_pct = ((equity / account["initial_capital"]) - 1.0) * 100.0 if account["initial_capital"] > 0 else 0.0
-            valuation_at = max(
-                (p.get("mark_event_at_live") for p in open_positions if p.get("mark_event_at_live") is not None),
-                default=now,
-            )
+        exchange_wallet = self._exchange_wallet if is_exchange else None
+        effective_account = account
+        if is_exchange:
+            if exchange_wallet is not None:
+                wallet_bal = float(exchange_wallet["wallet"])
+                avail_bal = float(exchange_wallet["available"])
+                effective_account = {
+                    **account,
+                    "cash": avail_bal,
+                    "initial_capital": wallet_bal if wallet_bal > 0 else account["initial_capital"],
+                }
+                if valuation_complete:
+                    unrealized_total = sum(p["unrealized_pnl"] for p in open_positions)
+                    equity = wallet_bal + unrealized_total
+                    total_return_pct = (history["realized_pnl"] / wallet_bal) * 100.0 if wallet_bal > 0 else 0.0
+                    valuation_at = exchange_wallet.get("as_of") or now
+                else:
+                    unrealized_total = None
+                    equity = None
+                    total_return_pct = None
+                    valuation_at = None
+                summary_cash = avail_bal
+            else:
+                unrealized_total = sum(p["unrealized_pnl"] for p in open_positions) if valuation_complete else None
+                equity = None
+                total_return_pct = None
+                valuation_at = None
+                summary_cash = None
         else:
-            unrealized_total = None
-            equity = None
-            total_return_pct = None
-            valuation_at = None
+            if valuation_complete:
+                unrealized_total = sum(p["unrealized_pnl"] for p in open_positions)
+                equity = account["cash"] + used_margin + sum(p["price_pnl"] for p in open_positions)
+                total_return_pct = ((equity / account["initial_capital"]) - 1.0) * 100.0 if account["initial_capital"] > 0 else 0.0
+                valuation_at = max(
+                    (p.get("mark_event_at_live") for p in open_positions if p.get("mark_event_at_live") is not None),
+                    default=now,
+                )
+            else:
+                unrealized_total = None
+                equity = None
+                total_return_pct = None
+                valuation_at = None
+            summary_cash = account["cash"]
         count = history["closed_count"]
         win_rate = history["wins"] / count * 100 if count else None
-        circuit_breaker = evaluate_circuit_breaker(account, open_positions, closed_stats=history, now_ms=now)
+        circuit_breaker = evaluate_circuit_breaker(effective_account, open_positions, closed_stats=history, now_ms=now)
         sleeves_cfg = self.store.get_sleeves() if hasattr(self.store, "get_sleeves") else None
         sleeve_closed_agg = (
             self.store.sleeve_closed_stats(now)
@@ -1335,7 +1396,7 @@ class Trader:
         )
         sleeves_summary = {
             **compute_sleeve_metrics(
-                sleeves_cfg, account, open_positions,
+                sleeves_cfg, effective_account, open_positions,
                 closed_positions=None if sleeve_closed_agg is not None else closed_positions,
                 closed_agg=sleeve_closed_agg,
                 now_ms=now,
@@ -1357,11 +1418,11 @@ class Trader:
             if self.archive is not None else None
         )
         quant_metrics = compute_quant_metrics(
-            account["initial_capital"],
+            effective_account["initial_capital"],
             equity,
             all_closed_metrics,
             btc_baseline_return_pct=btc_base,
-            valuation_complete=valuation_complete,
+            valuation_complete=valuation_complete and (equity is not None),
         )
         portfolio_risk_state = None
         if self.archive is not None:
@@ -1406,12 +1467,20 @@ class Trader:
                     live_rr = round(reward / risk, 2)
             recent_signals.append({**sig, "execution": executions.get(sig["id"]), "mark_price": mark, "live_rr": live_rr})
 
+        has_creds = bool(
+            getattr(getattr(self.broker, "binance", None), "has_credentials", lambda: False)()
+        ) if is_exchange else False
         return {
-            "mode": getattr(self.broker, "mode", "paper"),
+            "mode": broker_mode,
+            "entries_enabled": bool(getattr(self.broker, "entries_enabled", True)),
+            "entries_blocked": bool(self._exchange_entries_blocked) if is_exchange else False,
+            "credentials_configured": has_creds,
+            "user_stream_connected": bool(self._exchange_stream_connected) if is_exchange else None,
             "kill_switch": bool(account.get("kill_switch")),
             "kill_switch_reason": account.get("kill_switch_reason"),
             "live_health": live_health,
-            "account": account,
+            "exchange_wallet": exchange_wallet,
+            "account": effective_account,
             "circuit_breaker": circuit_breaker,
             "sleeves": sleeves_summary,
             "quant_metrics": quant_metrics,
@@ -1419,7 +1488,7 @@ class Trader:
             "live_prices": live_prices,
             "summary": {
                 "equity": equity,
-                "cash": account["cash"],
+                "cash": summary_cash,
                 "used_margin": used_margin,
                 "unrealized_pnl": unrealized_total,
                 "realized_pnl": history["realized_pnl"],

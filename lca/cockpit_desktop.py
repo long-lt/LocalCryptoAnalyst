@@ -309,10 +309,10 @@ def extract_chatgpt_project_url(raw_url: str) -> str | None:
     return None
 
 
-def is_chatgpt_conversation_url(raw_url: str) -> bool:
-    """Return True if raw_url is a valid HTTPS chatgpt.com conversation URL (standard or inside a Project)."""
+def _extract_conversation_id(raw_url: str) -> str | None:
+    """Extract canonical conversation ID from a chatgpt.com conversation URL (standard or inside a Project)."""
     if not is_chatgpt_origin(raw_url):
-        return False
+        return None
     parsed = urlsplit(str(raw_url or "").strip())
     parts = [p for p in (parsed.path or "").split("/") if p]
     conv_id = ""
@@ -321,10 +321,32 @@ def is_chatgpt_conversation_url(raw_url: str) -> bool:
     elif len(parts) >= 4 and parts[0] == "g" and parts[1].startswith("g-p-") and parts[2] == "c":
         conv_id = parts[3]
     else:
-        return False
+        return None
     low_id = conv_id.lower()
     if len(conv_id) < 8 or low_id.startswith("local-chatgpt"):
+        return None
+    return conv_id
+
+
+def is_chatgpt_conversation_url(raw_url: str) -> bool:
+    """Return True if raw_url is a valid HTTPS chatgpt.com conversation URL (standard or inside a Project)."""
+    return _extract_conversation_id(raw_url) is not None
+
+
+def _url_matches_target(cur_url: str, *, saved_url: str | None, project_url: str | None) -> bool:
+    """Return True only when the ChatGPT tab has actually navigated to the target thread or new-chat URL."""
+    if not is_chatgpt_origin(cur_url):
         return False
+    cur_conv = _extract_conversation_id(cur_url)
+    if saved_url:
+        target_conv = _extract_conversation_id(saved_url)
+        if target_conv:
+            return cur_conv == target_conv
+        return cur_url.rstrip("/") == saved_url.rstrip("/")
+    if cur_conv is not None:
+        return False
+    if project_url:
+        return extract_chatgpt_project_url(cur_url) == project_url
     return True
 
 
@@ -522,15 +544,34 @@ def _port_open(host: str, port: int) -> bool:
         return sock.connect_ex((host, port)) == 0
 
 
-def _ensure_local_server(host: str, port: int):
+def _ensure_local_server(host: str, port: int, *, enable_remote: bool = True, remote_port: int | None = None):
     """Attach to an existing LocalCryptoAnalyst server or start one in-process on a background thread."""
     if _server_healthy(host, port):
-        return None
+        return None, None
     if _port_open(host, port):
-        return None
+        return None, None
 
     import uvicorn
     from .api import app
+    from .remote_tunnel import RemoteViewerManager
+
+    cfg = Settings.load()
+    remote_mgr = None
+    if enable_remote and cfg.remote_view_enabled:
+        base_dir = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path.cwd()
+        remote_mgr = RemoteViewerManager(
+            app,
+            enabled=True,
+            remote_port=int(remote_port if remote_port is not None else cfg.remote_port),
+            primary_port=port,
+            access_token=cfg.remote_access_token,
+            tunnel_token=cfg.cloudflare_tunnel_token,
+            public_url=cfg.cloudflare_public_url,
+            cloudflared_path=cfg.cloudflared_path,
+            base_dir=base_dir,
+        )
+        app.state.remote_manager = remote_mgr
+        remote_mgr.start()
 
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
@@ -540,9 +581,9 @@ def _ensure_local_server(host: str, port: int):
     deadline = time.monotonic() + 20.0
     while time.monotonic() < deadline:
         if _server_healthy(host, port):
-            return server
+            return server, remote_mgr
         time.sleep(0.25)
-    return server
+    return server, remote_mgr
 
 
 class _DesktopBridge:
@@ -778,20 +819,20 @@ class _DesktopBridge:
                     saved_url = None
                 new_chat_url = project_url or CHATGPT_WEB_URL
                 cur_url = self._safe_chatgpt_url()
+                origin_url = cur_url.rstrip("/")
+                target_url = saved_url or new_chat_url
 
                 # Reuse the symbol's single active session until ChatGPT reports a conversation length limit.
-                if saved_url:
-                    if cur_url.rstrip("/") != saved_url.rstrip("/"):
-                        win.load_url(saved_url)
-                        time.sleep(1.5)
-                else:
-                    if cur_url.rstrip("/") != new_chat_url.rstrip("/"):
-                        win.load_url(new_chat_url)
-                        time.sleep(1.5)
+                if origin_url != target_url.rstrip("/"):
+                    win.load_url(target_url)
+                    time.sleep(1.5)
 
-                ready_deadline = time.monotonic() + 15.0
+                ready_deadline = time.monotonic() + 18.0
                 state = {}
                 limit_hit = None
+                url_matched = False
+                matched_since: float | None = None
+                expected_turns = int(entry.get("turns_in_session") or 0) if saved_url else 0
                 while time.monotonic() < ready_deadline:
                     state = self._eval_chatgpt(_JS_READ_ASSISTANT_STATE)
                     cur_url = str(state.get("href") or self._safe_chatgpt_url())
@@ -800,21 +841,30 @@ class _DesktopBridge:
                         gate = detect_human_gate(cur_url, body_txt)
                         if gate:
                             return {"ok": False, "code": "human_gate", "error": f"Tab ChatGPT cần đăng nhập/xác minh: {gate}"}
-                    limit_hit = detect_session_limit(body_txt)
-                    if limit_hit and saved_url and attempt == 0:
-                        self.threads.rotate(sym, limit_hit)
-                        rotated = True
-                        break
-                    if is_chatgpt_origin(cur_url) and state.get("hasComposer"):
-                        break
-                    if saved_url and (
-                        "not found" in body_txt.lower()
-                        or "unable to load conversation" in body_txt.lower()
-                    ):
-                        self.threads.rotate(sym, "Phiên cũ không còn tồn tại trên ChatGPT")
-                        rotated = True
-                        limit_hit = "missing_session"
-                        break
+                    url_matched = _url_matches_target(cur_url, saved_url=saved_url, project_url=project_url)
+                    if url_matched:
+                        limit_hit = detect_session_limit(body_txt)
+                        if limit_hit and saved_url and attempt == 0:
+                            self.threads.rotate(sym, limit_hit)
+                            rotated = True
+                            break
+                        if saved_url and (
+                            "not found" in body_txt.lower()
+                            or "unable to load conversation" in body_txt.lower()
+                        ):
+                            self.threads.rotate(sym, "Phiên cũ không còn tồn tại trên ChatGPT")
+                            rotated = True
+                            limit_hit = "missing_session"
+                            break
+                        if state.get("hasComposer") and not state.get("generating"):
+                            if matched_since is None:
+                                matched_since = time.monotonic()
+                            cur_count_ready = int(state.get("count") or 0)
+                            # On existing threads, wait briefly for old messages to render before snapshotting prev_count/prev_text.
+                            if expected_turns > 0 and cur_count_ready == 0 and (time.monotonic() - matched_since) < 3.0:
+                                time.sleep(0.4)
+                                continue
+                            break
                     time.sleep(0.6)
 
                 if limit_hit and attempt == 0:
@@ -823,6 +873,11 @@ class _DesktopBridge:
                 cur_url = str(state.get("href") or self._safe_chatgpt_url())
                 if not is_chatgpt_origin(cur_url):
                     return {"ok": False, "error": "Tab ChatGPT hiện không ở tên miền chatgpt.com"}
+                if not _url_matches_target(cur_url, saved_url=saved_url, project_url=project_url):
+                    return {
+                        "ok": False,
+                        "error": f"Tab ChatGPT chưa chuyển sang đúng phiên của {sym} (hiện đang ở {cur_url})",
+                    }
                 if not state.get("hasComposer"):
                     return {"ok": False, "code": "human_gate", "error": "Chưa thấy ô nhập chat trên Tab ChatGPT — hãy kiểm tra đăng nhập ở Tab 2."}
 
@@ -864,6 +919,8 @@ class _DesktopBridge:
                     cur_count = int(cur.get("count") or 0)
                     cur_text = str(cur.get("lastText") or "").strip()
                     generating = bool(cur.get("generating"))
+                    if not saved_url and origin_url and _extract_conversation_id(origin_url) and cur_url.rstrip("/") == origin_url:
+                        continue
                     is_new_reply = bool(cur_text) and (
                         cur_count > prev_count or (cur_count == prev_count and cur_text != prev_text)
                     )
@@ -1081,6 +1138,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LocalCryptoAnalyst Native Desktop App (Cockpit + ChatGPT Tab)")
     parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--no-remote", action="store_true", help="Disable read-only remote viewer & Cloudflare Tunnel")
+    parser.add_argument("--remote-port", type=int, default=None, help="Override local port for read-only remote viewer")
     args = parser.parse_args(argv)
 
     try:
@@ -1089,7 +1148,9 @@ def main(argv: list[str] | None = None) -> int:
         print("Chưa cài pywebview. Chạy: uv pip install --python .venv/bin/python pywebview", file=sys.stderr)
         return 1
 
-    server = _ensure_local_server(args.host, args.port)
+    server, remote_mgr = _ensure_local_server(
+        args.host, args.port, enable_remote=not args.no_remote, remote_port=args.remote_port
+    )
     storage = _webview_storage_dir()
     db_file = Settings().db
     threads = SymbolThreadStore(db_file)
@@ -1138,6 +1199,8 @@ def main(argv: list[str] | None = None) -> int:
             descriptor_file.unlink(missing_ok=True)
         except OSError:
             pass
+        if remote_mgr is not None:
+            remote_mgr.stop()
         if server is not None:
             server.should_exit = True
     return 0

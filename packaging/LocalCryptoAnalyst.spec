@@ -18,6 +18,8 @@ hiddenimports = [
     *collect_submodules("websockets"),
     "lca.api",
     "lca.desktop",
+    "lca.preflight",
+    "lca.remote_tunnel",
 ]
 
 a = Analysis(

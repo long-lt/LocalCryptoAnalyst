@@ -493,3 +493,85 @@ def test_pipeline_and_periodic_scope_with_chatgpt_web_provider(tmp_path, monkeyp
     s_all = Settings(db=tmp_path / "scope.db", ai_provider="chatgpt_web", ai_periodic_scope="all", trading_style="retest")
     asyncio.run(pipe.analyze("BTCUSDT", s_all, periodic=True))
     assert len(scope_calls) == 1
+
+
+def test_desktop_bridge_waits_for_url_switch_and_history_dom(tmp_path):
+    """Switching from BTCUSDT to ETHUSDT must wait until URL and existing history DOM finish loading."""
+    db_file = tmp_path / "switch.db"
+    threads = SymbolThreadStore(db_file)
+    threads.set_project("BTCUSDT", "https://chatgpt.com/g/g-p-11111111-btcusdt/project", project_name="LCA - BTCUSDT")
+    threads.record("BTCUSDT", "https://chatgpt.com/g/g-p-11111111-btcusdt/c/btc-conv-1111")
+    threads.set_project("ETHUSDT", "https://chatgpt.com/g/g-p-22222222-ethusdt/project", project_name="LCA - ETHUSDT")
+    threads.record("ETHUSDT", "https://chatgpt.com/g/g-p-22222222-ethusdt/c/eth-conv-2222")
+
+    class DelayedSwitchWindow:
+        def __init__(self):
+            self.url = "https://chatgpt.com/g/g-p-11111111-btcusdt/c/btc-conv-1111"
+            self.pending_url = None
+            self.nav_polls = 0
+            self.eth_dom_polls = 0
+            self.sent_prompts = []
+
+        def get_current_url(self):
+            return self.url
+
+        def load_url(self, url):
+            self.pending_url = url
+            self.nav_polls = 0
+            self.eth_dom_polls = 0
+
+        def evaluate_js(self, script):
+            if "autoSend" in script:
+                self.sent_prompts.append((self.url, self.eth_dom_polls))
+                return {"ok": True, "sent": True}
+            # Simulate WKWebView reporting the old BTCUSDT page for the first 2 polls after load_url
+            if self.pending_url and self.nav_polls < 2:
+                self.nav_polls += 1
+                return {
+                    "href": "https://chatgpt.com/g/g-p-11111111-btcusdt/c/btc-conv-1111",
+                    "count": 2,
+                    "lastText": "BTCUSDT old answer",
+                    "generating": False,
+                    "hasComposer": True,
+                    "bodyText": "",
+                }
+            if self.pending_url:
+                self.url = self.pending_url
+                self.pending_url = None
+            # Simulate ETHUSDT conversation page loading history asynchronously (first poll count=0, second poll count=2)
+            self.eth_dom_polls += 1
+            if self.eth_dom_polls == 1 and not self.sent_prompts:
+                return {
+                    "href": self.url,
+                    "count": 0,
+                    "lastText": "",
+                    "generating": False,
+                    "hasComposer": True,
+                    "bodyText": "",
+                }
+            if not self.sent_prompts:
+                return {
+                    "href": self.url,
+                    "count": 2,
+                    "lastText": "ETHUSDT previous turn",
+                    "generating": False,
+                    "hasComposer": True,
+                    "bodyText": "",
+                }
+            return {
+                "href": self.url,
+                "count": 3,
+                "lastText": '{"analyst": {"direction": "NO TRADE", "thesis": "ETHUSDT fresh reply"}, "reviewer": {"verdict": "ACCEPT"}}',
+                "generating": False,
+                "hasComposer": True,
+                "bodyText": "",
+            }
+
+    bridge = _DesktopBridge(threads)
+    win = DelayedSwitchWindow()
+    bridge.chatgpt_window = win
+
+    res = bridge.ask_symbol(symbol="ETHUSDT", prompt="Analyze ETHUSDT", timeout_seconds=15.0)
+    assert res["ok"] is True
+    assert "ETHUSDT fresh reply" in res["reply"]
+    assert win.sent_prompts == [("https://chatgpt.com/g/g-p-22222222-ethusdt/c/eth-conv-2222", 2)]
