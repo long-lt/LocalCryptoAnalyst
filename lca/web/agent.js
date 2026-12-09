@@ -67,7 +67,8 @@ function renderDesktopStatus(info) {
   const desk = info?.desktop_tab || null;
   agentState.desktopTabActive = Boolean(desk?.available);
   agentState.desktopTabLoggedIn = Boolean(desk?.logged_in);
-  agentState.desktopThreads = desk?.threads || {};
+  agentState.desktopThreads = info?.threads || desk?.threads || {};
+  agentState.desktopCurrentUrl = desk?.url || "";
 
   const badge = $("agent-desktop-badge");
   if (badge) {
@@ -96,28 +97,62 @@ function renderSymbolThreads(threads) {
   const entries = Object.entries(threads || {});
   if (!entries.length) {
     host.replaceChildren(
-      el("p", "Chưa có session riêng nào được tạo. Khi bạn chạy phân tích hoặc hỏi đáp cho một mã, hệ thống sẽ tự tạo và lưu 1 cuộc trò chuyện riêng cho mã đó.", "panel-note"),
+      el(
+        "p",
+        "Chưa có Project/Session nào trong DB. Khi chạy phân tích hoặc hỏi đáp cho một mã, hệ thống sẽ tự lưu session riêng trong SQLite (bạn cũng có thể gắn URL Project ChatGPT riêng cho từng mã).",
+        "panel-note",
+      ),
     );
     return;
   }
   host.replaceChildren(
     table(
-      ["Mã", "Số lượt", "Cập nhật gần nhất", "Thao tác"],
-      entries.map(([sym, item]) => [
-        el("strong", sym),
-        String(item.turns || 1),
-        item.updated_at ? time(item.updated_at) : "—",
-        button("Reset session", async () => {
-          if (!confirm(`Reset cuộc trò chuyện ChatGPT riêng của ${sym}? Lần chạy tiếp theo sẽ tạo cuộc trò chuyện mới.`)) return;
-          try {
-            await api(`chatgpt-web/threads/${encodeURIComponent(sym)}`, "DELETE");
-            status("agent-status", `Đã reset session ChatGPT riêng của ${sym}.`);
-            await loadAgentBridge();
-          } catch (err) {
-            status("agent-status", err.message, true);
-          }
-        }, "secondary btn-xs"),
-      ]),
+      ["Mã", "Project ChatGPT", "Session hiện tại", "Lượt (phiên / tổng)", "Xoay vòng", "Thao tác"],
+      entries.map(([sym, item]) => {
+        const hasProject = Boolean(item.project_url);
+        const projBadge = hasProject
+          ? el("span", `${item.project_name || sym} ✓`, "badge done")
+          : el("span", "Chưa gắn Project", "badge");
+        const sessTxt = item.active_session_url
+          ? `Session #${item.session_index || 1} (đang dùng)`
+          : `Chờ tạo Session #${item.session_index || 1}`;
+        const turnsTxt = `${item.turns_in_session || 0} / ${item.total_turns || 0}`;
+        const rotTxt = item.rotated_count ? `${item.rotated_count} lần` : "0";
+        const actions = el("div", null, "controls");
+        actions.append(
+          button("Gắn Project", async () => {
+            const suggested = (agentState.desktopCurrentUrl || "").includes("/g/g-p-")
+              ? agentState.desktopCurrentUrl
+              : (item.project_url || "");
+            const url = prompt(
+              `Dán URL Project ChatGPT cho ${sym} (VD: https://chatgpt.com/g/g-p-.../project).\nMẹo: mở Project của ${sym} trên Tab 2 rồi bấm lại nút này để tự điền sẵn:`,
+              suggested,
+            );
+            if (url === null) return;
+            try {
+              await api(`chatgpt-web/threads/${encodeURIComponent(sym)}/project`, "PUT", {
+                project_url: url.trim() || null,
+                project_name: `LCA - ${sym}`,
+              });
+              status("agent-status", `Đã lưu Project ChatGPT cho ${sym} vào SQLite DB.`);
+              await loadAgentBridge();
+            } catch (err) {
+              status("agent-status", err.message, true);
+            }
+          }, "secondary btn-xs"),
+          button("Reset session", async () => {
+            if (!confirm(`Đóng session hiện tại của ${sym} và tạo session mới trong cùng Project ở lượt chạy tiếp theo?`)) return;
+            try {
+              await api(`chatgpt-web/threads/${encodeURIComponent(sym)}?keep_project=true`, "DELETE");
+              status("agent-status", `Đã reset session của ${sym} (giữ nguyên Project).`);
+              await loadAgentBridge();
+            } catch (err) {
+              status("agent-status", err.message, true);
+            }
+          }, "secondary btn-xs"),
+        );
+        return [el("strong", sym), projBadge, sessTxt, turnsTxt, rotTxt, actions];
+      }),
     ),
   );
 }

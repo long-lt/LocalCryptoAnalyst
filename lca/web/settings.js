@@ -1,6 +1,23 @@
 "use strict";
 // Settings, Telegram subscribers and connectivity status.
 
+function syncSettingsProviderFields(provider) {
+  const form = $("settings-form");
+  if (!form) return;
+  const active = String(provider || form.elements.ai_provider?.value || "off").trim().toLowerCase();
+  for (const wrapper of form.querySelectorAll("[data-ai-providers]")) {
+    const allowed = String(wrapper.dataset.aiProviders || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const show = allowed.includes(active);
+    wrapper.hidden = !show;
+    for (const ctrl of wrapper.querySelectorAll("input, select, textarea")) {
+      ctrl.disabled = !show;
+    }
+  }
+}
+
 function fillSettings(data) {
   if (Array.isArray(data.watchlist)) syncWatchlistSelectors(data.watchlist);
   const form = $("settings-form");
@@ -10,18 +27,25 @@ function fillSettings(data) {
     if (field.type === "checkbox") field.checked = Boolean(data[field.name]);
     else field.value = data[field.name];
   }
+  syncSettingsProviderFields(data.ai_provider);
   $("telegram-config").textContent = data.telegram_configured
     ? "Telegram đã cấu hình sẵn sàng."
     : "Thêm TELEGRAM_TOKEN và TELEGRAM_CHAT_ID trong tệp .env rồi khởi động lại.";
   const aiEl = $("ai-config");
   if (aiEl) {
-    const keyInfo = [
-      `OpenAI Key: ${data.openai_api_key_configured ? "Đã nạp" : "Chưa có"}`,
-      `Gemini Key: ${data.gemini_api_key_configured ? "Đã nạp" : "Chưa có"}`,
-    ].join(" · ");
-    aiEl.textContent = `AI Engine: ${data.active_ai_model || "Deterministic Core"} · ${keyInfo} (cấu hình API key trong .env).`;
+    const prov = data.ai_provider || "off";
+    const extra = prov === "openai"
+      ? ` · OpenAI Key: ${data.openai_api_key_configured ? "Đã nạp" : "Chưa có trong .env"}`
+      : prov === "gemini"
+        ? ` · Gemini Key: ${data.gemini_api_key_configured ? "Đã nạp" : "Chưa có trong .env"}`
+        : "";
+    aiEl.textContent = `AI Engine: ${data.active_ai_model || "Deterministic Core"}${extra}`;
   }
 }
+
+$("settings-form")?.elements?.ai_provider?.addEventListener("change", (event) => {
+  syncSettingsProviderFields(event.target.value);
+});
 
 async function settings() {
   try {
@@ -181,25 +205,27 @@ async function connection() {
           ? "Chế độ Paper Trading nội bộ"
           : `Armed: ${data.live_trading_armed ? "TRUE" : "FALSE"} · API Key: ${data.binance_credentials_configured ? "Đã nạp" : "Thiếu"}`,
       }),
-      connCard("AI Agent Council", {
-        status: aiInfo.provider === "off" ? "ok" : aiInfo.status,
-        base_url: aiInfo.base_url || null,
-        detail: aiInfo.detail || (aiInfo.provider === "off"
-          ? "Đang tắt (dùng thuần Deterministic Core)"
-          : `Model: ${aiInfo.model || "—"}`),
-      }, aiInfo.provider !== "off" && aiReady),
       (() => {
-        const cw = data.chatgpt_web || {};
-        const cwStatus = cw.status === "ok"
-          ? "ok"
-          : cw.status === "needs_login"
-            ? "Chưa đăng nhập"
-            : "Chưa mở Desktop App";
-        return connCard("Tab ChatGPT tích hợp", {
-          status: cwStatus,
-          base_url: cw.url || "https://chatgpt.com/",
-          detail: cw.detail || "Mở ứng dụng Desktop để dùng Tab ChatGPT tích hợp",
-        }, aiInfo.provider === "chatgpt_web");
+        if (aiInfo.provider === "chatgpt_web") {
+          const cw = data.chatgpt_web || {};
+          const cwStatus = cw.status === "ok"
+            ? "ok"
+            : cw.status === "needs_login"
+              ? "Chưa đăng nhập"
+              : "Chưa mở Desktop App";
+          return connCard("AI · Tab ChatGPT tích hợp", {
+            status: cwStatus,
+            base_url: cw.url || "https://chatgpt.com/",
+            detail: cw.detail || "Mở ứng dụng Desktop để dùng Tab ChatGPT tích hợp",
+          }, cwStatus === "ok");
+        }
+        return connCard("AI Agent Council", {
+          status: aiInfo.provider === "off" ? "ok" : aiInfo.status,
+          base_url: aiInfo.base_url || null,
+          detail: aiInfo.detail || (aiInfo.provider === "off"
+            ? "Đang tắt (dùng thuần Deterministic Core)"
+            : `Model: ${aiInfo.model || "—"}`),
+        }, aiInfo.provider !== "off" && aiReady);
       })(),
     );
     $("connection-details").textContent = JSON.stringify(data, null, 2);

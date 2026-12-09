@@ -134,6 +134,32 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS process_logs_lookup
                 ON process_logs(symbol, id DESC);
+                CREATE TABLE IF NOT EXISTS chatgpt_symbol_sessions (
+                    symbol TEXT PRIMARY KEY,
+                    project_name TEXT NOT NULL,
+                    project_url TEXT,
+                    active_session_url TEXT,
+                    session_index INTEGER NOT NULL DEFAULT 1,
+                    turns_in_session INTEGER NOT NULL DEFAULT 0,
+                    total_turns INTEGER NOT NULL DEFAULT 0,
+                    rotated_count INTEGER NOT NULL DEFAULT 0,
+                    last_rotated_reason TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chatgpt_session_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    project_url TEXT,
+                    session_url TEXT NOT NULL,
+                    session_index INTEGER NOT NULL,
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    reason TEXT,
+                    created_at INTEGER NOT NULL,
+                    closed_at INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS chatgpt_session_history_lookup
+                ON chatgpt_session_history(symbol, id DESC);
             """)
             db.execute("BEGIN IMMEDIATE")
             cols = {row["name"] for row in db.execute("PRAGMA table_info(records)")}
@@ -243,6 +269,206 @@ class Store:
                 record_id, kind, symbol, time.time_ns() // 1_000_000, _pack(payload), decision,
             ))
         return record_id
+
+    def get_chatgpt_session(self, symbol: str) -> dict | None:
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return None
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone()
+            return dict(row) if row else None
+
+    def list_chatgpt_sessions(self) -> dict[str, dict]:
+        with self.connection() as db:
+            rows = db.execute("SELECT * FROM chatgpt_symbol_sessions ORDER BY symbol ASC").fetchall()
+            out: dict[str, dict] = {}
+            for row in rows:
+                item = dict(row)
+                hist = [
+                    dict(h)
+                    for h in db.execute(
+                        "SELECT id, session_url, session_index, turns, status, reason, created_at, closed_at "
+                        "FROM chatgpt_session_history WHERE symbol=? ORDER BY id DESC LIMIT 10",
+                        (item["symbol"],),
+                    )
+                ]
+                item["history"] = hist
+                out[item["symbol"]] = item
+            return out
+
+    def set_chatgpt_project(self, symbol: str, project_url: str | None, *, project_name: str | None = None) -> dict:
+        sym = str(symbol or "").strip().upper()
+        now_ms = time.time_ns() // 1_000_000
+        pname = (project_name or f"LCA - {sym}").strip() or f"LCA - {sym}"
+        purl = str(project_url or "").strip() or None
+        with self.connection() as db:
+            existing = db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone()
+            if existing:
+                # If project URL changed, close old active session so next turn starts fresh inside the new project.
+                old_purl = existing["project_url"]
+                reset_session = purl is not None and old_purl != purl
+                if reset_session and existing["active_session_url"]:
+                    db.execute(
+                        "UPDATE chatgpt_session_history SET status='project_changed', reason=?, closed_at=? "
+                        "WHERE symbol=? AND session_url=? AND status='active'",
+                        ("Chuyển sang Project mới", now_ms, sym, existing["active_session_url"]),
+                    )
+                db.execute(
+                    """
+                    UPDATE chatgpt_symbol_sessions
+                    SET project_name=?,
+                        project_url=?,
+                        active_session_url=CASE WHEN ? THEN NULL ELSE active_session_url END,
+                        turns_in_session=CASE WHEN ? THEN 0 ELSE turns_in_session END,
+                        updated_at=?
+                    WHERE symbol=?
+                    """,
+                    (pname, purl, 1 if reset_session else 0, 1 if reset_session else 0, now_ms, sym),
+                )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO chatgpt_symbol_sessions (
+                        symbol, project_name, project_url, active_session_url,
+                        session_index, turns_in_session, total_turns, rotated_count, last_rotated_reason, updated_at
+                    ) VALUES (?, ?, ?, NULL, 1, 0, 0, 0, NULL, ?)
+                    """,
+                    (sym, pname, purl, now_ms),
+                )
+            return dict(db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone())
+
+    def record_chatgpt_turn(
+        self,
+        symbol: str,
+        session_url: str,
+        *,
+        project_url: str | None = None,
+        project_name: str | None = None,
+    ) -> dict:
+        sym = str(symbol or "").strip().upper()
+        now_ms = time.time_ns() // 1_000_000
+        surl = str(session_url or "").strip()
+        purl = str(project_url or "").strip() or None
+        pname = (project_name or f"LCA - {sym}").strip() or f"LCA - {sym}"
+        with self.connection() as db:
+            existing = db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone()
+            if existing:
+                eff_project_url = purl or existing["project_url"]
+                eff_project_name = project_name.strip() if (project_name and project_name.strip()) else existing["project_name"]
+                same_session = existing["active_session_url"] == surl
+                turns_in_session = int(existing["turns_in_session"]) + 1 if same_session else 1
+                total_turns = int(existing["total_turns"]) + 1
+                session_index = int(existing["session_index"])
+                db.execute(
+                    """
+                    UPDATE chatgpt_symbol_sessions
+                    SET project_name=?, project_url=?, active_session_url=?,
+                        turns_in_session=?, total_turns=?, updated_at=?
+                    WHERE symbol=?
+                    """,
+                    (eff_project_name, eff_project_url, surl, turns_in_session, total_turns, now_ms, sym),
+                )
+                hist = db.execute(
+                    "SELECT id FROM chatgpt_session_history WHERE symbol=? AND session_url=? AND status='active' ORDER BY id DESC LIMIT 1",
+                    (sym, surl),
+                ).fetchone()
+                if hist:
+                    db.execute(
+                        "UPDATE chatgpt_session_history SET turns=?, project_url=? WHERE id=?",
+                        (turns_in_session, eff_project_url, hist["id"]),
+                    )
+                else:
+                    db.execute(
+                        """
+                        INSERT INTO chatgpt_session_history (
+                            symbol, project_url, session_url, session_index, turns, status, reason, created_at, closed_at
+                        ) VALUES (?, ?, ?, ?, ?, 'active', NULL, ?, NULL)
+                        """,
+                        (sym, eff_project_url, surl, session_index, turns_in_session, now_ms),
+                    )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO chatgpt_symbol_sessions (
+                        symbol, project_name, project_url, active_session_url,
+                        session_index, turns_in_session, total_turns, rotated_count, last_rotated_reason, updated_at
+                    ) VALUES (?, ?, ?, ?, 1, 1, 1, 0, NULL, ?)
+                    """,
+                    (sym, pname, purl, surl, now_ms),
+                )
+                db.execute(
+                    """
+                    INSERT INTO chatgpt_session_history (
+                        symbol, project_url, session_url, session_index, turns, status, reason, created_at, closed_at
+                    ) VALUES (?, ?, ?, 1, 1, 'active', NULL, ?, NULL)
+                    """,
+                    (sym, purl, surl, now_ms),
+                )
+            return dict(db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone())
+
+    def rotate_chatgpt_session(self, symbol: str, reason: str) -> dict | None:
+        """Close the current active session due to ChatGPT length/limit and prepare a new session inside the same Project."""
+        sym = str(symbol or "").strip().upper()
+        now_ms = time.time_ns() // 1_000_000
+        with self.connection() as db:
+            existing = db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone()
+            if not existing:
+                return None
+            if existing["active_session_url"]:
+                db.execute(
+                    """
+                    UPDATE chatgpt_session_history
+                    SET status='limit_reached', reason=?, closed_at=?
+                    WHERE symbol=? AND session_url=? AND status='active'
+                    """,
+                    (reason, now_ms, sym, existing["active_session_url"]),
+                )
+            db.execute(
+                """
+                UPDATE chatgpt_symbol_sessions
+                SET active_session_url=NULL,
+                    session_index=session_index + 1,
+                    turns_in_session=0,
+                    rotated_count=rotated_count + 1,
+                    last_rotated_reason=?,
+                    updated_at=?
+                WHERE symbol=?
+                """,
+                (reason, now_ms, sym),
+            )
+            return dict(db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone())
+
+    def clear_chatgpt_session(self, symbol: str | None = None, *, keep_project: bool = True) -> int:
+        now_ms = time.time_ns() // 1_000_000
+        with self.connection() as db:
+            if symbol is None or not str(symbol).strip():
+                if keep_project:
+                    db.execute(
+                        "UPDATE chatgpt_session_history SET status='reset', reason='Manual reset', closed_at=? WHERE status='active'",
+                        (now_ms,),
+                    )
+                    cur = db.execute(
+                        "UPDATE chatgpt_symbol_sessions SET active_session_url=NULL, turns_in_session=0, updated_at=?",
+                        (now_ms,),
+                    )
+                    return cur.rowcount
+                db.execute("DELETE FROM chatgpt_session_history")
+                cur = db.execute("DELETE FROM chatgpt_symbol_sessions")
+                return cur.rowcount
+            sym = str(symbol).strip().upper()
+            if keep_project:
+                db.execute(
+                    "UPDATE chatgpt_session_history SET status='reset', reason='Manual reset', closed_at=? WHERE symbol=? AND status='active'",
+                    (now_ms, sym),
+                )
+                cur = db.execute(
+                    "UPDATE chatgpt_symbol_sessions SET active_session_url=NULL, turns_in_session=0, updated_at=? WHERE symbol=?",
+                    (now_ms, sym),
+                )
+                return cur.rowcount
+            db.execute("DELETE FROM chatgpt_session_history WHERE symbol=?", (sym,))
+            cur = db.execute("DELETE FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,))
+            return cur.rowcount
 
     def save_agent_qa_record(
         self,

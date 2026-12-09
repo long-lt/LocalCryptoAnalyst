@@ -323,12 +323,12 @@
       <article id="agent-threads-card">
         <div class="panel-header">
           <div>
-            <h2>Session ChatGPT riêng theo từng mã</h2>
-            <p id="agent-threads-summary" class="sub-line">Mỗi mã coin được gắn 1 cuộc trò chuyện ChatGPT riêng để dễ thống kê và không trộn ngữ cảnh.</p>
+            <h2>Project &amp; Session ChatGPT theo từng mã (lưu trong SQLite DB)</h2>
+            <p id="agent-threads-summary" class="sub-line">Mỗi mã dùng 1 Project riêng và giữ nguyên 1 session liên tục cho tới khi ChatGPT chạm giới hạn độ dài mới tự động tạo session mới trong cùng Project đó.</p>
           </div>
           <div class="controls">
             <button type="button" id="agent-threads-refresh-btn" class="secondary btn-xs">Làm mới</button>
-            <button type="button" id="agent-threads-clear-all" class="danger secondary btn-xs">Reset tất cả session</button>
+            <button type="button" id="agent-threads-clear-all" class="danger secondary btn-xs">Reset session tất cả mã</button>
           </div>
         </div>
         <div id="agent-threads-list"></div>
@@ -567,14 +567,11 @@
       <div class="section-head">
         <div>
           <h1 id="settings-title">Cài đặt Bot</h1>
-          <p>Cấu hình danh sách mã, bộ lọc chiến lược, chu kỳ quét và cảnh báo Telegram.</p>
+          <p>Cấu hình bộ lọc chiến lược, chu kỳ quét, AI Agent và cảnh báo Telegram. Danh mục coin theo dõi quản lý trực tiếp tại tab <strong>Bot Trader</strong>.</p>
         </div>
       </div>
       <article>
         <form id="settings-form" class="form-grid-4">
-          <label class="span-2">Danh sách mã theo dõi (cách nhau bằng dấu phẩy, tối đa 12 mã)
-            <input name="watchlist_symbols" placeholder="BTCUSDT,ETHUSDT,BNBUSDT" required>
-          </label>
           <label class="span-2">Phong cách giao dịch
             <select name="trading_style">
               <option value="intraday">Intraday · Tất cả kịch bản hợp lệ</option>
@@ -583,38 +580,38 @@
             </select>
           </label>
           <label>R/R tối thiểu<input name="min_rr" type="number" min="1" max="10" step="0.1" required></label>
-          <label>Trượt giá Paper (bps)<input name="paper_slippage_bps" type="number" min="0" max="50" step="0.5" required></label>
           <label>Chu kỳ quét (giây)<input name="monitor_interval_seconds" type="number" min="30" max="3600" step="10" required></label>
-          <label>AI Agent Provider
+          <label>Trượt giá Paper (bps)<input name="paper_slippage_bps" type="number" min="0" max="50" step="0.5" required></label>
+          <label class="span-2">AI Agent Provider
             <select name="ai_provider">
               <option value="off">Tắt · Chỉ Deterministic Core</option>
+              <option value="chatgpt_web">Tab ChatGPT tích hợp (Desktop App · không cần API key)</option>
               <option value="ollama">Ollama Local (miễn phí trên máy)</option>
               <option value="openai">OpenAI-Compatible API</option>
               <option value="gemini">Google Gemini API</option>
-              <option value="chatgpt_web">ChatGPT Web Ẩn danh (Playwright · không cần API key)</option>
             </select>
           </label>
-          <label>Ollama Model<input name="ollama_model" placeholder="qwen3.5:4b" maxlength="120" required></label>
-          <label>Ollama URL<input name="ollama_url" placeholder="http://127.0.0.1:11434" required></label>
-          <label>OpenAI Model<input name="openai_model" placeholder="gpt-4o-mini" maxlength="120" required></label>
-          <label>OpenAI Base URL<input name="openai_base_url" placeholder="https://api.openai.com/v1" required></label>
-          <label>Gemini Model<input name="gemini_model" placeholder="gemini-2.5-flash" maxlength="120" required></label>
-          <label>AI Timeout (giây)<input name="ai_timeout" type="number" min="5" max="300" step="5" required></label>
-          <label>Số vòng phản biện AI<input name="ai_max_revisions" type="number" min="0" max="2" step="1" required></label>
-          <label>Phạm vi gọi AI tự động
+          <label data-ai-providers="ollama,openai,gemini,chatgpt_web">AI Timeout (giây)<input name="ai_timeout" type="number" min="5" max="300" step="5" required></label>
+          <label data-ai-providers="ollama,openai,gemini,chatgpt_web" class="span-2">Phạm vi gọi AI tự động
             <select name="ai_periodic_scope">
               <option value="eligible">Chỉ khi đạt lọc Deterministic (an toàn)</option>
               <option value="candidates">Kịch bản đạt R/R sau lọc Regime &amp; phong cách (bỏ qua lọc Deterministic cuối)</option>
               <option value="all">Toàn bộ danh sách theo dõi</option>
             </select>
           </label>
+          <label data-ai-providers="ollama,openai,gemini">Số vòng phản biện AI<input name="ai_max_revisions" type="number" min="0" max="2" step="1" required></label>
+          <label data-ai-providers="ollama">Ollama Model<input name="ollama_model" placeholder="qwen3.5:4b" maxlength="120" required></label>
+          <label data-ai-providers="ollama">Ollama URL<input name="ollama_url" placeholder="http://127.0.0.1:11434" required></label>
+          <label data-ai-providers="openai">OpenAI Model<input name="openai_model" placeholder="gpt-4o-mini" maxlength="120" required></label>
+          <label data-ai-providers="openai">OpenAI Base URL<input name="openai_base_url" placeholder="https://api.openai.com/v1" required></label>
+          <label data-ai-providers="gemini">Gemini Model<input name="gemini_model" placeholder="gemini-2.5-flash" maxlength="120" required></label>
           <div class="form-actions span-all">
             <label class="check"><input type="checkbox" name="deterministic_strict"> Lọc chặt Deterministic (chặn RANGE/Breakout, thuận 4H)</label>
             <label class="check"><input type="checkbox" name="futures_oi_mark_filter"> Lọc Futures chặt (OI 15m tăng &amp; Mark basis cùng chiều)</label>
             <label class="check"><input type="checkbox" name="auto_manage_open_positions"> Tự quản lý lệnh mở theo phân tích mới (đảo chiều 15m / DISLOCATED)</label>
             <label class="check"><input type="checkbox" name="telegram_notify_no_trade"> Gửi NO TRADE qua Telegram</label>
-            <label class="check"><input type="checkbox" name="ollama_think"> Bật chế độ Think trên Ollama</label>
-            <label class="check"><input type="checkbox" name="ai_fallback_to_deterministic"> Fallback sang Deterministic nếu AI lỗi / timeout</label>
+            <label class="check" data-ai-providers="ollama"><input type="checkbox" name="ollama_think"> Bật chế độ Think trên Ollama</label>
+            <label class="check" data-ai-providers="ollama,openai,gemini,chatgpt_web"><input type="checkbox" name="ai_fallback_to_deterministic"> Fallback sang Deterministic nếu AI lỗi / timeout</label>
             <button type="submit">Lưu cài đặt</button>
           </div>
         </form>

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -19,11 +20,23 @@ import httpx
 
 from .chatgpt_auto import detect_human_gate, is_chatgpt_origin
 from .chatgpt_web import CHATGPT_WEB_URL, validate_chatgpt_url
+from .config import Settings
+from .store import Store
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 BRIDGE_INFO_FILENAME = ".desktop_chatgpt_bridge.json"
-SYMBOL_THREADS_FILENAME = "symbol_threads.json"
+
+_SESSION_LIMIT_PHRASES = (
+    "maximum length for this conversation",
+    "reached the maximum length",
+    "conversation is too long",
+    "message you submitted was too long",
+    "start a new chat to continue",
+    "đạt đến độ dài tối đa",
+    "cuộc trò chuyện này đã đạt",
+    "cuộc trò chuyện quá dài",
+)
 
 _JS_FILL_AND_SEND = r"""
 (() => {
@@ -38,12 +51,12 @@ _JS_FILL_AND_SEND = r"""
   let el = null;
   for (const sel of selectors) {
     const found = document.querySelector(sel);
-    if (found && found.offsetParent !== null) {
+    if (found) {
       el = found;
       break;
     }
   }
-  if (!el) return { ok: false, reason: 'no_composer' };
+  if (!el) return JSON.stringify({ ok: false, reason: 'no_composer' });
   el.focus();
   if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
     const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
@@ -54,62 +67,100 @@ _JS_FILL_AND_SEND = r"""
     el.textContent = text;
     el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
   }
-  if (!autoSend) return { ok: true, sent: false };
+  if (!autoSend) return JSON.stringify({ ok: true, sent: false });
   const tryClickSend = () => {
-    for (const sel of ['button[data-testid="send-button"]', 'button[aria-label*="Send"]', 'button[type="submit"]']) {
+    for (const sel of ['button[data-testid="send-button"]', 'button[aria-label="Send prompt"]', 'button[aria-label*="Send"]', 'button[type="submit"]']) {
       const btn = document.querySelector(sel);
-      if (btn && btn.offsetParent !== null && !btn.disabled) {
+      if (btn && !btn.disabled) {
         btn.click();
         return true;
       }
     }
     return false;
   };
-  if (tryClickSend()) return { ok: true, sent: true };
+  if (tryClickSend()) return JSON.stringify({ ok: true, sent: true });
   setTimeout(() => {
     if (!tryClickSend()) {
       el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
     }
-  }, 250);
-  return { ok: true, sent: true };
+  }, 300);
+  return JSON.stringify({ ok: true, sent: true });
 })()
 """
 
 _JS_READ_ASSISTANT_STATE = r"""
 (() => {
   const selectors = [
+    '[data-message-author-role="assistant"] .markdown',
     '[data-message-author-role="assistant"]',
+    '[data-message-role="assistant"]',
     '[data-assistant-markdown]',
     '[data-assistant-markdown-root]',
     'ol[data-conversation-transcript] > li:not([data-message-role="user"])',
-    'article[data-testid^="conversation-turn-"]'
+    'article[data-testid^="conversation-turn-"]:nth-of-type(even)',
+    'article'
   ];
   let count = 0;
   let lastText = '';
+  let matched = '';
   for (const sel of selectors) {
     const nodes = document.querySelectorAll(sel);
     if (nodes.length > 0) {
       count = nodes.length;
       const last = nodes[nodes.length - 1];
-      lastText = (last.innerText || last.textContent || '').trim();
-      if (lastText) break;
+      const txt = (last.innerText || last.textContent || '').trim();
+      if (txt) {
+        lastText = txt;
+        matched = sel;
+        break;
+      }
+    }
+  }
+  if (!lastText) {
+    const conv = document.querySelector('[aria-label="Conversation"]') || document.querySelector('main');
+    if (conv) {
+      const clone = conv.cloneNode(true);
+      clone.querySelectorAll('form, nav, aside, button, script, style').forEach((n) => n.remove());
+      const raw = (clone.innerText || clone.textContent || '').trim();
+      if (raw) {
+        const marker = 'ChatGPT said:';
+        const idx = raw.lastIndexOf(marker);
+        if (idx >= 0) {
+          lastText = raw.slice(idx + marker.length).trim();
+          count = raw.split(marker).length - 1;
+          matched = 'conversation:marker';
+        } else {
+          // Fallback: take the last JSON object or trailing reply block after the user prompt.
+          const jStart = raw.lastIndexOf('{"analyst"');
+          if (jStart >= 0) {
+            lastText = raw.slice(jStart).trim();
+            count = 1;
+            matched = 'conversation:json';
+          } else if (raw.length > 0) {
+            lastText = raw;
+            count = 1;
+            matched = 'conversation:text';
+          }
+        }
+      }
     }
   }
   const generating = Boolean(
-    document.querySelector('button[data-testid="stop-button"], button[aria-label*="Stop"], [data-assistant-markdown] [aria-busy="true"]')
+    document.querySelector('button[data-testid="stop-button"], button[aria-label="Stop streaming"], [data-message-author-role="assistant"] [aria-busy="true"], [data-assistant-markdown] [aria-busy="true"], ol[data-conversation-transcript] [aria-busy="true"]')
   );
   const bodyText = (document.body?.innerText || '').slice(0, 3000);
   const hasComposer = Boolean(
-    document.querySelector('#prompt-textarea, div[contenteditable="true"][role="textbox"], textarea[placeholder*="ChatGPT"]')
+    document.querySelector('#prompt-textarea, div[contenteditable="true"][role="textbox"], textarea[placeholder*="ChatGPT"], div[contenteditable="true"]')
   );
-  return {
+  return JSON.stringify({
     href: String(window.location.href || ''),
     count,
     lastText,
+    matched,
     generating,
     hasComposer,
     bodyText,
-  };
+  });
 })()
 """
 
@@ -117,23 +168,56 @@ _JS_TAB_STATUS = r"""
 (() => {
   const href = String(window.location.href || '');
   const hasComposer = Boolean(
-    document.querySelector('#prompt-textarea, div[contenteditable="true"][role="textbox"], textarea[placeholder*="ChatGPT"]')
+    document.querySelector('#prompt-textarea, div[contenteditable="true"][role="textbox"], textarea[placeholder*="ChatGPT"], div[contenteditable="true"]')
   );
   const bodyText = (document.body?.innerText || '').slice(0, 3000);
   const low = bodyText.toLowerCase();
   const needsLogin = href.includes('/auth/login') || low.includes('log in or sign up') || low.includes('sign up to continue');
-  return { href, hasComposer, needsLogin, bodyText };
+  return JSON.stringify({ href, hasComposer, needsLogin, bodyText });
 })()
 """
 
 
-def is_chatgpt_conversation_url(raw_url: str) -> bool:
-    """Return True if raw_url is a valid HTTPS chatgpt.com/c/<conversation_id> thread URL."""
+def is_chatgpt_project_url(raw_url: str) -> bool:
+    """Return True if raw_url is a valid HTTPS chatgpt.com/g/g-p-<slug>[/project] URL."""
     if not is_chatgpt_origin(raw_url):
         return False
     parsed = urlsplit(str(raw_url or "").strip())
     parts = [p for p in (parsed.path or "").split("/") if p]
-    return len(parts) >= 2 and parts[0] == "c" and len(parts[1]) >= 8
+    return len(parts) >= 2 and parts[0] == "g" and parts[1].startswith("g-p-")
+
+
+def extract_chatgpt_project_url(raw_url: str) -> str | None:
+    """Extract canonical https://chatgpt.com/g/g-p-<slug>/project URL from a Project or Project-thread URL."""
+    if not is_chatgpt_origin(raw_url):
+        return None
+    parsed = urlsplit(str(raw_url or "").strip())
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if len(parts) >= 2 and parts[0] == "g" and parts[1].startswith("g-p-"):
+        return f"https://chatgpt.com/g/{parts[1]}/project"
+    return None
+
+
+def is_chatgpt_conversation_url(raw_url: str) -> bool:
+    """Return True if raw_url is a valid HTTPS chatgpt.com conversation URL (standard or inside a Project)."""
+    if not is_chatgpt_origin(raw_url):
+        return False
+    parsed = urlsplit(str(raw_url or "").strip())
+    parts = [p for p in (parsed.path or "").split("/") if p]
+    if len(parts) >= 2 and parts[0] == "c" and len(parts[1]) >= 8:
+        return True
+    if len(parts) >= 4 and parts[0] == "g" and parts[1].startswith("g-p-") and parts[2] == "c" and len(parts[3]) >= 8:
+        return True
+    return False
+
+
+def detect_session_limit(page_text: str) -> str | None:
+    """Detect ChatGPT conversation-length limit notices so the bridge rotates to a fresh session in the same Project."""
+    low = str(page_text or "").lower()
+    for phrase in _SESSION_LIMIT_PHRASES:
+        if phrase in low:
+            return f"Phiên ChatGPT chạm giới hạn độ dài ({phrase})"
+    return None
 
 
 def bridge_descriptor_path(db_path: Path | str | None = None) -> Path:
@@ -154,82 +238,41 @@ def _webview_storage_dir(base_dir: Path | None = None) -> Path:
 
 
 class SymbolThreadStore:
-    """Persistent per-symbol ChatGPT conversation URL map so every coin keeps its own isolated thread."""
+    """SQLite-backed per-symbol ChatGPT Project & session manager (persisted in analyst.sqlite3)."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = Path(path)
-        self._lock = threading.Lock()
-        self._data: dict[str, dict] = {}
-        self._load()
-
-    def _load(self) -> None:
-        if not self.path.is_file():
-            return
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(raw, dict):
-            return
-        clean: dict[str, dict] = {}
-        for sym, item in raw.items():
-            if not isinstance(sym, str) or not isinstance(item, dict):
-                continue
-            url = str(item.get("url") or "").strip()
-            if is_chatgpt_conversation_url(url):
-                clean[sym.upper()] = {
-                    "url": url,
-                    "updated_at": int(item.get("updated_at") or 0),
-                    "turns": int(item.get("turns") or 1),
-                }
-        self._data = clean
-
-    def _save_locked(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(self._data, ensure_ascii=False, indent=2), encoding="utf-8")
-        if os.name != "nt":
-            try:
-                os.chmod(self.path, 0o600)
-            except OSError:
-                pass
+    def __init__(self, db_or_store: Store | Path) -> None:
+        self.store = db_or_store if isinstance(db_or_store, Store) else Store(db_or_store)
 
     def get(self, symbol: str) -> str | None:
-        sym = str(symbol or "").strip().upper()
-        with self._lock:
-            item = self._data.get(sym)
-            return item["url"] if item else None
+        row = self.store.get_chatgpt_session(symbol)
+        return row["active_session_url"] if row else None
 
-    def record(self, symbol: str, url: str) -> bool:
-        sym = str(symbol or "").strip().upper()
-        if not sym or not is_chatgpt_conversation_url(url):
+    def get_entry(self, symbol: str) -> dict | None:
+        return self.store.get_chatgpt_session(symbol)
+
+    def set_project(self, symbol: str, project_url: str | None, *, project_name: str | None = None) -> dict:
+        canonical = extract_chatgpt_project_url(project_url) if project_url else None
+        if project_url and canonical is None:
+            raise ValueError("URL Project không hợp lệ (phải có dạng https://chatgpt.com/g/g-p-.../project)")
+        return self.store.set_chatgpt_project(symbol, canonical, project_name=project_name)
+
+    def record(self, symbol: str, url: str, *, project_url: str | None = None, project_name: str | None = None) -> bool:
+        if not is_chatgpt_conversation_url(url):
             return False
-        with self._lock:
-            prev = self._data.get(sym)
-            turns = int(prev.get("turns") or 0) + 1 if (prev and prev.get("url") == url) else 1
-            self._data[sym] = {
-                "url": url,
-                "updated_at": time.time_ns() // 1_000_000,
-                "turns": turns,
-            }
-            self._save_locked()
-            return True
+        inferred_project = extract_chatgpt_project_url(url) or (
+            extract_chatgpt_project_url(project_url) if project_url else None
+        )
+        self.store.record_chatgpt_turn(symbol, url, project_url=inferred_project, project_name=project_name)
+        return True
 
-    def clear(self, symbol: str | None = None) -> int:
-        with self._lock:
-            if symbol is None or not str(symbol).strip():
-                n = len(self._data)
-                self._data.clear()
-                self._save_locked()
-                return n
-            sym = str(symbol).strip().upper()
-            removed = 1 if self._data.pop(sym, None) is not None else 0
-            if removed:
-                self._save_locked()
-            return removed
+    def rotate(self, symbol: str, reason: str) -> dict | None:
+        return self.store.rotate_chatgpt_session(symbol, reason)
+
+    def clear(self, symbol: str | None = None, *, keep_project: bool = True) -> int:
+        return self.store.clear_chatgpt_session(symbol, keep_project=keep_project)
 
     def snapshot(self) -> dict[str, dict]:
-        with self._lock:
-            return {sym: dict(val) for sym, val in sorted(self._data.items())}
+        return self.store.list_chatgpt_sessions()
 
 
 def read_desktop_bridge_descriptor(db_path: Path | str | None = None) -> dict | None:
@@ -300,21 +343,16 @@ async def ask_desktop_chatgpt(
     return data
 
 
-async def clear_desktop_chatgpt_threads(symbol: str | None = None, *, db_path: Path | str | None = None) -> dict:
-    """Reset the stored ChatGPT conversation URL for one symbol or all symbols."""
-    info = read_desktop_bridge_descriptor(db_path)
-    if info is not None:
-        target = f"{info['url']}/threads/{symbol.strip().upper()}" if symbol else f"{info['url']}/threads"
-        try:
-            async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
-                resp = await client.delete(target, headers={"X-Desktop-Token": info["token"]})
-                if resp.status_code == 200:
-                    return resp.json()
-        except (httpx.HTTPError, ValueError):
-            pass
-    base = Path(db_path).resolve().parent if db_path is not None else (Path.cwd() / "data").resolve()
-    store = SymbolThreadStore(_webview_storage_dir(base) / SYMBOL_THREADS_FILENAME)
-    removed = store.clear(symbol)
+async def clear_desktop_chatgpt_threads(
+    symbol: str | None = None,
+    *,
+    db_path: Path | str | None = None,
+    keep_project: bool = True,
+) -> dict:
+    """Reset the active ChatGPT session for one symbol or all symbols (keeping Project URL by default)."""
+    db_target = Path(db_path) if db_path is not None else Settings().db
+    store = SymbolThreadStore(db_target)
+    removed = store.clear(symbol, keep_project=keep_project)
     return {"cleared": removed, "threads": store.snapshot()}
 
 
@@ -383,8 +421,19 @@ class _DesktopBridge:
         if win is None:
             return {}
         try:
-            res = win.evaluate_js(script)
-            return res if isinstance(res, dict) else {}
+            # Call WKWebView.evaluateJavaScript directly (avoiding pywebview's JS eval() wrapper blocked by chatgpt.com CSP).
+            gui = getattr(win, "gui", None)
+            uid = getattr(win, "uid", None)
+            if gui is not None and uid is not None and hasattr(gui, "evaluate_js"):
+                res = gui.evaluate_js(script, uid, True)
+            else:
+                res = win.evaluate_js(script)
+            if isinstance(res, str):
+                parsed = json.loads(res)
+                return parsed if isinstance(parsed, dict) else {}
+            if isinstance(res, Mapping):
+                return dict(res)
+            return {}
         except Exception:
             return {}
 
@@ -403,9 +452,10 @@ class _DesktopBridge:
                 "threads": self.threads.snapshot(),
             }
         info = self._eval_chatgpt(_JS_TAB_STATUS)
+        state = self._eval_chatgpt(_JS_READ_ASSISTANT_STATE)
         has_composer = bool(info.get("hasComposer"))
         needs_login = bool(info.get("needsLogin"))
-        gate = detect_human_gate(cur_url, str(info.get("bodyText") or ""))
+        gate = detect_human_gate(cur_url, str(info.get("bodyText") or "")) if not has_composer else None
         return {
             "available": True,
             "on_chatgpt": True,
@@ -413,11 +463,15 @@ class _DesktopBridge:
             "needs_login": needs_login,
             "gate_reason": gate,
             "url": cur_url,
+            "assistant_count": int(state.get("count") or 0),
+            "generating": bool(state.get("generating")),
+            "matched_selector": state.get("matched") or "",
+            "reply_len": len(str(state.get("lastText") or "")),
             "threads": self.threads.snapshot(),
         }
 
     def ask_symbol(self, symbol: str, prompt: str, timeout_seconds: float = 90.0) -> dict:
-        """Automatically route to symbol's dedicated ChatGPT conversation, send prompt, and read the new reply."""
+        """Route to symbol's single active session (inside its Project if configured), rotating only on length limit."""
         sym = str(symbol or "GENERAL").strip().upper()
         text = str(prompt or "").strip()
         if not text:
@@ -427,96 +481,130 @@ class _DesktopBridge:
             return {"ok": False, "error": "Tab ChatGPT chưa sẵn sàng"}
 
         with self._ask_lock:
-            saved_url = self.threads.get(sym)
-            target_url = saved_url or CHATGPT_WEB_URL
-            cur_url = self._safe_chatgpt_url()
+            rotated = False
+            for attempt in range(2):
+                entry = self.threads.get_entry(sym) or {}
+                project_url = entry.get("project_url")
+                saved_url = entry.get("active_session_url")
+                new_chat_url = project_url or CHATGPT_WEB_URL
+                cur_url = self._safe_chatgpt_url()
 
-            # Switch Tab 2 to this symbol's dedicated thread (or a fresh conversation if none yet).
-            if saved_url:
-                if cur_url.rstrip("/") != saved_url.rstrip("/"):
-                    win.load_url(saved_url)
-                    time.sleep(1.5)
-            else:
-                win.load_url(CHATGPT_WEB_URL)
-                time.sleep(1.5)
+                # Reuse the symbol's single active session until ChatGPT reports a conversation length limit.
+                if saved_url:
+                    if cur_url.rstrip("/") != saved_url.rstrip("/"):
+                        win.load_url(saved_url)
+                        time.sleep(1.5)
+                else:
+                    if cur_url.rstrip("/") != new_chat_url.rstrip("/"):
+                        win.load_url(new_chat_url)
+                        time.sleep(1.5)
 
-            # Wait up to 15s for the composer to appear (and verify we are on chatgpt.com without human gate).
-            ready_deadline = time.monotonic() + 15.0
-            state = {}
-            while time.monotonic() < ready_deadline:
-                state = self._eval_chatgpt(_JS_READ_ASSISTANT_STATE)
-                cur_url = str(state.get("href") or self._safe_chatgpt_url())
-                gate = detect_human_gate(cur_url, str(state.get("bodyText") or ""))
-                if gate:
-                    return {"ok": False, "code": "human_gate", "error": f"Tab ChatGPT cần đăng nhập/xác minh: {gate}"}
-                if is_chatgpt_origin(cur_url) and state.get("hasComposer"):
-                    break
-                # If a saved thread no longer exists, fall back once to a fresh conversation for this symbol.
-                if saved_url and ("not found" in str(state.get("bodyText") or "").lower() or "unable to load conversation" in str(state.get("bodyText") or "").lower()):
-                    self.threads.clear(sym)
-                    saved_url = None
-                    win.load_url(CHATGPT_WEB_URL)
-                    time.sleep(1.5)
+                ready_deadline = time.monotonic() + 15.0
+                state = {}
+                limit_hit = None
+                while time.monotonic() < ready_deadline:
+                    state = self._eval_chatgpt(_JS_READ_ASSISTANT_STATE)
+                    cur_url = str(state.get("href") or self._safe_chatgpt_url())
+                    body_txt = str(state.get("bodyText") or "")
+                    if not state.get("hasComposer"):
+                        gate = detect_human_gate(cur_url, body_txt)
+                        if gate:
+                            return {"ok": False, "code": "human_gate", "error": f"Tab ChatGPT cần đăng nhập/xác minh: {gate}"}
+                    limit_hit = detect_session_limit(body_txt)
+                    if limit_hit and saved_url and attempt == 0:
+                        self.threads.rotate(sym, limit_hit)
+                        rotated = True
+                        break
+                    if is_chatgpt_origin(cur_url) and state.get("hasComposer"):
+                        break
+                    if saved_url and (
+                        "not found" in body_txt.lower()
+                        or "unable to load conversation" in body_txt.lower()
+                    ):
+                        self.threads.rotate(sym, "Phiên cũ không còn tồn tại trên ChatGPT")
+                        rotated = True
+                        limit_hit = "missing_session"
+                        break
+                    time.sleep(0.6)
+
+                if limit_hit and attempt == 0:
                     continue
-                time.sleep(0.6)
 
-            cur_url = str(state.get("href") or self._safe_chatgpt_url())
-            if not is_chatgpt_origin(cur_url):
-                return {"ok": False, "error": "Tab ChatGPT hiện không ở tên miền chatgpt.com"}
-            if not state.get("hasComposer"):
-                return {"ok": False, "code": "human_gate", "error": "Chưa thấy ô nhập chat trên Tab ChatGPT — hãy kiểm tra đăng nhập ở Tab 2."}
-
-            prev_count = int(state.get("count") or 0)
-            prev_text = str(state.get("lastText") or "")
-
-            fill_script = (
-                _JS_FILL_AND_SEND
-                .replace("%PROMPT_JSON%", json.dumps(text, ensure_ascii=False))
-                .replace("%AUTO_SEND%", "true")
-            )
-            send_res = self._eval_chatgpt(fill_script)
-            if not send_res.get("ok"):
-                return {"ok": False, "error": f"Không thể điền Prompt vào Tab ChatGPT ({send_res.get('reason')})"}
-
-            deadline = time.monotonic() + max(float(timeout_seconds), 15.0)
-            last_candidate = ""
-            stable_ticks = 0
-            while time.monotonic() < deadline:
-                time.sleep(0.8)
-                cur = self._eval_chatgpt(_JS_READ_ASSISTANT_STATE)
-                cur_url = str(cur.get("href") or self._safe_chatgpt_url())
+                cur_url = str(state.get("href") or self._safe_chatgpt_url())
                 if not is_chatgpt_origin(cur_url):
-                    return {"ok": False, "error": "Tab ChatGPT đã rời khỏi chatgpt.com trong lúc chờ trả lời"}
-                gate = detect_human_gate(cur_url, str(cur.get("bodyText") or ""))
-                if gate:
-                    return {"ok": False, "code": "human_gate", "error": f"Tab ChatGPT yêu cầu xác minh: {gate}"}
+                    return {"ok": False, "error": "Tab ChatGPT hiện không ở tên miền chatgpt.com"}
+                if not state.get("hasComposer"):
+                    return {"ok": False, "code": "human_gate", "error": "Chưa thấy ô nhập chat trên Tab ChatGPT — hãy kiểm tra đăng nhập ở Tab 2."}
 
-                cur_count = int(cur.get("count") or 0)
-                cur_text = str(cur.get("lastText") or "").strip()
-                generating = bool(cur.get("generating"))
-                is_new_reply = bool(cur_text) and (
-                    cur_count > prev_count or (cur_count == prev_count and cur_text != prev_text)
+                prev_count = int(state.get("count") or 0)
+                prev_text = str(state.get("lastText") or "")
+
+                fill_script = (
+                    _JS_FILL_AND_SEND
+                    .replace("%PROMPT_JSON%", json.dumps(text, ensure_ascii=False))
+                    .replace("%AUTO_SEND%", "true")
                 )
-                if is_new_reply and not generating:
-                    if cur_text == last_candidate:
-                        stable_ticks += 1
-                    else:
-                        last_candidate = cur_text
-                        stable_ticks = 1
-                    if stable_ticks >= 2:
-                        if is_chatgpt_conversation_url(cur_url):
-                            self.threads.record(sym, cur_url)
-                        return {
-                            "ok": True,
-                            "symbol": sym,
-                            "reply": cur_text,
-                            "conversation_url": cur_url,
-                        }
-                elif is_new_reply:
-                    last_candidate = cur_text
-                    stable_ticks = 0
+                send_res = self._eval_chatgpt(fill_script)
+                if not send_res.get("ok"):
+                    return {"ok": False, "error": f"Không thể điền Prompt vào Tab ChatGPT ({send_res.get('reason')})"}
 
-            return {"ok": False, "error": f"Quá thời gian chờ phản hồi từ Tab ChatGPT cho {sym} ({int(timeout_seconds)}s)"}
+                deadline = time.monotonic() + max(float(timeout_seconds), 15.0)
+                last_candidate = ""
+                stable_ticks = 0
+                rotated_during_wait = False
+                while time.monotonic() < deadline:
+                    time.sleep(0.8)
+                    cur = self._eval_chatgpt(_JS_READ_ASSISTANT_STATE)
+                    cur_url = str(cur.get("href") or self._safe_chatgpt_url())
+                    body_txt = str(cur.get("bodyText") or "")
+                    if not is_chatgpt_origin(cur_url):
+                        return {"ok": False, "error": "Tab ChatGPT đã rời khỏi chatgpt.com trong lúc chờ trả lời"}
+                    if not cur.get("hasComposer"):
+                        gate = detect_human_gate(cur_url, body_txt)
+                        if gate:
+                            return {"ok": False, "code": "human_gate", "error": f"Tab ChatGPT yêu cầu xác minh: {gate}"}
+
+                    limit_after = detect_session_limit(body_txt)
+                    if limit_after and attempt == 0:
+                        self.threads.rotate(sym, limit_after)
+                        rotated = True
+                        rotated_during_wait = True
+                        break
+
+                    cur_count = int(cur.get("count") or 0)
+                    cur_text = str(cur.get("lastText") or "").strip()
+                    generating = bool(cur.get("generating"))
+                    is_new_reply = bool(cur_text) and (
+                        cur_count > prev_count or (cur_count == prev_count and cur_text != prev_text)
+                    )
+                    if is_new_reply and not generating:
+                        if cur_text == last_candidate:
+                            stable_ticks += 1
+                        else:
+                            last_candidate = cur_text
+                            stable_ticks = 1
+                        if stable_ticks >= 2:
+                            if is_chatgpt_conversation_url(cur_url):
+                                self.threads.record(sym, cur_url, project_url=project_url)
+                            updated = self.threads.get_entry(sym) or {}
+                            return {
+                                "ok": True,
+                                "symbol": sym,
+                                "reply": cur_text,
+                                "conversation_url": cur_url,
+                                "project_url": updated.get("project_url"),
+                                "session_index": updated.get("session_index", 1),
+                                "session_rotated": rotated,
+                            }
+                    elif is_new_reply:
+                        last_candidate = cur_text
+                        stable_ticks = 0
+
+                if rotated_during_wait and attempt == 0:
+                    continue
+                return {"ok": False, "error": f"Quá thời gian chờ phản hồi từ Tab ChatGPT cho {sym} ({int(timeout_seconds)}s)"}
+
+            return {"ok": False, "error": f"Không thể tạo session mới cho {sym} sau khi xoay vòng giới hạn"}
 
     def focus_chatgpt(self) -> dict:
         win = self.chatgpt_window
@@ -697,9 +785,10 @@ def main(argv: list[str] | None = None) -> int:
 
     server = _ensure_local_server(args.host, args.port)
     storage = _webview_storage_dir()
-    threads = SymbolThreadStore(storage / SYMBOL_THREADS_FILENAME)
+    db_file = Settings().db
+    threads = SymbolThreadStore(db_file)
     bridge = _DesktopBridge(threads)
-    descriptor_file = bridge_descriptor_path()
+    descriptor_file = bridge_descriptor_path(db_file)
     rpc_server, _ = _start_local_rpc_server(bridge, descriptor_file)
 
     cockpit_url = f"http://{args.host}:{args.port}/"

@@ -26,8 +26,11 @@ from lca.cockpit_desktop import (
     _start_local_rpc_server,
     ask_desktop_chatgpt,
     bridge_descriptor_path,
+    detect_session_limit,
+    extract_chatgpt_project_url,
     fetch_desktop_chatgpt_status,
     is_chatgpt_conversation_url,
+    is_chatgpt_project_url,
 )
 from lca.config import Settings
 from lca.pipeline import Pipeline
@@ -274,20 +277,33 @@ def test_auto_runner_signal_qa_manual_fix_cancel_and_delete(tmp_path, monkeypatc
 
 
 def test_desktop_tab_bridge_per_symbol_threads_and_rpc(tmp_path):
-    threads = SymbolThreadStore(tmp_path / "symbol_threads.json")
-    assert threads.record("BTCUSDT", "https://chatgpt.com/c/btc-thread-0001") is True
+    assert is_chatgpt_project_url("https://chatgpt.com/g/g-p-12345678-btcusdt/project") is True
+    assert is_chatgpt_project_url("https://chatgpt.com/c/12345678-abcd") is False
+    assert (
+        extract_chatgpt_project_url("https://chatgpt.com/g/g-p-12345678-btcusdt/c/99887766-aaaa")
+        == "https://chatgpt.com/g/g-p-12345678-btcusdt/project"
+    )
+    assert is_chatgpt_conversation_url("https://chatgpt.com/g/g-p-12345678-btcusdt/c/99887766-aaaa") is True
+    assert detect_session_limit("You've reached the maximum length for this conversation.") is not None
+    assert detect_session_limit("Normal ChatGPT reply") is None
+
+    db_file = tmp_path / "rpc.db"
+    threads = SymbolThreadStore(db_file)
+    threads.set_project("BTCUSDT", "https://chatgpt.com/g/g-p-12345678-btcusdt/project", project_name="LCA - BTCUSDT")
+    assert threads.record("BTCUSDT", "https://chatgpt.com/g/g-p-12345678-btcusdt/c/btc-sess-0001") is True
     assert threads.record("ETHUSDT", "https://chatgpt.com/c/eth-thread-0002") is True
-    assert threads.get("BTCUSDT") == "https://chatgpt.com/c/btc-thread-0001"
+    assert threads.get("BTCUSDT") == "https://chatgpt.com/g/g-p-12345678-btcusdt/c/btc-sess-0001"
     assert threads.get("ETHUSDT") == "https://chatgpt.com/c/eth-thread-0002"
-    assert threads.clear("BTCUSDT") == 1
+    assert threads.clear("BTCUSDT", keep_project=True) == 1
     assert threads.get("BTCUSDT") is None
-    assert threads.get("ETHUSDT") == "https://chatgpt.com/c/eth-thread-0002"
+    assert threads.get_entry("BTCUSDT")["project_url"] == "https://chatgpt.com/g/g-p-12345678-btcusdt/project"
 
     class FakeChatGPTWindow:
         def __init__(self):
             self.url = "https://chatgpt.com/"
             self.loaded_urls = []
             self.sent = False
+            self.simulate_limit_once = False
 
         def get_current_url(self):
             return self.url
@@ -300,11 +316,23 @@ def test_desktop_tab_bridge_per_symbol_threads_and_rpc(tmp_path):
         def evaluate_js(self, script):
             if "autoSend" in script:
                 self.sent = True
-                if self.url == "https://chatgpt.com/":
+                if "/g/g-p-12345678-btcusdt/project" in self.url:
+                    self.url = "https://chatgpt.com/g/g-p-12345678-btcusdt/c/btc-sess-0002"
+                elif self.url == "https://chatgpt.com/":
                     self.url = "https://chatgpt.com/c/sol-thread-9999"
                 return {"ok": True, "sent": True}
             if "needsLogin" in script:
                 return {"href": self.url, "hasComposer": True, "needsLogin": False, "bodyText": ""}
+            if self.simulate_limit_once:
+                self.simulate_limit_once = False
+                return {
+                    "href": self.url,
+                    "count": 1,
+                    "lastText": "",
+                    "generating": False,
+                    "hasComposer": True,
+                    "bodyText": "You've reached the maximum length for this conversation. Please start a new chat.",
+                }
             if self.sent:
                 return {
                     "href": self.url,
@@ -317,29 +345,49 @@ def test_desktop_tab_bridge_per_symbol_threads_and_rpc(tmp_path):
             return {"href": self.url, "count": 0, "lastText": "", "generating": False, "hasComposer": True, "bodyText": ""}
 
     bridge = _DesktopBridge(threads)
-    bridge.chatgpt_window = FakeChatGPTWindow()
-    db_file = tmp_path / "rpc.db"
+    fake_win = FakeChatGPTWindow()
+    bridge.chatgpt_window = fake_win
     desc = bridge_descriptor_path(db_file)
     httpd, _ = _start_local_rpc_server(bridge, desc)
     try:
         st = asyncio.run(fetch_desktop_chatgpt_status(db_file))
         assert st["logged_in"] is True
+
+        # 1. SOLUSDT creates its own session and persists in SQLite
         res = asyncio.run(ask_desktop_chatgpt(symbol="SOLUSDT", prompt="Analyze SOL", timeout_seconds=10.0, db_path=db_file))
         assert res["ok"] is True
-        assert res["symbol"] == "SOLUSDT"
         assert res["conversation_url"] == "https://chatgpt.com/c/sol-thread-9999"
         assert threads.get("SOLUSDT") == "https://chatgpt.com/c/sol-thread-9999"
 
-        # API status & thread reset endpoints work against live RPC
+        # 2. BTCUSDT hits conversation length limit on old session -> auto-rotates into a new session inside its Project!
+        threads.record("BTCUSDT", "https://chatgpt.com/g/g-p-12345678-btcusdt/c/btc-sess-0001")
+        fake_win.simulate_limit_once = True
+        res_btc = asyncio.run(ask_desktop_chatgpt(symbol="BTCUSDT", prompt="Analyze BTC", timeout_seconds=10.0, db_path=db_file))
+        assert res_btc["ok"] is True
+        assert res_btc["session_rotated"] is True
+        assert res_btc["project_url"] == "https://chatgpt.com/g/g-p-12345678-btcusdt/project"
+        assert res_btc["conversation_url"] == "https://chatgpt.com/g/g-p-12345678-btcusdt/c/btc-sess-0002"
+        btc_entry = threads.get_entry("BTCUSDT")
+        assert btc_entry["rotated_count"] == 1
+        assert btc_entry["session_index"] == 2
+
+        # 3. API status, project assignment & session reset endpoints
         app = create_app(Settings(db=db_file), binance_interval=0)
         with TestClient(app) as client:
             st_api = client.get("/api/chatgpt-web/status").json()
             assert st_api["desktop_tab"]["logged_in"] is True
-            assert "SOLUSDT" in st_api["desktop_tab"]["threads"]
+            assert "SOLUSDT" in st_api["threads"]
+            assert st_api["threads"]["BTCUSDT"]["rotated_count"] == 1
 
-            clr = client.delete("/api/chatgpt-web/threads/SOLUSDT")
+            put_proj = client.put(
+                "/api/chatgpt-web/threads/SOLUSDT/project",
+                json={"project_url": "https://chatgpt.com/g/g-p-99999999-solusdt/project"},
+            )
+            assert put_proj.status_code == 200
+            assert put_proj.json()["entry"]["project_url"] == "https://chatgpt.com/g/g-p-99999999-solusdt/project"
+
+            clr = client.delete("/api/chatgpt-web/threads/SOLUSDT?keep_project=false")
             assert clr.status_code == 200
-            assert clr.json()["cleared"] == 1
             assert "SOLUSDT" not in clr.json()["threads"]
     finally:
         httpd.shutdown()

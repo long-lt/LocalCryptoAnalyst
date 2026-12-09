@@ -30,7 +30,11 @@ from .chatgpt_web import (
     ChatGPTWebBridge,
     build_qa_prompt,
 )
-from .cockpit_desktop import clear_desktop_chatgpt_threads, fetch_desktop_chatgpt_status
+from .cockpit_desktop import (
+    clear_desktop_chatgpt_threads,
+    extract_chatgpt_project_url,
+    fetch_desktop_chatgpt_status,
+)
 from .config import LOCAL_HOSTS, Settings
 from .decision import eligible_deterministic_plans, plans
 from .live import LIVE_BASE_URL, LiveQuotes, TESTNET_LIVE_BASE_URL
@@ -120,6 +124,12 @@ class ChatGPTSignalApplyRequest(BaseModel):
     bridge_id: str = Field(min_length=8, max_length=64)
     raw_response: str = Field(min_length=2, max_length=60000)
     notify: bool = False
+
+
+class ChatGPTProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_url: str | None = Field(default=None, max_length=512)
+    project_name: str | None = Field(default=None, max_length=120)
 
 
 class ChatGPTAutoSignalRequest(BaseModel):
@@ -766,20 +776,34 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         return {
             "url": CHATGPT_WEB_URL,
             "desktop_tab": desk,
+            "threads": state.store.list_chatgpt_sessions(),
             "active_sessions": state.chatgpt_bridge.active_count(),
             "recent_qa_count": len(state.store.history("agent_qa", 20)),
         }
 
+    @app.put("/api/chatgpt-web/threads/{symbol}/project")
+    async def chatgpt_web_set_project(symbol: str, body: ChatGPTProjectRequest):
+        sym = analysis_symbol(symbol)
+        raw_url = (body.project_url or "").strip()
+        canonical = extract_chatgpt_project_url(raw_url) if raw_url else None
+        if raw_url and canonical is None:
+            raise HTTPException(
+                422,
+                "URL Project ChatGPT không hợp lệ (phải có dạng https://chatgpt.com/g/g-p-.../project)",
+            )
+        entry = state.store.set_chatgpt_project(sym, canonical, project_name=body.project_name)
+        return {"entry": entry, "threads": state.store.list_chatgpt_sessions()}
+
     @app.delete("/api/chatgpt-web/threads")
-    async def chatgpt_web_clear_all_threads():
+    async def chatgpt_web_clear_all_threads(keep_project: bool = Query(True)):
         current = settings()
-        return await clear_desktop_chatgpt_threads(None, db_path=current.db)
+        return await clear_desktop_chatgpt_threads(None, db_path=current.db, keep_project=keep_project)
 
     @app.delete("/api/chatgpt-web/threads/{symbol}")
-    async def chatgpt_web_clear_symbol_thread(symbol: str):
+    async def chatgpt_web_clear_symbol_thread(symbol: str, keep_project: bool = Query(True)):
         current = settings()
         sym = analysis_symbol(symbol)
-        return await clear_desktop_chatgpt_threads(sym, db_path=current.db)
+        return await clear_desktop_chatgpt_threads(sym, db_path=current.db, keep_project=keep_project)
 
     @app.post("/api/chatgpt-web/signal/apply")
     async def chatgpt_web_signal_apply(body: ChatGPTSignalApplyRequest):

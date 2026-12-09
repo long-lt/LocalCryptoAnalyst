@@ -582,7 +582,7 @@ class LLMClient:
         except AgentError as exc:
             last_err = exc
         except (RuntimeError, TimeoutError, ValueError, OSError) as exc:
-            last_err = AgentError(f"ChatGPT Web Ẩn danh lỗi: {exc}")
+            last_err = AgentError(f"Tab ChatGPT tích hợp lỗi: {exc}")
 
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         if last_err is not None or parsed is None:
@@ -597,13 +597,13 @@ class LLMClient:
                     started_at,
                     elapsed_ms,
                     {
-                        "instructions": "ChatGPT Web Incognito Council",
+                        "instructions": "ChatGPT Desktop Tab Council",
                         "input": packet,
                         "output": raw_text[:2000],
                         "error": str(last_err),
                     },
                 )
-            raise last_err or AgentError("ChatGPT Web Ẩn danh không trả về kết quả hợp lệ")
+            raise last_err or AgentError("Tab ChatGPT tích hợp không trả về kết quả hợp lệ")
 
         analyst_dict = parsed.analyst.model_dump()
         reviewer_dict = parsed.reviewer.model_dump()
@@ -802,7 +802,7 @@ class AgentCouncil:
 
         if getattr(settings, "ai_provider", "off") == "chatgpt_web":
             if on_event:
-                on_event("analyst", "running", "Đang mở ChatGPT Web Ẩn danh & gửi dữ liệu phân tích…")
+                on_event("analyst", "running", "Đang gửi dữ liệu phân tích qua Tab ChatGPT tích hợp…")
             raw_analyst, reviewer = await self.client.complete_chatgpt_web_council(
                 settings,
                 symbol=symbol,
