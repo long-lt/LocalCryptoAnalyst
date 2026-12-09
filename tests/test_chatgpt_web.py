@@ -389,7 +389,11 @@ def test_desktop_tab_bridge_per_symbol_threads_and_rpc(tmp_path):
         assert btc_entry["session_index"] == 2
 
         # 3. API status, project assignment & session reset endpoints
-        app = create_app(Settings(db=db_file), binance_interval=0)
+        app = create_app(
+            Settings(db=db_file),
+            transport=httpx.MockTransport(lambda _: httpx.Response(503)),
+            binance_interval=0,
+        )
         with TestClient(app) as client:
             st_api = client.get("/api/chatgpt-web/status").json()
             assert st_api["desktop_tab"]["logged_in"] is True

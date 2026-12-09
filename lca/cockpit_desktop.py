@@ -549,7 +549,9 @@ def _ensure_local_server(host: str, port: int, *, enable_remote: bool = True, re
     if _server_healthy(host, port):
         return None, None
     if _port_open(host, port):
-        return None, None
+        raise RuntimeError(
+            f"Cổng {host}:{port} đang bị tiến trình khác chiếm dụng (không phải máy chủ LocalCryptoAnalyst)."
+        )
 
     import uvicorn
     from .api import app
@@ -1134,6 +1136,29 @@ def _macos_merge_into_tabs(cockpit_win, chatgpt_win) -> None:
     threading.Thread(target=_delayed, daemon=True).start()
 
 
+class _CockpitJsApi:
+    """Minimal JS API exposed to the verified local Cockpit window only (never exposes ask_symbol)."""
+
+    def __init__(self, bridge: _DesktopBridge, *, expected_origin: str) -> None:
+        self._bridge = bridge
+        self._expected_origin = expected_origin.rstrip("/").lower()
+
+    def focus_chatgpt(self) -> dict:
+        win = self._bridge.cockpit_window
+        current_url = ""
+        if win is not None:
+            try:
+                current_url = str(win.get_current_url() or "")
+            except Exception:
+                current_url = ""
+        if current_url:
+            parsed = urlsplit(current_url)
+            origin = f"{parsed.scheme}://{parsed.netloc}".lower()
+            if origin != self._expected_origin:
+                return {"ok": False, "error": "origin_not_allowed"}
+        return self._bridge.focus_chatgpt()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="LocalCryptoAnalyst Native Desktop App (Cockpit + ChatGPT Tab)")
     parser.add_argument("--host", default=DEFAULT_HOST)
@@ -1148,9 +1173,13 @@ def main(argv: list[str] | None = None) -> int:
         print("Chưa cài pywebview. Chạy: uv pip install --python .venv/bin/python pywebview", file=sys.stderr)
         return 1
 
-    server, remote_mgr = _ensure_local_server(
-        args.host, args.port, enable_remote=not args.no_remote, remote_port=args.remote_port
-    )
+    try:
+        server, remote_mgr = _ensure_local_server(
+            args.host, args.port, enable_remote=not args.no_remote, remote_port=args.remote_port
+        )
+    except RuntimeError as exc:
+        print(f"Lỗi khởi động LocalCryptoAnalyst: {exc}", file=sys.stderr)
+        return 1
     storage = _webview_storage_dir()
     db_file = Settings().db
     threads = SymbolThreadStore(db_file)
@@ -1161,13 +1190,14 @@ def main(argv: list[str] | None = None) -> int:
     cockpit_url = f"http://{args.host}:{args.port}/"
     chatgpt_url = validate_chatgpt_url(CHATGPT_WEB_URL)
 
+    cockpit_origin = f"http://{args.host}:{args.port}"
     cockpit_win = webview.create_window(
         "LocalCryptoAnalyst Cockpit",
         url=cockpit_url,
         width=1360,
         height=880,
         min_size=(960, 640),
-        js_api=bridge,
+        js_api=_CockpitJsApi(bridge, expected_origin=cockpit_origin),
     )
     chatgpt_win = webview.create_window(
         "ChatGPT",

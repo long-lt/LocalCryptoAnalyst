@@ -776,6 +776,12 @@ def create_app(config=None, transport=None, binance_interval=0.45, env_path=None
 
     @app.post("/api/automation/run-now", status_code=202)
     async def automation_run_now():
+        if state.automation.get("state") == "standby":
+            return {
+                "triggered": False,
+                "already_running": False,
+                "detail": "Tiến trình Monitor khác đang giữ quyền quét (worker API đang ở chế độ standby)",
+            }
         if state.automation.get("cycle_running"):
             return {"triggered": False, "already_running": True, "detail": "Vòng quét tự động đang chạy"}
         state.automation_trigger.set()

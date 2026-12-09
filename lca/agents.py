@@ -575,7 +575,7 @@ class LLMClient:
                         timeout_seconds=call_timeout,
                         db_path=getattr(settings, "db", None),
                     ),
-                    timeout=call_timeout + 15.0,
+                    timeout=call_timeout,
                 )
                 raw_text = str(desk_res.get("reply") or "")
             parsed = validate_schema_output(raw_text, ChatGPTWebCouncilOutput)

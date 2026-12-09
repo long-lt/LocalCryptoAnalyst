@@ -22,7 +22,7 @@ Hệ thống phân tích & giao dịch **Binance USDⓈ-M Futures** chạy cục
   - Đặt `STOP_MARKET` / `TAKE_PROFIT_MARKET` qua Binance Algo Service (`/fapi/v1/algoOrder`), xác minh khớp lệnh thực tế qua `userTrades`, rollback `reduceOnly` nếu đặt SL lỗi, đối soát REST + Private User Data Stream.
 - **Hội đồng AI Agent tùy chọn (`lca/agents.py`, `lca/cockpit_desktop.py`, `lca/chatgpt_web.py`)**: Hỗ trợ **Ollama local**, **OpenAI**, **Gemini**, và **Tab ChatGPT tích hợp (`chatgpt_web`)** chạy trong ứng dụng Desktop 2 tab (đăng nhập tài khoản ChatGPT 1 lần, mỗi mã dùng 1 session riêng biệt, không dùng Playwright/ẩn danh) trên danh sách kịch bản đã được Python lọc & khóa cứng Entry/SL/TP; tự động fallback về Deterministic khi AI lỗi.
 - **Strategy Replay Backtester (`lca/backtest.py`)**: Backtest nhân quả không lookahead trên dữ liệu lịch sử thật, hỗ trợ chia In-Sample / Out-of-Sample và stress-test `2x` phí/trượt giá.
-- **Giao diện Web Cockpit 6 tab (`lca/web/`) & Thông báo Telegram (`lca/notifications.py`)**: Bot Trader (chọn danh mục coin & vị thế realtime), Thị trường (tab `Theo dõi` + Market Movers + Rotation Bar), Phân tích đa khung, **AI Agent (ChatGPT Web Ẩn danh)**, Backtest, và Cài đặt / đa người nhận Telegram.
+- **Giao diện Web Cockpit 6 tab (`lca/web/`) & Thông báo Telegram (`lca/notifications.py`)**: Bot Trader (chọn danh mục coin & vị thế realtime), Thị trường (tab `Theo dõi` + Market Movers + Rotation Bar), Phân tích đa khung, **Trợ lý AI (Tab ChatGPT tích hợp lưu phiên tại `data/webview_storage`)**, Backtest, và Cài đặt / đa người nhận Telegram.
 
 ---
 
@@ -136,8 +136,8 @@ lca/
 ├── user_stream.py      # Binance Private User Data Stream
 ├── funding.py          # Đối soát phí funding thực tế
 ├── agents.py           # Multi-provider AI Council (Ollama / OpenAI / Gemini / ChatGPT Web)
-├── chatgpt_auto.py     # Trình chạy Playwright ẩn danh bán tự động cho ChatGPT Web
-├── chatgpt_web.py      # Cầu nối ChatGPT Web Ẩn danh (prompt builder, schema locker)
+├── chatgpt_auto.py     # Trình điều phối tác vụ nền cho Tab ChatGPT tích hợp (Desktop App)
+├── chatgpt_web.py      # Cầu nối ChatGPT Web (prompt builder, schema locker; phiên lưu tại data/webview_storage)
 ├── backtest.py         # Strategy Replay Backtester
 ├── store.py            # SQLite WAL & idempotent migrations
 ├── notifications.py    # Telegram Bot đa người nhận
