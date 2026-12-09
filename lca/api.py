@@ -2,6 +2,7 @@ import asyncio
 from collections import OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
+import hmac
 import inspect
 import logging
 from pathlib import Path
@@ -485,6 +486,8 @@ def create_app(config=None, transport=None, binance_interval=0.45, env_path=None
         state.binance.base_url = market_url
         state.binance.cache.clear()
         state.archive.network = network
+        if getattr(state.market, "futures_archive", None) is not None:
+            state.market.futures_archive.network = network
 
         ws_base = TESTNET_LIVE_BASE_URL if eff.execution_mode == "testnet" else LIVE_BASE_URL
         if state.live.base_url != ws_base:
@@ -619,6 +622,14 @@ def create_app(config=None, transport=None, binance_interval=0.45, env_path=None
             "detail": "Chạy qua LocalCryptoAnalyst.exe hoặc Desktop App để tự mở cổng xem từ xa (Cloudflare Tunnel).",
         }
 
+    def _is_remote_readonly(request: Request) -> bool:
+        if request.scope.get("lca_remote_readonly", False):
+            return True
+        mgr = getattr(state, "remote_manager", None)
+        marker = getattr(mgr, "internal_marker", "") if mgr is not None else ""
+        presented = request.headers.get("x-lca-remote-marker", "")
+        return bool(marker and presented and hmac.compare_digest(presented, marker))
+
     @app.get("/api/system")
     async def system(request: Request):
         current = settings()
@@ -629,7 +640,7 @@ def create_app(config=None, transport=None, binance_interval=0.45, env_path=None
             "watchlist": list(current.watchlist()),
             "execution_mode": current.execution_mode,
             "live_trading_armed": current.live_trading_armed,
-            "remote_readonly": bool(request.scope.get("lca_remote_readonly", False)),
+            "remote_readonly": _is_remote_readonly(request),
             "remote": _remote_status(),
             "settings": output_settings(current),
         }
@@ -664,7 +675,7 @@ def create_app(config=None, transport=None, binance_interval=0.45, env_path=None
             "live_trading_armed": current.live_trading_armed,
             "binance_credentials_configured": bool(key and secret),
             "binance_demo_api_key_masked": mask_api_key(key) if (key and secret) else "",
-            "remote_readonly": bool(request.scope.get("lca_remote_readonly", False)),
+            "remote_readonly": _is_remote_readonly(request),
             "remote": _remote_status(),
             "binance": binance,
             "live_feed": {

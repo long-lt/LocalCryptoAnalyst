@@ -96,7 +96,7 @@ def test_remote_viewer_manager_starts_live_secondary_port(tmp_path):
         primary,
         enabled=True,
         remote_port=18080,
-        primary_port=18000,
+        primary_port=0,
         cloudflared_path=str(tmp_path / "nonexistent-cloudflared"),
         base_dir=tmp_path,
     )

@@ -6,6 +6,7 @@ and optional password authentication, then exposes it via `cloudflared`.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import html
@@ -14,6 +15,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -21,7 +23,9 @@ import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import uvicorn
+from websockets.asyncio.client import connect as ws_connect
 
 log = logging.getLogger("lca.remote")
 
@@ -152,10 +156,82 @@ async def _read_body(receive, max_bytes: int = 8192) -> bytes:
     return bytes(buf)
 
 
-def create_remote_app(primary_app, *, access_token: str = ""):
-    """Wrap `primary_app` in a strict read-only ASGI app for remote viewing (Cloudflare Tunnel)."""
+def create_remote_app(
+    primary_app,
+    *,
+    access_token: str = "",
+    upstream_url: str | None = None,
+    internal_marker: str = "",
+):
+    """Wrap `primary_app` (or proxy to `upstream_url`) in a strict read-only ASGI app for remote viewing."""
     clean_token = (access_token or "").strip()
     expected_cookie = _auth_cookie_value(clean_token) if clean_token else ""
+    clean_upstream = (upstream_url or "").strip().rstrip("/")
+    marker = (internal_marker or "").strip()
+
+    async def _proxy_http(scope: dict, send) -> None:
+        path = scope.get("path") or "/"
+        qs = (scope.get("query_string") or b"").decode("latin-1", errors="ignore")
+        target = f"{path}?{qs}" if qs else path
+        headers = {"host": urlsplit(clean_upstream).netloc}
+        if marker:
+            headers["x-lca-remote-marker"] = marker
+        method = str(scope.get("method") or "GET").upper()
+        try:
+            async with httpx.AsyncClient(base_url=clean_upstream, trust_env=False, timeout=15) as client:
+                resp = await client.request(method, target, headers=headers)
+        except httpx.HTTPError as exc:
+            await _send_json(send, 502, {"detail": f"Cổng chính chưa phản hồi: {exc}"})
+            return
+        hop_by_hop = {b"connection", b"keep-alive", b"transfer-encoding", b"upgrade", b"content-encoding"}
+        out_headers = [
+            (k.lower().encode("latin-1"), v.encode("latin-1"))
+            for k, v in resp.headers.items()
+            if k.lower().encode("latin-1") not in hop_by_hop
+        ]
+        await send({"type": "http.response.start", "status": resp.status_code, "headers": out_headers})
+        await send({"type": "http.response.body", "body": resp.content})
+
+    async def _proxy_ws(scope: dict, receive, send) -> None:
+        parsed = urlsplit(clean_upstream)
+        ws_scheme = "wss" if parsed.scheme == "https" else "ws"
+        path = scope.get("path") or "/api/trader/ws"
+        ws_url = f"{ws_scheme}://{parsed.netloc}{path}"
+        origin = f"{parsed.scheme}://{parsed.netloc}"
+        try:
+            async with ws_connect(ws_url, origin=origin, open_timeout=8, close_timeout=2, proxy=None) as upstream:
+                await send({"type": "websocket.accept"})
+
+                async def _upstream_to_client():
+                    async for msg in upstream:
+                        if isinstance(msg, bytes):
+                            await send({"type": "websocket.send", "bytes": msg})
+                        else:
+                            await send({"type": "websocket.send", "text": msg})
+
+                async def _client_to_upstream():
+                    while True:
+                        event = await receive()
+                        etype = event.get("type")
+                        if etype == "websocket.disconnect":
+                            break
+                        if etype == "websocket.receive":
+                            if event.get("text") is not None:
+                                await upstream.send(event["text"])
+                            elif event.get("bytes") is not None:
+                                await upstream.send(event["bytes"])
+
+                t1 = asyncio.create_task(_upstream_to_client())
+                t2 = asyncio.create_task(_client_to_upstream())
+                done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, *done, return_exceptions=True)
+        except Exception:
+            try:
+                await send({"type": "websocket.close", "code": 1011})
+            except Exception:
+                pass
 
     def _is_authenticated(scope: dict) -> bool:
         if not clean_token:
@@ -222,7 +298,10 @@ def create_remote_app(primary_app, *, access_token: str = ""):
                 if _normalize_netloc(parsed.netloc) != _normalize_netloc(host):
                     await send({"type": "websocket.close", "code": 1008})
                     return
-            await primary_app(_forwarded_scope(scope, is_ws=True), receive, send)
+            if clean_upstream:
+                await _proxy_ws(scope, receive, send)
+            else:
+                await primary_app(_forwarded_scope(scope, is_ws=True), receive, send)
             return
 
         if stype != "http":
@@ -275,7 +354,10 @@ def create_remote_app(primary_app, *, access_token: str = ""):
                 await _send_json(send, 401, {"detail": "Yêu cầu xác thực REMOTE_ACCESS_TOKEN để xem từ xa."})
             return
 
-        await primary_app(_forwarded_scope(scope, is_ws=False), receive, send)
+        if clean_upstream:
+            await _proxy_http(scope, send)
+        else:
+            await primary_app(_forwarded_scope(scope, is_ws=False), receive, send)
 
     return remote_asgi
 
@@ -336,6 +418,7 @@ class RemoteViewerManager:
         self.configured_public_url = (public_url or "").strip().rstrip("/")
         self.cloudflared_path = (cloudflared_path or "").strip()
         self.base_dir = base_dir
+        self.internal_marker = secrets.token_hex(16)
 
         self._lock = threading.Lock()
         self._port: int | None = None
@@ -373,7 +456,13 @@ class RemoteViewerManager:
             return self.snapshot()
 
         port = _find_free_port("127.0.0.1", self.preferred_port, exclude={self.primary_port})
-        remote_app = create_remote_app(self.primary_app, access_token=self.access_token)
+        upstream_url = f"http://127.0.0.1:{self.primary_port}" if self.primary_port > 0 else None
+        remote_app = create_remote_app(
+            self.primary_app,
+            access_token=self.access_token,
+            upstream_url=upstream_url,
+            internal_marker=self.internal_marker,
+        )
         config = uvicorn.Config(
             remote_app,
             host="127.0.0.1",
@@ -391,6 +480,16 @@ class RemoteViewerManager:
             if not thread.is_alive():
                 break
             time.sleep(0.05)
+
+        if not server.started:
+            server.should_exit = True
+            with self._lock:
+                self._port = None
+                self._server = None
+                self._status = "error"
+                self._mode = "disabled"
+                self._detail = f"Không thể mở cổng xem từ xa tại 127.0.0.1:{port}."
+            return self.snapshot()
 
         with self._lock:
             self._port = port
