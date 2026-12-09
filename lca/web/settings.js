@@ -190,15 +190,15 @@ async function connection() {
       }, aiInfo.provider !== "off" && aiReady),
       (() => {
         const cw = data.chatgpt_web || {};
-        const autoOk = Boolean(cw.auto_supported);
-        const manualOk = cw.status === "ok";
-        const cwStatus = autoOk ? "ok" : (manualOk ? "Chỉ thủ công" : "no_browser");
-        const cwDetail = [cw.auto_detail, manualOk ? cw.detail : null].filter(Boolean).join(" · ")
-          || "Chưa kiểm tra trình duyệt ẩn danh";
-        return connCard("ChatGPT Web Ẩn danh", {
+        const cwStatus = cw.status === "ok"
+          ? "ok"
+          : cw.status === "needs_login"
+            ? "Chưa đăng nhập"
+            : "Chưa mở Desktop App";
+        return connCard("Tab ChatGPT tích hợp", {
           status: cwStatus,
-          base_url: cw.url || "https://chatgpt.com/?temporary-chat=true",
-          detail: cwDetail,
+          base_url: cw.url || "https://chatgpt.com/",
+          detail: cw.detail || "Mở ứng dụng Desktop để dùng Tab ChatGPT tích hợp",
         }, aiInfo.provider === "chatgpt_web");
       })(),
     );

@@ -45,8 +45,8 @@ def test_background_cycle_sends_final_results_without_dashboard_and_has_one_owne
                     while not status.get("last_wallet_check") or "last_cycle" not in status or not standby:
                         await asyncio.sleep(.01)
                 assert status["last_cycle"]["signals"] == len(ANALYSIS_SYMBOLS)
-                assert status["interval_seconds"] == 120
-                assert 119_000 <= status["next_cycle_at"] - status["last_cycle_started"] <= 121_000
+                assert status["interval_seconds"] == 600
+                assert 599_000 <= status["next_cycle_at"] - status["last_cycle_started"] <= 601_000
                 assert all(row["direction"] == "NO TRADE" and row["telegram"] == "sent"
                            for row in status["results"])
                 assert len(status["results"]) == len(ANALYSIS_SYMBOLS)

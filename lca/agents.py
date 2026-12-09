@@ -314,24 +314,29 @@ class LLMClient:
             }
 
         if provider == "chatgpt_web":
-            from .chatgpt_web import browser_status_summary
+            from .cockpit_desktop import fetch_desktop_chatgpt_status
 
-            browser_id = getattr(settings, "chatgpt_web_browser", "auto")
-            info = browser_status_summary(browser_id=browser_id)
-            ok = bool(info.get("auto_supported"))
+            desk = await fetch_desktop_chatgpt_status(getattr(settings, "db", None))
+            if desk is not None:
+                ok = bool(desk.get("logged_in"))
+                thread_count = len(desk.get("threads") or {})
+                return {
+                    "provider": "chatgpt_web",
+                    "status": "ok" if ok else "unavailable",
+                    "model": model_label,
+                    "base_url": "https://chatgpt.com/",
+                    "detail": (
+                        f"Tab ChatGPT tích hợp đã đăng nhập · {thread_count} session riêng theo mã"
+                        if ok
+                        else "Tab ChatGPT đang mở nhưng chưa đăng nhập — hãy đăng nhập 1 lần ở Tab ChatGPT"
+                    ),
+                }
             return {
                 "provider": "chatgpt_web",
-                "status": "ok" if ok else "unavailable",
+                "status": "unavailable",
                 "model": model_label,
-                "base_url": info.get("url"),
-                "detail": (
-                    info.get("auto_detail") or info.get("detail")
-                    if ok
-                    else (
-                        info.get("auto_detail")
-                        or "Cần cài Playwright và trình duyệt Chromium trên máy để chạy ChatGPT Web Ẩn danh"
-                    )
-                ),
+                "base_url": "https://chatgpt.com/",
+                "detail": "Chưa mở ứng dụng Desktop (Tab ChatGPT tích hợp) — mở Desktop App và đăng nhập 1 lần",
             }
 
         return {"provider": str(provider), "status": "unavailable", "model": model_label}
@@ -543,8 +548,12 @@ class LLMClient:
         on_status: Callable[[str, str], None] | None = None,
     ) -> tuple[dict, dict]:
         """Run one ChatGPT Web Incognito session returning combined Analyst + Critic JSON."""
-        from .chatgpt_auto import run_chatgpt_web_oneshot
-        from .chatgpt_web import CHATGPT_WEB_MODEL_LABEL, ChatGPTWebCouncilOutput, build_signal_council_prompt
+        from .chatgpt_web import (
+            CHATGPT_WEB_MODEL_LABEL,
+            ChatGPTWebCouncilOutput,
+            build_signal_council_prompt,
+        )
+        from .cockpit_desktop import ask_desktop_chatgpt
 
         prompt = build_signal_council_prompt(symbol, packet, deterministic_blocks=deterministic_blocks)
         started_at = time.time_ns() // 1_000_000
@@ -559,15 +568,16 @@ class LLMClient:
                 res = self.chatgpt_web_caller(prompt, settings)
                 raw_text = await asyncio.wait_for(res, timeout=call_timeout) if hasattr(res, "__await__") else str(res)
             else:
-                raw_text = await asyncio.wait_for(
-                    run_chatgpt_web_oneshot(
+                desk_res = await asyncio.wait_for(
+                    ask_desktop_chatgpt(
+                        symbol=symbol,
                         prompt=prompt,
-                        browser_id=getattr(settings, "chatgpt_web_browser", "auto"),
                         timeout_seconds=call_timeout,
-                        on_status=on_status,
+                        db_path=getattr(settings, "db", None),
                     ),
-                    timeout=call_timeout,
+                    timeout=call_timeout + 15.0,
                 )
+                raw_text = str(desk_res.get("reply") or "")
             parsed = validate_schema_output(raw_text, ChatGPTWebCouncilOutput)
         except AgentError as exc:
             last_err = exc

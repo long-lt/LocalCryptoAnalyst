@@ -71,7 +71,7 @@ class Settings(BaseModel):
     futures_oi_mark_filter: bool = False
     min_rr: float = Field(default=1.5, ge=1.0, le=10.0)
     paper_slippage_bps: float = Field(default=2.0, ge=0.0, le=50.0)
-    monitor_interval_seconds: int = Field(default=120, ge=30, le=3600)
+    monitor_interval_seconds: int = Field(default=600, ge=30, le=3600)
     auto_manage_open_positions: bool = True
     telegram_token: str = Field(default="", repr=False)
     telegram_chat_id: str = Field(default="", repr=False)
@@ -79,7 +79,6 @@ class Settings(BaseModel):
     ai_provider: Literal["off", "ollama", "openai", "gemini", "chatgpt_web"] = "off"
     ai_periodic_scope: Literal["eligible", "candidates", "all"] = "eligible"
     ai_fallback_to_deterministic: bool = True
-    chatgpt_web_browser: str = "auto"
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen3.5:4b"
     ollama_think: bool = False
@@ -111,14 +110,6 @@ class Settings(BaseModel):
     def valid_model_name(cls, value: str) -> str:
         return _validate_model_name(value, label="Tên model AI")
 
-    @field_validator("chatgpt_web_browser")
-    @classmethod
-    def valid_chatgpt_web_browser(cls, value: str) -> str:
-        clean = (value or "auto").strip().lower()
-        if not clean or len(clean) > 32 or not all(ch.isalnum() or ch in ("-", "_") for ch in clean):
-            raise ValueError("Tên trình duyệt ChatGPT Web không hợp lệ")
-        return clean
-
     def watchlist(self) -> tuple[str, ...]:
         return parse_watchlist(self.watchlist_symbols)
 
@@ -130,7 +121,7 @@ class Settings(BaseModel):
         if self.ai_provider == "gemini":
             return f"gemini:{self.gemini_model}"
         if self.ai_provider == "chatgpt_web":
-            return "chatgpt-web:incognito"
+            return "chatgpt-web:desktop"
         return "Deterministic Core"
 
     def active_binance_credentials(self) -> tuple[str, str]:

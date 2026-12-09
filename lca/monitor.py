@@ -24,7 +24,7 @@ from .store import Store
 from .trader import Trader
 
 log = logging.getLogger("lca.monitor")
-DEFAULT_INTERVAL = 120
+DEFAULT_INTERVAL = 600
 
 
 def _load_effective_settings(base: Settings, store: Store) -> Settings:

@@ -19,7 +19,7 @@ dependencies = [
 ]
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
-chatgpt-web = ["playwright>=1.50,<2"]
+desktop = ["pywebview>=5.3"]
 
 [tool.setuptools]
 packages = ["lca"]

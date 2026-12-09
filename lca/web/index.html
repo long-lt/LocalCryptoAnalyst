@@ -309,26 +309,35 @@
     <section id="agent" hidden aria-labelledby="agent-title">
       <div class="section-head">
         <div>
-          <h1 id="agent-title">AI Agent (ChatGPT Web Ẩn danh)</h1>
-          <p>Kết nối dữ liệu thật từ Binance &amp; Bot Trader với cửa sổ trình duyệt ẩn danh ChatGPT (<code>chatgpt.com</code>) — tự động mở, điền &amp; nhận kết quả hoặc dùng chế độ thủ công, luôn khóa cứng giá bởi Python Core.</p>
+          <h1 id="agent-title">AI Agent (Tab ChatGPT tích hợp)</h1>
+          <p>Tự động gửi dữ liệu thật từ Binance &amp; Bot Trader sang <strong>Tab ChatGPT</strong> đã đăng nhập 1 lần trong ứng dụng Desktop — mỗi mã dùng 1 session riêng biệt, luôn khóa cứng giá bởi Python Core.</p>
         </div>
         <div class="controls">
-          <span id="agent-browser-badge" class="badge">Đang kiểm tra trình duyệt…</span>
-          <label>Trình duyệt ẩn danh
-            <select id="agent-browser-select">
-              <option value="auto">Tự động chọn trình duyệt</option>
-            </select>
-          </label>
-          <button type="button" id="agent-quick-open" class="secondary">Mở ChatGPT Ẩn danh</button>
+          <span id="agent-desktop-badge" class="badge">Đang kiểm tra Tab ChatGPT…</span>
+          <button type="button" id="agent-focus-tab-btn" class="secondary">Mở Tab ChatGPT</button>
           <button type="button" id="agent-set-default-btn" class="secondary">Dùng làm AI mặc định cho Tín hiệu</button>
         </div>
       </div>
-      <p id="agent-browser-status" class="status" role="status"></p>
+      <p id="agent-status" class="status" role="status"></p>
+
+      <article id="agent-threads-card">
+        <div class="panel-header">
+          <div>
+            <h2>Session ChatGPT riêng theo từng mã</h2>
+            <p id="agent-threads-summary" class="sub-line">Mỗi mã coin được gắn 1 cuộc trò chuyện ChatGPT riêng để dễ thống kê và không trộn ngữ cảnh.</p>
+          </div>
+          <div class="controls">
+            <button type="button" id="agent-threads-refresh-btn" class="secondary btn-xs">Làm mới</button>
+            <button type="button" id="agent-threads-clear-all" class="danger secondary btn-xs">Reset tất cả session</button>
+          </div>
+        </div>
+        <div id="agent-threads-list"></div>
+      </article>
 
       <article id="agent-automation-card">
         <div class="panel-header">
           <div>
-            <h2>Tích hợp Hệ thống Chạy Tự động (Monitor → ChatGPT Web → Bot Trader)</h2>
+            <h2>Tích hợp Hệ thống Chạy Tự động (Monitor 10 phút → Tab ChatGPT → Bot Trader)</h2>
             <p id="agent-automation-summary" class="sub-line">Đang tải trạng thái vòng quét tự động…</p>
           </div>
           <div class="controls">
@@ -354,10 +363,9 @@
         <div class="panel-header">
           <div class="decision-title">
             <span id="agent-auto-badge" class="badge running">Đang chạy</span>
-            <strong id="agent-auto-title">Phiên ChatGPT Web Ẩn danh tự động</strong>
+            <strong id="agent-auto-title">Phiên Tab ChatGPT tự động</strong>
           </div>
           <div class="controls">
-            <button type="button" id="agent-auto-resume-btn" hidden>Tôi đã xác minh — Tiếp tục</button>
             <button type="button" id="agent-auto-cancel-btn" class="danger secondary" hidden>Hủy phiên</button>
           </div>
         </div>
@@ -368,8 +376,8 @@
         <article>
           <div class="panel-header">
             <div>
-              <h2>Bước 1 · Chuẩn bị dữ liệu thật &amp; Gửi sang ChatGPT Ẩn danh</h2>
-              <p class="sub-line">Hệ thống lấy nến 4 khung (1D, 4H, 1H, 15m), Futures, Regime và danh sách kịch bản hợp lệ từ Python.</p>
+              <h2>Phân tích Tín hiệu tự động qua Tab ChatGPT</h2>
+              <p class="sub-line">Lấy nến 4 khung (1D, 4H, 1H, 15m), Futures &amp; Regime → tự gửi sang session riêng của mã trên Tab ChatGPT → kiểm chứng JSON &amp; khóa mức giá Python.</p>
             </div>
           </div>
           <form id="agent-signal-form" class="controls">
@@ -377,43 +385,23 @@
               <input id="agent-signal-symbol" list="analysis-symbol-list" value="BTCUSDT" maxlength="24" required>
             </label>
             <label class="check"><input type="checkbox" id="agent-signal-auto-notify"> Gửi Telegram khi xong</label>
-            <button type="button" id="agent-signal-auto-btn">Chạy tự động (Trình duyệt Ẩn danh)</button>
-            <button type="submit" id="agent-signal-prepare-btn" class="secondary">Chỉ tạo Prompt (Thủ công)</button>
+            <button type="submit" id="agent-signal-auto-btn">Phân tích tự động qua Tab ChatGPT</button>
           </form>
           <p id="agent-signal-status" class="status" role="status"></p>
           <div id="agent-signal-prep-meta"></div>
         </article>
 
-        <details id="agent-manual-details" class="workspace-details">
-          <summary>Chế độ thủ công (Xem Prompt / Dán JSON thủ công)</summary>
-          <article>
-            <div class="panel-header">
-              <div>
-                <h2>Bước 2 · Prompt gửi sang ChatGPT Web Ẩn danh</h2>
-                <p class="sub-line">Tự động điền qua Playwright hoặc mở cửa sổ ẩn danh tới <code>chatgpt.com</code> để dán thủ công.</p>
-              </div>
-              <span id="agent-signal-char-count" class="step-meta">Chưa tạo prompt</span>
-            </div>
-            <textarea id="agent-signal-prompt" class="agent-textarea" readonly placeholder="Bấm 'Lấy dữ liệu thật &amp; Tạo Prompt' ở Bước 1 để sinh nội dung…"></textarea>
+        <article id="agent-json-fix-box" hidden>
+          <h2>Sửa nhanh JSON phản hồi (khi ChatGPT trả sai định dạng)</h2>
+          <form id="agent-signal-apply-form">
+            <textarea id="agent-signal-response" class="agent-textarea agent-textarea-sm" placeholder='{"analyst": {...}, "reviewer": {...}}'></textarea>
             <div class="form-actions">
-              <button type="button" id="agent-signal-copy-btn" class="secondary" disabled>Chỉ Copy Prompt</button>
-              <button type="button" id="agent-signal-open-btn" disabled>Copy Prompt &amp; Mở ChatGPT Ẩn danh</button>
+              <label class="check"><input type="checkbox" id="agent-signal-notify"> Gửi Telegram</label>
+              <button type="submit" id="agent-signal-apply-btn" disabled>Kiểm chứng JSON &amp; Chốt tín hiệu</button>
             </div>
-          </article>
-
-          <article>
-            <h2>Bước 3 · Dán JSON phản hồi &amp; Khóa quyết định</h2>
-            <p class="panel-note">Dán nguyên văn JSON (hoặc khối <code>```json ... ```</code>) mà ChatGPT trả về. Python Core sẽ xác minh schema, khóa Entry/SL/TP và lưu lịch sử.</p>
-            <form id="agent-signal-apply-form">
-              <textarea id="agent-signal-response" class="agent-textarea agent-textarea-sm" placeholder='{"analyst": {...}, "reviewer": {...}}'></textarea>
-              <div class="form-actions">
-                <label class="check"><input type="checkbox" id="agent-signal-notify"> Gửi Telegram</label>
-                <button type="submit" id="agent-signal-apply-btn" disabled>Kiểm chứng JSON &amp; Chốt tín hiệu</button>
-              </div>
-            </form>
-            <p id="agent-signal-apply-status" class="status" role="status"></p>
-          </article>
-        </details>
+          </form>
+          <p id="agent-signal-apply-status" class="status" role="status"></p>
+        </article>
 
         <div id="agent-signal-result"></div>
       </div>
@@ -421,7 +409,7 @@
       <div id="agent-panel-qa" role="tabpanel" aria-labelledby="agent-tab-qa" hidden>
         <article>
           <h2>Trợ lý Hỏi đáp AI Agent (Ngữ cảnh thật)</h2>
-          <p class="panel-note">Đóng gói dữ liệu thị trường trực tiếp, trạng thái ví/vị thế Bot Trader và Risk Guard thành câu hỏi gửi sang ChatGPT Web Ẩn danh.</p>
+          <p class="panel-note">Đóng gói dữ liệu thị trường trực tiếp, trạng thái ví/vị thế Bot Trader và Risk Guard → tự gửi sang session riêng của mã trên Tab ChatGPT và tự lưu vào nhật ký.</p>
           <div id="agent-qa-presets" class="agent-presets"></div>
           <form id="agent-qa-form" class="form-grid-4">
             <label>Mã trọng tâm
@@ -434,34 +422,10 @@
               <label class="check"><input type="checkbox" id="agent-qa-ctx-market" checked> Thị trường 4 khung &amp; Futures</label>
               <label class="check"><input type="checkbox" id="agent-qa-ctx-trader" checked> Ví &amp; Vị thế Trader</label>
               <label class="check"><input type="checkbox" id="agent-qa-ctx-risk" checked> Risk Guard</label>
-              <button type="submit" id="agent-qa-prepare-btn" class="secondary">Chỉ tạo Prompt (Thủ công)</button>
-              <button type="button" id="agent-qa-auto-btn">Hỏi tự động (Trình duyệt Ẩn danh)</button>
+              <button type="submit" id="agent-qa-auto-btn">Hỏi tự động qua Tab ChatGPT</button>
             </div>
           </form>
           <p id="agent-qa-status" class="status" role="status"></p>
-        </article>
-
-        <article>
-          <div class="panel-header">
-            <h2>Prompt ngữ cảnh &amp; Mở ChatGPT Ẩn danh</h2>
-            <span id="agent-qa-char-count" class="step-meta">Chưa tạo prompt</span>
-          </div>
-          <textarea id="agent-qa-prompt" class="agent-textarea" readonly placeholder="Prompt kèm số liệu thật sẽ hiển thị tại đây…"></textarea>
-          <div class="form-actions">
-            <button type="button" id="agent-qa-copy-btn" class="secondary" disabled>Chỉ Copy Prompt</button>
-            <button type="button" id="agent-qa-open-btn" disabled>Copy Prompt &amp; Mở ChatGPT Ẩn danh</button>
-          </div>
-        </article>
-
-        <article>
-          <h2>Lưu câu trả lời từ ChatGPT</h2>
-          <form id="agent-qa-save-form">
-            <textarea id="agent-qa-answer" class="agent-textarea agent-textarea-sm" placeholder="Dán phân tích hoặc tư vấn từ ChatGPT vào đây để lưu vào nhật ký nội bộ…"></textarea>
-            <div class="form-actions">
-              <button type="submit" id="agent-qa-save-btn" disabled>Lưu vào Nhật ký AI Agent</button>
-            </div>
-          </form>
-          <p id="agent-qa-save-status" class="status" role="status"></p>
         </article>
 
         <article>
@@ -637,16 +601,6 @@
           <label>Gemini Model<input name="gemini_model" placeholder="gemini-2.5-flash" maxlength="120" required></label>
           <label>AI Timeout (giây)<input name="ai_timeout" type="number" min="5" max="300" step="5" required></label>
           <label>Số vòng phản biện AI<input name="ai_max_revisions" type="number" min="0" max="2" step="1" required></label>
-          <label>Trình duyệt ChatGPT Ẩn danh
-            <select name="chatgpt_web_browser">
-              <option value="auto">Tự động chọn (Chrome/Brave/Edge)</option>
-              <option value="chrome">Google Chrome</option>
-              <option value="brave">Brave Browser</option>
-              <option value="edge">Microsoft Edge</option>
-              <option value="chromium">Chromium</option>
-              <option value="vivaldi">Vivaldi</option>
-            </select>
-          </label>
           <label>Phạm vi gọi AI tự động
             <select name="ai_periodic_scope">
               <option value="eligible">Chỉ khi đạt lọc Deterministic (an toàn)</option>

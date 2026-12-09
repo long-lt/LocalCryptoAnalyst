@@ -20,7 +20,7 @@ Hệ thống phân tích & giao dịch **Binance USDⓈ-M Futures** chạy cục
 - **Thực thi an toàn (`lca/execution.py`, `lca/trader.py`, `lca/user_stream.py`)**:
   - Hỗ trợ `paper` (mặc định), `testnet` (mở lệnh mới khi bật `ALLOW_TESTNET_ENTRIES=true`), và `live` (**lệnh vào mới ở `live` hiện đang bị chặn hoàn toàn**; chỉ cho phép quản lý/đóng vị thế đang mở khi `LIVE_TRADING_ARMED=true`) trên Binance USDⓈ-M One-way Mode.
   - Đặt `STOP_MARKET` / `TAKE_PROFIT_MARKET` qua Binance Algo Service (`/fapi/v1/algoOrder`), xác minh khớp lệnh thực tế qua `userTrades`, rollback `reduceOnly` nếu đặt SL lỗi, đối soát REST + Private User Data Stream.
-- **Hội đồng AI Agent tùy chọn (`lca/agents.py`, `lca/chatgpt_web.py`, `lca/chatgpt_auto.py`)**: Hỗ trợ **Ollama local**, **OpenAI**, **Gemini**, và **ChatGPT Web Ẩn danh (`chatgpt_web`)** (chạy qua Playwright hiển thị hoặc cầu nối thủ công trên `chatgpt.com`) trên danh sách kịch bản đã được Python lọc & khóa cứng Entry/SL/TP; tự động fallback về Deterministic khi LLM lỗi.
+- **Hội đồng AI Agent tùy chọn (`lca/agents.py`, `lca/cockpit_desktop.py`, `lca/chatgpt_web.py`)**: Hỗ trợ **Ollama local**, **OpenAI**, **Gemini**, và **Tab ChatGPT tích hợp (`chatgpt_web`)** chạy trong ứng dụng Desktop 2 tab (đăng nhập tài khoản ChatGPT 1 lần, mỗi mã dùng 1 session riêng biệt, không dùng Playwright/ẩn danh) trên danh sách kịch bản đã được Python lọc & khóa cứng Entry/SL/TP; tự động fallback về Deterministic khi AI lỗi.
 - **Strategy Replay Backtester (`lca/backtest.py`)**: Backtest nhân quả không lookahead trên dữ liệu lịch sử thật, hỗ trợ chia In-Sample / Out-of-Sample và stress-test `2x` phí/trượt giá.
 - **Giao diện Web Cockpit 6 tab (`lca/web/`) & Thông báo Telegram (`lca/notifications.py`)**: Bot Trader (chọn danh mục coin & vị thế realtime), Thị trường (tab `Theo dõi` + Market Movers + Rotation Bar), Phân tích đa khung, **AI Agent (ChatGPT Web Ẩn danh)**, Backtest, và Cài đặt / đa người nhận Telegram.
 
@@ -62,14 +62,12 @@ cp .env.example .env
 uvicorn lca.api:app --host 127.0.0.1 --port 8000
 ```
 
-> **Cài thêm Playwright cho chế độ ChatGPT Web tự động (`AI_PROVIDER=chatgpt_web`):**
-> - **Cầu nối thủ công** (tạo prompt → mở trình duyệt ẩn danh → dán kết quả) hoạt động ngay không cần Playwright (hỗ trợ Chrome, Brave, Edge, Chromium, Vivaldi, Firefox).
-> - **Chế độ tự động** (Playwright tự mở cửa sổ ẩn danh, điền prompt và đọc phản hồi) yêu cầu cài thêm extra `chatgpt-web` và có trình duyệt nhân Chromium trên máy (hoặc chạy `playwright install chromium`):
+> **Chạy ứng dụng Desktop 2 tab tích hợp (`LocalCryptoAnalyst Cockpit` + `ChatGPT`):**
+> - Không dùng Playwright hay chế độ ẩn danh — bạn đăng nhập tài khoản ChatGPT **1 lần duy nhất** trên Tab 2 (`data/webview_storage`), mỗi mã coin tự động có 1 cuộc trò chuyện ChatGPT riêng biệt:
 >   ```bash
->   pip install -e ".[test,chatgpt-web]"
->   playwright install chromium   # chỉ cần nếu máy chưa cài Chrome/Brave/Edge/Chromium
+>   pip install -e ".[test,desktop]"
+>   python -m lca.cockpit_desktop
 >   ```
-> - Lưu ý: bản đóng gói `LocalCryptoAnalyst.exe` hiện build không kèm extra `chatgpt-web`, nên dùng chế độ cầu nối thủ công hoặc các AI provider API (`ollama` / `openai` / `gemini`).
 
 Mở trình duyệt tại `http://127.0.0.1:8000/`.
 
@@ -88,10 +86,10 @@ Mọi thiết lập mặc định đều **Fail-Closed**:
 | `MIN_RR` | `1.5` | Tỷ lệ R/R tối thiểu |
 | `TRADING_STYLE` | `intraday` | `intraday` \| `pullback` \| `retest` (tự động override theo từng rổ vốn) |
 | `DETERMINISTIC_STRICT` | `true` | Chặn breakout & đứng ngoài trong trạng thái `RANGE` |
-| `MONITOR_INTERVAL_SECONDS` | `120` | Chu kỳ quét nền tự động (giây) |
+| `MONITOR_INTERVAL_SECONDS` | `600` | Chu kỳ quét nền tự động (giây, mặc định 10 phút) |
 | `BINANCE_API_KEY` / `BINANCE_API_SECRET` | *(trống)* | API Key Binance Futures (và `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET` cho Testnet) |
 | `TELEGRAM_TOKEN` / `TELEGRAM_CHAT_ID` | *(trống)* | Token & Chat ID nhận thông báo Telegram |
-| `AI_PROVIDER` | `off` | `off` \| `ollama` \| `openai` \| `gemini` \| `chatgpt_web` (cùng tùy chọn `CHATGPT_WEB_BROWSER`) |
+| `AI_PROVIDER` | `off` | `off` \| `ollama` \| `openai` \| `gemini` \| `chatgpt_web` (dùng Tab ChatGPT tích hợp trong Desktop App) |
 
 ---
 
