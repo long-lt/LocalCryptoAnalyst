@@ -19,6 +19,7 @@ dependencies = [
 ]
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
+desktop = ["pywebview>=5.3"]
 
 [tool.setuptools]
 packages = ["lca"]

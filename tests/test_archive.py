@@ -90,3 +90,42 @@ def test_replay_reads_sqlite_with_causal_futures(tmp_path):
     assert snap["futures"]["funding"]["rate"] == 0.001
     assert snap["futures"]["data_quality"] == {"mark": "fresh", "oi": "missing", "funding": "fresh"}
     assert series.coverage == {"snapshots": 1, "funding": 1, "mark": 1, "oi": 0}
+
+
+def test_testnet_oi_archive_uses_public_mainnet_only(tmp_path):
+    import httpx
+    from lca.binance import Binance, MAINNET_URL, OI_HISTORY_ROUTE, TESTNET_URL
+    from lca.futures_archive import FuturesArchive, STEP
+
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if request.url.path == OI_HISTORY_ROUTE:
+            return httpx.Response(200, json=[{"symbol": "BNBUSDT", "timestamp": STEP,
+                                              "sumOpenInterest": "123"}])
+        if request.url.path.endswith("/balance"):
+            return httpx.Response(200, json=[])
+        return httpx.Response(200, json={"serverTime": 2 * STEP})
+
+    store = Store(tmp_path / "archive.db")
+    archive = FuturesArchive(store, network="testnet")
+
+    async def exercise():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            client = Binance(http, base_url=TESTNET_URL, min_interval=0, api_key="demo", api_secret="test")
+            await archive.sync(client, "BNBUSDT", "oi", STEP, 2 * STEP)
+            await client.get("/fapi/v1/openInterest", symbol="BNBUSDT")
+            await client.signed("GET", "/fapi/v2/balance")
+
+    asyncio.run(exercise())
+    history, = [r for r in requests if r.url.path == OI_HISTORY_ROUTE]
+    assert str(history.url).startswith(MAINNET_URL + OI_HISTORY_ROUTE + "?")
+    assert "x-mbx-apikey" not in history.headers and "signature" not in history.url.params
+    current, = [r for r in requests if r.url.path == "/fapi/v1/openInterest"]
+    assert str(current.url).startswith(MAINNET_URL + "/")
+    assert "x-mbx-apikey" not in current.headers and "signature" not in current.url.params
+    assert all(str(r.url).startswith(TESTNET_URL + "/") for r in requests if r not in (history, current))
+    with store.connection() as db:
+        assert db.execute("SELECT network, symbol, source, value FROM futures_history_v2").fetchone()[:] == (
+            "mainnet", "BNBUSDT", "oi", 123)

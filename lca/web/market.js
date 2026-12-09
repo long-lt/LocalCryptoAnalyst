@@ -203,7 +203,7 @@ function renderMovers() {
       const watchBtn = button(
         row.in_watchlist ? "✓ Watchlist" : "+ Watchlist",
         () => toggleWatchlistSymbol(row.symbol),
-        row.in_watchlist ? "btn-xs" : "secondary btn-xs",
+        row.in_watchlist ? "secondary btn-xs is-watched" : "secondary btn-xs",
       );
       actions.append(chartBtn, analyzeBtn, watchBtn);
 
@@ -299,15 +299,14 @@ function renderLiveQuotes() {
   status("market-live-status", `${symbol}${info} · ${liveDescription(quote)}`);
 }
 
-async function refreshLiveQuotes() {
+async function refreshLiveQuotes({fromTimer = false} = {}) {
+  if (fromTimer && document.hidden) return;
   if (liveRequest) return;
   liveRequest = true;
   try {
     const {quotes} = await api("market/live");
     liveQuotes = new Map(quotes.map((quote) => [quote.symbol, quote]));
     renderLiveQuotes();
-    const current = quotes.filter(q => q.status === "live");
-    $("ops-feed").textContent = current.length ? `${current.length}/${quotes.length} mã trực tiếp · ${time(Math.max(...current.map(q => q.event_at)))}` : "Chưa có giá mới";
     const selected = liveQuotes.get(snapshot?.symbol);
     const lastClose = snapshot?.timeframes["15m"]?.last_closed_at;
     if (liveTimer && !marketLoading && selected?.status === "live" && lastClose
@@ -317,7 +316,6 @@ async function refreshLiveQuotes() {
       overview();
     }
   } catch {
-    $("ops-feed").textContent = "Mất kết nối";
     for (const item of liveQuotes.values()) item.status = "stale";
     renderLiveQuotes();
   } finally {
@@ -327,7 +325,7 @@ async function refreshLiveQuotes() {
 
 function syncLiveTimer(active) {
   if (liveTimer) clearInterval(liveTimer);
-  liveTimer = active ? setInterval(refreshLiveQuotes, 1000) : null;
+  liveTimer = active ? setInterval(() => refreshLiveQuotes({fromTimer: true}), 1000) : null;
   if (active) refreshLiveQuotes();
 }
 
@@ -416,30 +414,57 @@ function renderFrame() {
   const atrPct = i.close ? (i.atr14 / i.close) : null;
   const rsiCls = i.rsi14 >= 70 ? "negative" : i.rsi14 <= 30 ? "positive" : "";
   const histCls = signedCls(i.macd_histogram);
-  const indicators = [
-    ["Giá đóng", price(i.close), "", "Giá đóng cửa cây nến gần nhất đã khép"],
-    ["Xu hướng", trend(i.trend), trendCls(i.trend), "Định hướng tổng hợp từ EMA 20/50/200"],
-    ["EMA 20", price(i.ema20)],
-    ["EMA 50", price(i.ema50)],
-    ["EMA 200", price(i.ema200)],
-    ["RSI 14", dec(i.rsi14, 2), rsiCls, "Relative Strength Index (14 nến): ≥70 quá mua, ≤30 quá bán"],
-    ["MACD", dec(i.macd, 2)],
-    ["Signal", dec(i.macd_signal, 2)],
-    ["Histogram", dec(i.macd_histogram, 2), histCls],
-    ["ATR 14", price(i.atr14), "", "Average True Range — biên độ biến động trung bình 14 nến"],
-    ["Biến động (ATR%)", pct(atrPct, 2), "", "Tỷ lệ ATR14 trên giá đóng cửa"],
-    ["Volume", dec(i.volume, 2)],
-    ["Volume SMA 20", dec(i.volume_sma20, 2)],
-    ["Tỷ lệ volume", `${dec(i.volume_ratio, 2)}x`],
-    ["Hỗ trợ", price(i.support), "", "Vùng hỗ trợ kỹ thuật gần nhất trên khung đang xem"],
-    ["Kháng cự", price(i.resistance), "", "Vùng kháng cự kỹ thuật gần nhất trên khung đang xem"],
+  const indicatorGroups = [
+    {
+      title: "Xu hướng",
+      items: [
+        ["Giá đóng", price(i.close), "", "Giá đóng cửa cây nến gần nhất đã khép"],
+        ["Xu hướng", trend(i.trend), trendCls(i.trend), "Định hướng tổng hợp từ EMA 20/50/200"],
+        ["EMA 20", price(i.ema20)],
+        ["EMA 50", price(i.ema50)],
+        ["EMA 200", price(i.ema200)],
+      ],
+    },
+    {
+      title: "Động lượng",
+      items: [
+        ["RSI 14", dec(i.rsi14, 2), rsiCls, "Relative Strength Index (14 nến): ≥70 quá mua, ≤30 quá bán"],
+        ["MACD", dec(i.macd, 2)],
+        ["Signal", dec(i.macd_signal, 2)],
+        ["Histogram", dec(i.macd_histogram, 2), histCls],
+      ],
+    },
+    {
+      title: "Biến động & Khối lượng",
+      items: [
+        ["ATR 14", price(i.atr14), "", "Average True Range — biên độ biến động trung bình 14 nến"],
+        ["Biến động (ATR%)", pct(atrPct, 2), "", "Tỷ lệ ATR14 trên giá đóng cửa"],
+        ["Volume", dec(i.volume, 2)],
+        ["Volume SMA 20", dec(i.volume_sma20, 2)],
+        ["Tỷ lệ volume", `${dec(i.volume_ratio, 2)}x`],
+      ],
+    },
+    {
+      title: "Ngưỡng giá",
+      items: [
+        ["Hỗ trợ", price(i.support), "", "Vùng hỗ trợ kỹ thuật gần nhất trên khung đang xem"],
+        ["Kháng cự", price(i.resistance), "", "Vùng kháng cự kỹ thuật gần nhất trên khung đang xem"],
+      ],
+    },
   ];
-  $("indicators").replaceChildren(...indicators.map(([name, value, cls, hint]) => {
-    const node = el("div", null, "metric");
-    const label = el("span", name);
-    if (hint) label.title = hint;
-    node.append(label, el("strong", value, cls || ""));
-    return node;
+  $("indicators").replaceChildren(...indicatorGroups.map((group) => {
+    const grpEl = el("div", null, "indicator-group");
+    grpEl.append(el("div", group.title, "indicator-group-title"));
+    const grid = el("div", null, "indicator-group-grid");
+    for (const [name, value, cls, hint] of group.items) {
+      const node = el("div", null, "metric");
+      const label = el("span", name);
+      if (hint) label.title = hint;
+      node.append(label, el("strong", value, cls || ""));
+      grid.append(node);
+    }
+    grpEl.append(grid);
+    return grpEl;
   }));
 
   const s = frame.structure;
@@ -553,9 +578,18 @@ function draw(canvas, points, options = {}) {
         ctx.lineTo(right, ly);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.globalAlpha = 0.9;
+        ctx.globalAlpha = 1;
+        const lblText = `${label} ${price(val)}`;
+        const lblW = ctx.measureText(lblText).width + 10;
+        const lblX = Math.max(pad + 4, right - lblW - 4);
+        const lblY = Math.min(bottom - 18, Math.max(pad + 2, ly - 9));
+        ctx.fillStyle = colors.surface;
+        ctx.fillRect(lblX, lblY, lblW, 16);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lblX, lblY, lblW, 16);
         ctx.fillStyle = color;
-        ctx.fillText(`${label} ${price(val)}`, pad + 6, Math.max(pad + 10, ly - 4));
+        ctx.fillText(lblText, lblX + 5, lblY + 11.5);
         ctx.restore();
       };
       drawLevel(options.indicators.support, colors.green, "HT");

@@ -40,11 +40,11 @@ def open_and_capture(tmp_path, monkeypatch, rows):
     return venue, trader, signal(), seen, local
 
 
-@pytest.mark.parametrize("available", [250.0, 10**9])
-def test_sizing_uses_the_smaller_of_local_cash_and_exchange_balance(tmp_path, monkeypatch, available):
-    venue, trader, ident, seen, local = open_and_capture(tmp_path, monkeypatch, usdt(available))
+@pytest.mark.parametrize("available", [250.0, 5000.0])
+def test_sizing_uses_real_exchange_balance(tmp_path, monkeypatch, available):
+    venue, trader, ident, seen, _local = open_and_capture(tmp_path, monkeypatch, usdt(available))
     asyncio.run(trader.open_from_analysis(ident, force=True))
-    assert seen == [min(local, available)]
+    assert seen == [float(available)]
 
 
 @pytest.mark.parametrize("rows", [

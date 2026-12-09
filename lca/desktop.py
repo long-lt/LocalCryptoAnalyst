@@ -20,20 +20,27 @@ import certifi
 import uvicorn
 
 from lca.api import create_app
+from lca.config import Settings
+from lca.remote_tunnel import RemoteViewerManager
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 
-DEFAULT_ENV_TEMPLATE = """# LocalCryptoAnalyst — cấu hình mặc định an toàn (Fail-Closed: Paper Mode)
-EXECUTION_MODE=paper
+DEFAULT_ENV_TEMPLATE = """# LocalCryptoAnalyst — cấu hình mặc định Binance Demo (Futures Testnet)
+EXECUTION_MODE=testnet
 LIVE_TRADING_ARMED=false
-ALLOW_TESTNET_ENTRIES=false
+ALLOW_TESTNET_ENTRIES=true
 WATCHLIST_SYMBOLS=BTCUSDT,ETHUSDT,BNBUSDT,XRPUSDT,SOLUSDT,LINKUSDT,ADAUSDT,AVAXUSDT,1000PEPEUSDT,TRXUSDT
 MIN_RR=1.5
 TRADING_STYLE=intraday
 DETERMINISTIC_STRICT=true
-MONITOR_INTERVAL_SECONDS=120
+MONITOR_INTERVAL_SECONDS=600
 AI_PROVIDER=off
+REMOTE_VIEW_ENABLED=true
+REMOTE_PORT=8080
+REMOTE_ACCESS_TOKEN=
+CLOUDFLARE_TUNNEL_TOKEN=
+CLOUDFLARE_PUBLIC_URL=
 """
 
 
@@ -107,6 +114,8 @@ def main(argv: list[str] | None = None) -> None:
         help="Preferred TCP port (default: 8000)",
     )
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the web browser")
+    parser.add_argument("--no-remote", action="store_true", help="Disable the read-only remote viewer & Cloudflare Tunnel")
+    parser.add_argument("--remote-port", type=int, default=None, help="Override local port for read-only remote viewer")
     args = parser.parse_args(argv)
 
     base_dir = app_base_dir()
@@ -139,10 +148,35 @@ def main(argv: list[str] | None = None) -> None:
     except OSError:
         pass
 
+    cfg = Settings.load()
+    remote_enabled = (not args.no_remote) and bool(cfg.remote_view_enabled)
+    remote_port = int(args.remote_port if args.remote_port is not None else cfg.remote_port)
+
+    app = create_app(cfg)
+    remote_mgr = RemoteViewerManager(
+        app,
+        enabled=remote_enabled,
+        remote_port=remote_port,
+        primary_port=port,
+        access_token=cfg.remote_access_token,
+        tunnel_token=cfg.cloudflare_tunnel_token,
+        public_url=cfg.cloudflare_public_url,
+        cloudflared_path=cfg.cloudflared_path,
+        base_dir=base_dir,
+    )
+    app.state.remote_manager = remote_mgr
+    remote_info = remote_mgr.start()
+
     print("=" * 60)
     print("  LocalCryptoAnalyst — Binance USD-M Futures Cockpit")
     print(f"  Data dir : {base_dir / 'data'}")
     print(f"  Web UI   : {url}")
+    if remote_info.get("enabled") and remote_info.get("local_url"):
+        print(f"  Remote   : {remote_info['local_url']} (Read-Only · Cloudflare Tunnel)")
+        if remote_info.get("public_url"):
+            print(f"  CF URL   : {remote_info['public_url']}")
+        elif not remote_info.get("cloudflared_found"):
+            print("  CF Note  : Chưa tìm thấy cloudflared (đặt cloudflared.exe cạnh file .exe)")
     print("  Press Ctrl+C to stop.")
     print("=" * 60)
 
@@ -150,9 +184,9 @@ def main(argv: list[str] | None = None) -> None:
         threading.Thread(target=_open_browser_when_ready, args=(url,), daemon=True).start()
 
     try:
-        app = create_app()
         uvicorn.run(app, host=args.host, port=port, log_level="info")
     finally:
+        remote_mgr.stop()
         try:
             lock_handle.close()
         except OSError:

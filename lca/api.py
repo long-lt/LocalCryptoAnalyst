@@ -2,6 +2,8 @@ import asyncio
 from collections import OrderedDict
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timezone
+import hmac
+import inspect
 import logging
 from pathlib import Path
 import sys
@@ -18,18 +20,33 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import __version__
-from .agents import AgentCouncil, LLMClient
+from .agents import AgentCouncil, AgentError, LLMClient
 from .archive import CandleArchive
 from .backtest import Backtester, BacktestSpec
 from .binance import Binance, DataError, INTERVALS, MAINNET_URL, TESTNET_URL, VENUE, analysis_symbol
-from .config import LOCAL_HOSTS, Settings
-from .decision import plans
+from .chatgpt_auto import ChatGPTAutoRunner
+from .chatgpt_web import (
+    CHATGPT_WEB_MODEL_LABEL,
+    CHATGPT_WEB_URL,
+    ChatGPTWebBridge,
+    build_qa_prompt,
+)
+from .cockpit_desktop import (
+    clear_desktop_chatgpt_threads,
+    ensure_desktop_chatgpt_project,
+    extract_chatgpt_project_url,
+    fetch_desktop_chatgpt_status,
+)
+from .config import LOCAL_HOSTS, Settings, mask_api_key, persist_env_updates
+from .decision import eligible_deterministic_plans, plans
+from .execution import BinanceFuturesBroker
 from .live import LIVE_BASE_URL, LiveQuotes, TESTNET_LIVE_BASE_URL
 from .market import Market, TIMEFRAMES
 from .monitor import build_broker, run_automation
 from .notifications import Telegram
 from .pipeline import Pipeline
 from .portfolio_risk import btc_baseline_return, compute_quant_metrics, evaluate_portfolio_risk
+from .preflight import PreflightInstaller, run_preflight_checks
 from .regime import detect_regime, filter_plans_by_regime
 from .risk import evaluate_circuit_breaker
 from .sleeves import SLEEVE_ORDER, active_sleeve_symbols, compute_sleeve_metrics, sleeve_for_symbol, validate_sleeves
@@ -55,6 +72,7 @@ PUBLIC = (
     "auto_manage_open_positions",
     "telegram_notify_no_trade",
     "ai_provider",
+    "ai_periodic_scope",
     "ai_fallback_to_deterministic",
     "ollama_url",
     "ollama_model",
@@ -71,6 +89,71 @@ CoreInterval = Literal["15m", "1h", "4h", "1d"]
 class AnalysisRequest(BaseModel):
     symbol: str = Field(default="BTCUSDT", max_length=24)
     notify: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoSignalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    browser: str = Field(default="auto", max_length=32)
+    notify: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoQARequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    question: str = Field(min_length=2, max_length=2000)
+    include_market: bool = True
+    include_trader: bool = True
+    include_risk: bool = True
+    browser: str = Field(default="auto", max_length=32)
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTSignalApplyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bridge_id: str = Field(min_length=8, max_length=64)
+    raw_response: str = Field(min_length=2, max_length=60000)
+    notify: bool = False
+
+
+class ChatGPTProjectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_url: str | None = Field(default=None, max_length=512)
+    project_name: str | None = Field(default=None, max_length=120)
+
+
+class ChatGPTAutoSignalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    notify: bool = False
+
+    @field_validator("symbol")
+    @classmethod
+    def allowed_symbol(cls, value: str) -> str:
+        return analysis_symbol(value)
+
+
+class ChatGPTAutoQARequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    symbol: str = Field(default="BTCUSDT", max_length=24)
+    question: str = Field(min_length=2, max_length=2000)
+    include_market: bool = True
+    include_trader: bool = True
+    include_risk: bool = True
 
     @field_validator("symbol")
     @classmethod
@@ -108,7 +191,8 @@ class SettingsRequest(BaseModel):
     monitor_interval_seconds: int | None = None
     auto_manage_open_positions: bool | None = None
     telegram_notify_no_trade: bool | None = None
-    ai_provider: Literal["off", "ollama", "openai", "gemini"] | None = None
+    ai_provider: Literal["off", "ollama", "openai", "gemini", "chatgpt_web"] | None = None
+    ai_periodic_scope: Literal["eligible", "candidates", "all"] | None = None
     ai_fallback_to_deterministic: bool | None = None
     ollama_url: str | None = None
     ollama_model: str | None = None
@@ -120,20 +204,48 @@ class SettingsRequest(BaseModel):
     ai_max_revisions: int | None = None
 
 
-def create_app(config=None, transport=None, binance_interval=0.45):
+class BinanceDemoTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    api_key: str | None = Field(default=None, max_length=256)
+    api_secret: str | None = Field(default=None, max_length=256)
+
+
+class BinanceDemoConfigRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    api_key: str | None = Field(default=None, max_length=256)
+    api_secret: str | None = Field(default=None, max_length=256)
+    enabled: bool = True
+    allow_entries: bool = True
+    verify: bool = True
+    clear_credentials: bool = False
+
+
+class PreflightInstallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[str] = Field(min_length=1, max_length=10)
+
+
+def create_app(config=None, transport=None, binance_interval=0.45, env_path=None):
     @asynccontextmanager
     async def lifespan(app):
         state = app.state
         state.base = config or Settings.load()
+        if not hasattr(state, "remote_manager"):
+            state.remote_manager = None
         state.store = Store(state.base.db)
+        state.transport = transport
+        state.env_path = Path(env_path) if env_path is not None else (Path(".env") if transport is None else None)
+        state.user_stream_task = None
         state.locks = {name: asyncio.Lock() for name in ("analysis", "backtest")}
         state.jobs = OrderedDict()
         state.job_tasks = set()
+        state.preflight = PreflightInstaller()
         try:
             eff = Settings.model_validate({**state.base.model_dump(), **state.store.settings()})
         except (ValueError, TypeError):
             eff = state.base
         async with httpx.AsyncClient(timeout=12, trust_env=False, transport=transport) as http:
+            state.http = http
             network = "testnet" if eff.execution_mode == "testnet" else "mainnet"
             market_url = TESTNET_URL if network == "testnet" else MAINNET_URL
             state.binance = Binance(http, min_interval=binance_interval, base_url=market_url)
@@ -142,6 +254,8 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             state.telegram = Telegram(http, state.store)
             state.llm = LLMClient(http, state.store)
             state.agent_council = AgentCouncil(state.llm)
+            state.chatgpt_bridge = ChatGPTWebBridge()
+            state.chatgpt_auto = ChatGPTAutoRunner()
             state.pipeline = Pipeline(state.market, state.store, agent_council=state.agent_council)
             state.backtester = Backtester(state.binance, state.store, archive=state.archive)
             open_syms = [p["symbol"] for p in state.store.list_positions(status="OPEN")]
@@ -154,7 +268,6 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 require_initial_reconcile=(transport is None),
             )
             live_task = asyncio.create_task(state.live.run()) if transport is None else None
-            user_stream_task = None
             if transport is None and state.broker.mode != "paper":
                 # First reconciliation is a startup gate: never scan/enter before checking venue state.
                 try:
@@ -170,26 +283,31 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                         on_reconnect=state.trader.user_stream_connected,
                         on_disconnect=state.trader.user_stream_disconnected,
                     )
-                    user_stream_task = asyncio.create_task(user_stream.run())
+                    state.user_stream_task = asyncio.create_task(user_stream.run())
             state.automation = {"state": "inactive", "last_wallet_check": None, "last_cycle_started": None}
+            state.automation_trigger = asyncio.Event()
             worker = None
             if transport is None:
+                worker_kwargs = {"live_quotes": state.live}
+                if "trigger_event" in inspect.signature(run_automation).parameters:
+                    worker_kwargs["trigger_event"] = state.automation_trigger
                 worker = asyncio.create_task(run_automation(
                     None, state.store, state.market, state.pipeline, state.telegram,
-                    state.base, state.trader, state.automation, live_quotes=state.live,
+                    state.base, state.trader, state.automation, **worker_kwargs,
                 ))
             try:
                 yield
             finally:
+                await state.chatgpt_auto.shutdown()
                 if worker is not None:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
                 if live_task is not None:
                     live_task.cancel()
                     await asyncio.gather(live_task, return_exceptions=True)
-                if user_stream_task is not None:
-                    user_stream_task.cancel()
-                    await asyncio.gather(user_stream_task, return_exceptions=True)
+                if state.user_stream_task is not None:
+                    state.user_stream_task.cancel()
+                    await asyncio.gather(state.user_stream_task, return_exceptions=True)
                 for task in list(state.job_tasks):
                     task.cancel()
                 if state.job_tasks:
@@ -229,17 +347,196 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     def output_settings(current):
         key, secret = current.active_binance_credentials()
+        demo_key = current.binance_testnet_api_key.strip() or current.binance_api_key.strip()
         return {
             **current.model_dump(include=set(PUBLIC)),
             "watchlist": list(current.watchlist()),
             "execution_mode": current.execution_mode,
+            "allow_testnet_entries": current.allow_testnet_entries,
             "live_trading_armed": current.live_trading_armed,
             "binance_credentials_configured": bool(key and secret),
+            "binance_demo_api_key_masked": mask_api_key(demo_key),
             "telegram_configured": bool(current.telegram_token and current.telegram_chat_id),
             "active_ai_model": current.active_ai_model(),
             "openai_api_key_configured": bool(current.openai_api_key.strip()),
             "gemini_api_key_configured": bool(current.gemini_api_key.strip()),
         }
+
+    def _demo_credentials(current: Settings) -> tuple[str, str]:
+        key = current.binance_testnet_api_key.strip() or current.binance_api_key.strip()
+        secret = current.binance_testnet_api_secret.strip() or current.binance_api_secret.strip()
+        return key, secret
+
+    def _demo_status_payload(current: Settings) -> dict:
+        key, secret = _demo_credentials(current)
+        configured = bool(key and secret)
+        return {
+            "execution_mode": current.execution_mode,
+            "demo_active": current.execution_mode == "testnet",
+            "allow_testnet_entries": bool(current.allow_testnet_entries),
+            "credentials_configured": configured,
+            "api_key_masked": mask_api_key(key) if configured else "",
+            "base_url": TESTNET_URL,
+            "wallet": state.trader._exchange_wallet if state.broker.mode == "testnet" else None,
+            "entries_enabled": bool(getattr(state.broker, "entries_enabled", False)),
+            "entries_blocked": bool(getattr(state.trader, "_exchange_entries_blocked", False))
+            if state.broker.mode != "paper" else False,
+        }
+
+    async def _probe_binance_demo(api_key: str, api_secret: str) -> dict:
+        key = (api_key or "").strip()
+        secret = (api_secret or "").strip()
+        if not key or not secret:
+            raise HTTPException(422, "Vui lòng nhập đầy đủ Binance Demo API Key và API Secret")
+        probe = Binance(state.http, min_interval=0, base_url=TESTNET_URL, api_key=key, api_secret=secret)
+        try:
+            server_time = await probe.clock()
+            clock_offset_ms = server_time - (time.time_ns() // 1_000_000)
+            balances = await probe.signed("GET", "/fapi/v2/balance")
+            dual_resp = await probe.signed("GET", "/fapi/v1/positionSide/dual")
+            risk_rows = await probe.signed("GET", "/fapi/v2/positionRisk")
+        except DataError as exc:
+            msg = str(exc)
+            # Never echo secret back; surface exact Binance error message.
+            if secret and secret in msg:
+                msg = msg.replace(secret, "***")
+            status_code = 422 if "HTTP 4" in msg else 502
+            raise HTTPException(status_code, msg) from exc
+
+        if not isinstance(balances, list):
+            raise HTTPException(502, "Phản hồi số dư từ Binance Demo không đúng định dạng")
+        usdt = next((b for b in balances if isinstance(b, dict) and b.get("asset") == "USDT"), None)
+        if not usdt:
+            raise HTTPException(502, "Tài khoản Binance Demo không trả về số dư ví USDT")
+        try:
+            wallet_usdt = float(usdt.get("balance"))
+            available_usdt = float(usdt.get("availableBalance"))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(502, "Số dư USDT từ Binance Demo không hợp lệ") from exc
+
+        dual = dual_resp.get("dualSidePosition") if isinstance(dual_resp, dict) else False
+        is_hedge = dual is True or str(dual).strip().lower() == "true"
+        open_positions = []
+        if isinstance(risk_rows, list):
+            for row in risk_rows:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    amt = float(row.get("positionAmt") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if abs(amt) > 0:
+                    open_positions.append({
+                        "symbol": str(row.get("symbol") or ""),
+                        "positionAmt": amt,
+                        "entryPrice": float(row.get("entryPrice") or 0.0),
+                        "unrealizedProfit": float(row.get("unRealizedProfit") or 0.0),
+                    })
+        assets = []
+        for row in balances:
+            if not isinstance(row, dict):
+                continue
+            try:
+                bal = float(row.get("balance") or 0.0)
+                avail = float(row.get("availableBalance") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if bal > 0 or row.get("asset") == "USDT":
+                assets.append({"asset": str(row.get("asset") or ""), "wallet": bal, "available": avail})
+        warning = (
+            "Tài khoản Binance Demo đang bật Hedge Mode. Vui lòng chuyển sang One-way Mode trong cài đặt Futures của Binance để bot có thể mở/đóng lệnh an toàn."
+            if is_hedge else None
+        )
+        return {
+            "ok": True,
+            "base_url": TESTNET_URL,
+            "server_time": server_time,
+            "clock_offset_ms": clock_offset_ms,
+            "wallet_usdt": wallet_usdt,
+            "available_usdt": available_usdt,
+            "assets": assets,
+            "position_mode": "HEDGE" if is_hedge else "ONE_WAY",
+            "one_way_ok": not is_hedge,
+            "open_exchange_positions": len(open_positions),
+            "exchange_positions": open_positions,
+            "warning": warning,
+        }
+
+    async def _apply_execution_runtime(
+        *,
+        execution_mode: Literal["paper", "testnet", "live"],
+        allow_testnet_entries: bool,
+        testnet_api_key: str,
+        testnet_api_secret: str,
+    ) -> dict | None:
+        # Update base settings in-place so background automation & watcher share the new config immediately.
+        state.base.execution_mode = execution_mode
+        state.base.allow_testnet_entries = bool(allow_testnet_entries)
+        state.base.binance_testnet_api_key = testnet_api_key
+        state.base.binance_testnet_api_secret = testnet_api_secret
+
+        if state.user_stream_task is not None:
+            state.user_stream_task.cancel()
+            await asyncio.gather(state.user_stream_task, return_exceptions=True)
+            state.user_stream_task = None
+
+        eff = settings()
+        network = "testnet" if eff.execution_mode == "testnet" else "mainnet"
+        market_url = TESTNET_URL if network == "testnet" else MAINNET_URL
+        state.binance.base_url = market_url
+        state.binance.cache.clear()
+        state.archive.network = network
+        if getattr(state.market, "futures_archive", None) is not None:
+            state.market.futures_archive.network = network
+
+        ws_base = TESTNET_LIVE_BASE_URL if eff.execution_mode == "testnet" else LIVE_BASE_URL
+        if state.live.base_url != ws_base:
+            state.live.base_url = ws_base
+            if state.live._socket is not None:
+                try:
+                    await state.live._socket.close()
+                except Exception:
+                    pass
+
+        new_broker = build_broker(state.http, state.binance, eff)
+        if isinstance(new_broker, BinanceFuturesBroker):
+            new_broker.close_store = state.store
+
+        async with state.trader._exec_lock:
+            state.broker = new_broker
+            state.trader.broker = new_broker
+            state.trader._exchange_wallet = None
+            state.trader._exchange_entries_blocked = (new_broker.mode != "paper")
+            state.trader._exchange_stream_required = False
+            state.trader._exchange_stream_connected = True
+            state.trader.invalidate_cache()
+
+        reconcile_summary = None
+        if new_broker.mode != "paper" and new_broker.binance.has_credentials():
+            try:
+                reconcile_summary = await state.trader.reconcile_exchange(settings=eff)
+            except Exception as exc:
+                log.warning("Binance Demo reconcile after config update failed: %s", exc)
+                reconcile_summary = {"synced": False, "error": str(exc)}
+            if state.transport is None:
+                state.trader.enable_user_stream_gate()
+                user_stream = BinanceUserStream(
+                    new_broker.binance,
+                    mode=eff.execution_mode,
+                    on_event=state.trader.handle_exchange_event,
+                    on_reconnect=state.trader.user_stream_connected,
+                    on_disconnect=state.trader.user_stream_disconnected,
+                )
+                state.user_stream_task = asyncio.create_task(user_stream.run())
+
+        state.store.add_log(
+            "SYSTEM",
+            "TRADER",
+            f"Cập nhật kết nối Binance Demo · mode={eff.execution_mode.upper()} · "
+            f"entries={'BẬT' if getattr(new_broker, 'entries_enabled', False) else 'TẮT'} · "
+            f"API Key={'Đã nạp' if new_broker.mode != 'paper' and new_broker.binance.has_credentials() else 'Chưa có'}",
+        )
+        return reconcile_summary
 
     async def run_single(kinds, operation, *args):
         names = (kinds,) if isinstance(kinds, str) else tuple(sorted(set(kinds)))
@@ -308,8 +605,33 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             db.execute("SELECT 1").fetchone()
         return {"status": "ok", "sqlite": "ok", "version": __version__}
 
+    def _remote_status() -> dict:
+        mgr = getattr(state, "remote_manager", None)
+        if mgr is not None and hasattr(mgr, "snapshot"):
+            return mgr.snapshot()
+        return {
+            "enabled": False,
+            "status": "inactive",
+            "mode": "disabled",
+            "readonly": True,
+            "auth_required": False,
+            "local_port": None,
+            "local_url": None,
+            "public_url": None,
+            "cloudflared_found": False,
+            "detail": "Chạy qua LocalCryptoAnalyst.exe hoặc Desktop App để tự mở cổng xem từ xa (Cloudflare Tunnel).",
+        }
+
+    def _is_remote_readonly(request: Request) -> bool:
+        if request.scope.get("lca_remote_readonly", False):
+            return True
+        mgr = getattr(state, "remote_manager", None)
+        marker = getattr(mgr, "internal_marker", "") if mgr is not None else ""
+        presented = request.headers.get("x-lca-remote-marker", "")
+        return bool(marker and presented and hmac.compare_digest(presented, marker))
+
     @app.get("/api/system")
-    async def system():
+    async def system(request: Request):
         current = settings()
         return {
             "venue": VENUE,
@@ -318,11 +640,13 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             "watchlist": list(current.watchlist()),
             "execution_mode": current.execution_mode,
             "live_trading_armed": current.live_trading_armed,
+            "remote_readonly": _is_remote_readonly(request),
+            "remote": _remote_status(),
             "settings": output_settings(current),
         }
 
     @app.get("/api/system/connectivity")
-    async def connectivity():
+    async def connectivity(request: Request):
         current = settings()
         try:
             remote = await state.binance.clock()
@@ -343,10 +667,16 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         live_health = live_snap.get("health") or {}
         key, secret = current.active_binance_credentials()
         ai_health = await state.llm.health(current)
+        desk_tab = await fetch_desktop_chatgpt_status(current.db)
+        desk_ok = bool(desk_tab and desk_tab.get("logged_in"))
         return {
             "execution_mode": current.execution_mode,
+            "allow_testnet_entries": current.allow_testnet_entries,
             "live_trading_armed": current.live_trading_armed,
             "binance_credentials_configured": bool(key and secret),
+            "binance_demo_api_key_masked": mask_api_key(key) if (key and secret) else "",
+            "remote_readonly": _is_remote_readonly(request),
+            "remote": _remote_status(),
             "binance": binance,
             "live_feed": {
                 "status": "ok" if live_health.get("connected") else "connecting",
@@ -356,6 +686,20 @@ def create_app(config=None, transport=None, binance_interval=0.45):
                 "status": "ok" if (current.telegram_token and current.telegram_chat_id) else "unconfigured",
             },
             "ai": ai_health,
+            "chatgpt_web": {
+                "status": "ok" if desk_ok else ("needs_login" if desk_tab else "closed"),
+                "url": CHATGPT_WEB_URL,
+                "desktop_tab": desk_tab,
+                "detail": (
+                    f"Tab ChatGPT tích hợp đã đăng nhập · {len((desk_tab or {}).get('threads') or {})} mã có session riêng"
+                    if desk_ok
+                    else (
+                        "Tab ChatGPT đang mở nhưng chưa đăng nhập — hãy đăng nhập 1 lần ở Tab ChatGPT"
+                        if desk_tab
+                        else "Chưa mở ứng dụng Desktop (lca.cockpit_desktop)"
+                    )
+                ),
+            },
         }
 
     @app.get("/api/market/overview")
@@ -421,15 +765,38 @@ def create_app(config=None, transport=None, binance_interval=0.45):
 
     @app.get("/api/automation")
     async def automation_status():
+        current = settings()
+        watchlist = list(current.watchlist())
         rows = state.automation.get("results", [])
+        hydrated = False
+        if not rows and not state.automation.get("cycle_running"):
+            rows = state.store.latest_analysis_summary(watchlist)
+            hydrated = bool(rows)
         executions = state.store.executions([row["id"] for row in rows if row.get("id")])
         return {
             **state.automation,
-            "symbols": list(settings().watchlist()),
+            "hydrated_from_history": hydrated,
+            "ai_provider": current.ai_provider,
+            "active_ai_model": current.active_ai_model(),
+            "ai_periodic_scope": current.ai_periodic_scope,
+            "symbols": watchlist,
             "results": [{**row, "execution": executions.get(row.get("id"))} for row in rows],
             "open_symbols": [p["symbol"] for p in state.store.list_positions(status="OPEN")],
             "auto_trade": state.store.trader_account()["auto_trade"],
         }
+
+    @app.post("/api/automation/run-now", status_code=202)
+    async def automation_run_now():
+        if state.automation.get("state") == "standby":
+            return {
+                "triggered": False,
+                "already_running": False,
+                "detail": "Tiến trình Monitor khác đang giữ quyền quét (worker API đang ở chế độ standby)",
+            }
+        if state.automation.get("cycle_running"):
+            return {"triggered": False, "already_running": True, "detail": "Vòng quét tự động đang chạy"}
+        state.automation_trigger.set()
+        return {"triggered": True, "already_running": False, "detail": "Đã kích hoạt vòng quét tự động ngay"}
 
     @app.get("/api/risk/status")
     async def risk_status():
@@ -630,8 +997,9 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         limit: int = Query(20, ge=1, le=100),
         offset: int = Query(0, ge=0),
         symbol: str = Query("", max_length=24),
+        decision: str = Query("", max_length=24),
     ):
-        return state.store.history(kind, limit, offset, symbol=symbol)
+        return state.store.history(kind, limit, offset, symbol=symbol, decision=decision)
 
     @app.get("/api/history/{record_id}")
     async def history_detail(record_id: str):
@@ -654,6 +1022,301 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         if session.strip():
             return state.store.session_turns(session.strip())
         return state.store.agent_turns(2**62, limit)
+
+    @app.get("/api/chatgpt-web/status")
+    async def chatgpt_web_status():
+        current = settings()
+        desk = await fetch_desktop_chatgpt_status(current.db)
+        return {
+            "url": CHATGPT_WEB_URL,
+            "desktop_tab": desk,
+            "threads": state.store.list_chatgpt_sessions(),
+            "watchlist": list(current.watchlist()),
+            "active_sessions": state.chatgpt_bridge.active_count(),
+            "recent_qa_count": len(state.store.history("agent_qa", 20)),
+        }
+
+    @app.put("/api/chatgpt-web/threads/{symbol}/project")
+    async def chatgpt_web_set_project(symbol: str, body: ChatGPTProjectRequest):
+        sym = analysis_symbol(symbol)
+        raw_url = (body.project_url or "").strip()
+        canonical = extract_chatgpt_project_url(raw_url) if raw_url else None
+        if raw_url and canonical is None:
+            raise HTTPException(
+                422,
+                "URL Project ChatGPT không hợp lệ (phải có dạng https://chatgpt.com/g/g-p-.../project)",
+            )
+        entry = state.store.set_chatgpt_project(sym, canonical, project_name=body.project_name)
+        return {"entry": entry, "threads": state.store.list_chatgpt_sessions()}
+
+    @app.post("/api/chatgpt-web/threads/{symbol}/project/auto")
+    async def chatgpt_web_auto_create_project(symbol: str):
+        current = settings()
+        sym = analysis_symbol(symbol)
+        try:
+            res = await ensure_desktop_chatgpt_project(symbol=sym, db_path=current.db)
+        except (RuntimeError, TimeoutError) as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return {
+            "result": res,
+            "entry": state.store.get_chatgpt_session(sym),
+            "threads": state.store.list_chatgpt_sessions(),
+        }
+
+    @app.post("/api/chatgpt-web/projects/sync")
+    async def chatgpt_web_sync_watchlist_projects():
+        current = settings()
+        symbols = list(current.watchlist())
+        results = []
+        created_count = 0
+        reused_count = 0
+        failed_count = 0
+        for sym in symbols:
+            try:
+                res = await ensure_desktop_chatgpt_project(symbol=sym, db_path=current.db)
+                if res.get("created"):
+                    created_count += 1
+                else:
+                    reused_count += 1
+                results.append(res)
+            except (RuntimeError, TimeoutError) as exc:
+                failed_count += 1
+                results.append({"ok": False, "symbol": sym, "error": str(exc)})
+        return {
+            "symbols": symbols,
+            "created_count": created_count,
+            "reused_count": reused_count,
+            "failed_count": failed_count,
+            "results": results,
+            "threads": state.store.list_chatgpt_sessions(),
+        }
+
+    @app.delete("/api/chatgpt-web/threads")
+    async def chatgpt_web_clear_all_threads(keep_project: bool = Query(True)):
+        current = settings()
+        return await clear_desktop_chatgpt_threads(None, db_path=current.db, keep_project=keep_project)
+
+    @app.delete("/api/chatgpt-web/threads/{symbol}")
+    async def chatgpt_web_clear_symbol_thread(symbol: str, keep_project: bool = Query(True)):
+        current = settings()
+        sym = analysis_symbol(symbol)
+        return await clear_desktop_chatgpt_threads(sym, db_path=current.db, keep_project=keep_project)
+
+    @app.post("/api/chatgpt-web/signal/apply")
+    async def chatgpt_web_signal_apply(body: ChatGPTSignalApplyRequest):
+        current = settings()
+        try:
+            return await state.chatgpt_bridge.apply_signal(
+                body.bridge_id,
+                body.raw_response,
+                market=state.market,
+                store=state.store,
+                telegram=state.telegram,
+                settings=current,
+                notify=body.notify,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except AgentError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    async def _build_qa_context_and_prompt(body: ChatGPTAutoQARequest) -> dict:
+        current = settings()
+        sym = body.symbol
+        market_ctx = None
+        trader_ctx = None
+        risk_ctx = None
+        summary_parts: list[str] = []
+
+        if body.include_market:
+            snap = await state.market.snapshot(sym)
+            regime_state = detect_regime(snap)
+            raw_plans = plans(snap, current.min_rr, regime_state["regime"])
+            filtered_plans, _ = filter_plans_by_regime(raw_plans, regime_state, snap, current.min_rr)
+            eligible, _, _ = eligible_deterministic_plans(
+                filtered_plans,
+                regime_state,
+                snap,
+                strict_mode=current.deterministic_strict,
+                futures_oi_mark_filter=current.futures_oi_mark_filter,
+            )
+            frames = snap.get("timeframes") or {}
+            market_ctx = {
+                "as_of": snap.get("as_of"),
+                "regime": regime_state,
+                "timeframes": {
+                    tf: {
+                        "last_closed_at": frame.get("last_closed_at"),
+                        "indicators": frame.get("indicators") or {},
+                        "bias": (frame.get("structure") or {}).get("bias"),
+                        "latest_event": ((frame.get("structure") or {}).get("events") or [None])[-1],
+                    }
+                    for tf, frame in frames.items()
+                    if isinstance(frame, dict)
+                },
+                "futures": {
+                    k: v
+                    for k, v in (snap.get("futures") or {}).items()
+                    if k in ("funding", "oi_context", "taker", "order_book") and v is not None
+                },
+                "eligible_plans": {
+                    pid: {
+                        "direction": p.get("direction"),
+                        "trigger_kind": p.get("trigger_kind"),
+                        "entry": p.get("entry"),
+                        "stop": p.get("stop"),
+                        "tp1": p.get("tp1"),
+                        "target": p.get("target"),
+                        "risk_reward": p.get("risk_reward"),
+                    }
+                    for pid, p in eligible.items()
+                },
+            }
+            close_15m = ((frames.get("15m") or {}).get("indicators") or {}).get("close")
+            summary_parts.append(
+                f"Thị trường {sym} (Close 15m: {close_15m} · Regime: {regime_state.get('regime')} · {len(eligible)} kịch bản đạt lọc)"
+            )
+
+        if body.include_trader:
+            t_state = await state.trader.state(max_age=0.75)
+            acc = t_state.get("account") or {}
+            summary = t_state.get("summary") or {}
+            open_pos = t_state.get("open_positions") or []
+            trader_ctx = {
+                "execution_mode": current.execution_mode,
+                "account": {
+                    "cash": acc.get("cash"),
+                    "equity": summary.get("equity"),
+                    "initial_capital": acc.get("initial_capital"),
+                    "auto_trade": acc.get("auto_trade"),
+                    "risk_profile": acc.get("risk_profile"),
+                    "max_risk_pct": acc.get("max_risk_pct"),
+                    "max_leverage": acc.get("max_leverage"),
+                    "kill_switch": acc.get("kill_switch"),
+                },
+                "open_positions": [
+                    {
+                        "symbol": p.get("symbol"),
+                        "direction": p.get("direction"),
+                        "entry": p.get("entry"),
+                        "stop": p.get("stop"),
+                        "target": p.get("target"),
+                        "mark_price": p.get("mark_price"),
+                        "unrealized_pnl": p.get("unrealized_pnl"),
+                        "tp1_hit": p.get("tp1_hit"),
+                    }
+                    for p in open_pos
+                ],
+            }
+            summary_parts.append(
+                f"Ví Trader ({current.execution_mode.upper()} · {len(open_pos)} vị thế mở)"
+            )
+
+        if body.include_risk:
+            open_positions = await state.trader.value_open_positions()
+            now_ms = time.time_ns() // 1_000_000
+            risk_ctx = evaluate_circuit_breaker(
+                state.store.trader_account(),
+                open_positions,
+                closed_stats=state.store.closed_stats(now_ms),
+                now_ms=now_ms,
+            )
+            summary_parts.append("Risk Guard")
+
+        prompt = build_qa_prompt(
+            symbol=sym,
+            question=body.question,
+            market_context=market_ctx,
+            trader_context=trader_ctx,
+            risk_context=risk_ctx,
+        )
+        return {
+            "symbol": sym,
+            "question": body.question.strip(),
+            "prompt": prompt,
+            "char_count": len(prompt),
+            "context_summary": " · ".join(summary_parts) or "Không đính kèm ngữ cảnh bổ sung",
+            "chatgpt_url": CHATGPT_WEB_URL,
+            "created_at": time.time_ns() // 1_000_000,
+        }
+
+    @app.post("/api/chatgpt-web/auto/signal", status_code=202)
+    async def chatgpt_web_auto_signal(body: ChatGPTAutoSignalRequest):
+        current = settings()
+        try:
+            return await state.chatgpt_auto.start_signal_job(
+                symbol=body.symbol,
+                notify=body.notify,
+                settings=current,
+                market=state.market,
+                store=state.store,
+                bridge=state.chatgpt_bridge,
+                telegram=state.telegram,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/chatgpt-web/auto/qa", status_code=202)
+    async def chatgpt_web_auto_qa(body: ChatGPTAutoQARequest):
+        current = settings()
+        prep = await _build_qa_context_and_prompt(body)
+        try:
+            return await state.chatgpt_auto.start_qa_job(
+                symbol=prep["symbol"],
+                question=prep["question"],
+                prompt=prep["prompt"],
+                prep=prep,
+                store=state.store,
+                db_path=current.db,
+            )
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/chatgpt-web/auto/{job_id}")
+    async def chatgpt_web_auto_status(job_id: str):
+        job = state.chatgpt_auto.get_job(job_id)
+        if not job:
+            raise HTTPException(404, "Không tìm thấy phiên Tab ChatGPT")
+        return job
+
+    @app.post("/api/chatgpt-web/auto/{job_id}/cancel")
+    async def chatgpt_web_auto_cancel(job_id: str):
+        try:
+            return await state.chatgpt_auto.cancel_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/chatgpt-web/qa/history")
+    async def chatgpt_web_qa_history(
+        symbol: str = Query("", max_length=24),
+        limit: int = Query(20, ge=1, le=50),
+    ):
+        rows = state.store.history("agent_qa", limit, 0, symbol=symbol)
+        items = []
+        for row in rows:
+            detail = state.store.get(row["id"])
+            payload = (detail or {}).get("payload") or {}
+            items.append({
+                "id": row["id"],
+                "symbol": row["symbol"],
+                "created_at": row["created_at"],
+                "question": payload.get("question") or "",
+                "answer": payload.get("answer") or "",
+                "prompt": payload.get("prompt") or "",
+                "model": payload.get("model") or CHATGPT_WEB_MODEL_LABEL,
+            })
+        return items
+
+    @app.delete("/api/chatgpt-web/qa/{record_id}", status_code=204)
+    async def chatgpt_web_qa_delete(record_id: str):
+        if not state.store.delete_record(record_id, kind="agent_qa"):
+            raise HTTPException(404, "Không tìm thấy bản ghi hỏi đáp")
 
     @app.delete("/api/logs", status_code=204)
     async def delete_logs():
@@ -809,6 +1472,106 @@ def create_app(config=None, transport=None, binance_interval=0.45):
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
         return {"position": closed, "state": await state.trader.state()}
+
+    @app.get("/api/preflight/check")
+    async def preflight_check():
+        current = settings()
+        return await run_preflight_checks(
+            http=state.http,
+            settings=current,
+            llm=state.llm,
+            env_path=state.env_path,
+        )
+
+    @app.post("/api/preflight/install", status_code=202)
+    async def preflight_install(body: PreflightInstallRequest):
+        current = settings()
+
+        def _after_install(installed_ids: list[str]):
+            if "cloudflared" in installed_ids:
+                mgr = getattr(state, "remote_manager", None)
+                if mgr is not None and mgr.snapshot().get("status") == "missing_cloudflared":
+                    mgr.stop()
+                    mgr.start()
+
+        try:
+            return await state.preflight.start_install(
+                body.items,
+                http=state.http,
+                settings=current,
+                llm=state.llm,
+                env_path=state.env_path,
+                on_after_install=_after_install,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/preflight/install/{job_id}")
+    async def preflight_install_status(job_id: str):
+        job = state.preflight.get_job(job_id)
+        if not job:
+            raise HTTPException(404, "Không tìm thấy tiến trình cài đặt")
+        return job
+
+    @app.get("/api/binance/demo")
+    async def get_binance_demo():
+        return _demo_status_payload(settings())
+
+    @app.post("/api/binance/demo/test")
+    async def test_binance_demo(body: BinanceDemoTestRequest):
+        current = settings()
+        existing_key, existing_secret = _demo_credentials(current)
+        key = (body.api_key or "").strip() or existing_key
+        secret = (body.api_secret or "").strip() or existing_secret
+        return await _probe_binance_demo(key, secret)
+
+    @app.put("/api/binance/demo")
+    async def update_binance_demo(body: BinanceDemoConfigRequest):
+        async with settings_lock:
+            current = settings()
+            existing_key, existing_secret = _demo_credentials(current)
+            if body.clear_credentials:
+                next_key = ""
+                next_secret = ""
+            else:
+                next_key = (body.api_key or "").strip() if body.api_key is not None and body.api_key.strip() else existing_key
+                next_secret = (body.api_secret or "").strip() if body.api_secret is not None and body.api_secret.strip() else existing_secret
+                if (body.api_key and body.api_key.strip()) and not next_secret:
+                    raise HTTPException(422, "Vui lòng nhập kèm Binance Demo API Secret khi thay đổi API Key")
+
+            # Always keep Binance Demo (testnet) mode; never fall back to fake paper wallet.
+            next_mode: Literal["paper", "testnet", "live"] = "testnet"
+            next_allow_entries = bool(body.enabled and body.allow_entries and next_key and next_secret)
+
+            check_result = None
+            if body.verify and not body.clear_credentials and body.enabled:
+                check_result = await _probe_binance_demo(next_key, next_secret)
+
+            if state.env_path is not None:
+                persist_env_updates(
+                    {
+                        "EXECUTION_MODE": next_mode,
+                        "ALLOW_TESTNET_ENTRIES": "true" if next_allow_entries else "false",
+                        "BINANCE_TESTNET_API_KEY": next_key,
+                        "BINANCE_TESTNET_API_SECRET": next_secret,
+                    },
+                    env_path=state.env_path,
+                )
+
+            reconcile_summary = await _apply_execution_runtime(
+                execution_mode=next_mode,
+                allow_testnet_entries=next_allow_entries,
+                testnet_api_key=next_key,
+                testnet_api_secret=next_secret,
+            )
+            payload = _demo_status_payload(settings())
+            return {
+                **payload,
+                "check": check_result,
+                "reconcile": reconcile_summary,
+            }
 
     @app.get("/api/settings")
     async def get_settings():

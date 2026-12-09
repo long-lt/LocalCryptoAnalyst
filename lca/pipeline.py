@@ -38,12 +38,20 @@ class Pipeline:
         self.agent_council = agent_council
 
     async def analyze(self, symbol, settings, universe=None, on_step=None, *, periodic=False, sleeve=_SLEEVE_UNSET, rotation=None):
-        _ = periodic
         symbol = analysis_symbol(symbol)
         session = uuid4().hex
-        return await self._analyze(symbol, settings, universe, on_step, session=session, sleeve=sleeve, rotation=rotation)
+        return await self._analyze(
+            symbol,
+            settings,
+            universe,
+            on_step,
+            session=session,
+            periodic=periodic,
+            sleeve=sleeve,
+            rotation=rotation,
+        )
 
-    async def _analyze(self, symbol, settings, universe, on_step, *, session, sleeve=_SLEEVE_UNSET, rotation=None):
+    async def _analyze(self, symbol, settings, universe, on_step, *, session, periodic=False, sleeve=_SLEEVE_UNSET, rotation=None):
         trace = []
         if sleeve is _SLEEVE_UNSET:
             active_sleeve = None
@@ -92,21 +100,23 @@ class Pipeline:
                 dur = f" ({duration_ms / 1000:.1f}s)" if duration_ms is not None else ""
                 self.store.add_log(symbol, stage, f"{title}{dur}: {summary}", level=level)
 
-        def method(key, status, summary=""):
-            emit("method:" + key, METHOD_TITLES[key], "method", status, summary)
+        def method(key, status, summary="", duration_ms=None):
+            emit("method:" + key, METHOD_TITLES[key], "method", status, summary, duration_ms=duration_ms)
 
         def frames_ready(frames):
+            t_ta = time.monotonic()
             micro = frames.get("15m", {})
             ind = micro.get("indicators", {})
-            method(
-                "trend",
-                "done",
-                " · ".join(f"{tf.upper()} {frame['indicators'].get('trend', '—')}" for tf, frame in frames.items()),
-            )
             method("momentum", "done", f"RSI14 {ind.get('rsi14', '—')} · MACD histogram {ind.get('macd_histogram', '—')}")
             method("structure", "done", f"Hỗ trợ {ind.get('support', '—')} · Kháng cự {ind.get('resistance', '—')}")
             if any((f or {}).get("technicals") for f in frames.values()):
                 method("technicals", "done", format_technicals_summary(frames))
+            method(
+                "trend",
+                "done",
+                " · ".join(f"{tf.upper()} {frame['indicators'].get('trend', '—')}" for tf, frame in frames.items()),
+                duration_ms=int((time.monotonic() - t_ta) * 1000),
+            )
             method("futures", "running")
 
         result = {
@@ -162,6 +172,7 @@ class Pipeline:
                 duration_ms=int((time.monotonic() - t0) * 1000),
             )
 
+            t_regime = time.monotonic()
             method("regime", "running")
             regime_state = detect_regime(market)
             method("regime", "done", regime_state["regime"])
@@ -182,7 +193,9 @@ class Pipeline:
                 "done" if regime_state["tradable"] else "blocked",
                 " · ".join(regime_state.get("reasons") or ()),
                 details=regime_state,
+                duration_ms=int((time.monotonic() - t_regime) * 1000),
             )
+            t_selector = time.monotonic()
             proposals, selector_notes = filter_plans_by_regime(
                 raw_proposals, regime_state, market, settings.min_rr, sleeve=active_sleeve
             )
@@ -198,6 +211,7 @@ class Pipeline:
                     "done" if proposals else "blocked",
                     " | ".join(selector_notes),
                     details={"raw_plans": list(raw_proposals), "eligible_plans": list(proposals), "notes": selector_notes},
+                    duration_ms=int((time.monotonic() - t_selector) * 1000),
                 )
             method("plans", "done", ", ".join(proposals) or "Không có kịch bản hợp lệ")
             method("decision", "running")
@@ -226,6 +240,7 @@ class Pipeline:
         model_label = settings.active_ai_model() if hasattr(settings, "active_ai_model") else "Deterministic Core"
         result["model"] = model_label
 
+        t_det = time.monotonic()
         eligible_proposals, det_notes, det_blocks = eligible_deterministic_plans(
             proposals,
             regime_state,
@@ -246,16 +261,32 @@ class Pipeline:
                 else "; ".join(issues or det_blocks or ["Không có kịch bản đạt lọc"])
             ),
             details={"strict_mode": strict_mode, "futures_oi_mark_filter": fut_filter, "notes": det_notes},
+            duration_ms=int((time.monotonic() - t_det) * 1000),
         )
 
+        periodic_scope = getattr(settings, "ai_periodic_scope", "eligible")
+        if periodic:
+            if periodic_scope == "all":
+                should_run_ai = not issues
+            elif periodic_scope == "candidates":
+                should_run_ai = not issues and bool(proposals)
+            else:
+                should_run_ai = det_ready
+        else:
+            should_run_ai = det_ready or (not issues and ai_provider == "chatgpt_web")
         if ai_provider != "off":
-            if det_ready:
+            if should_run_ai:
                 council = self.agent_council or AgentCouncil(LLMClient(store=self.store))
                 method("ai", "running", f"Đang chạy {model_label}…")
+                t_ai = time.monotonic()
+                ai_step_t = [t_ai]
 
                 def on_ai_event(role, st, msg):
                     title = "AI Analyst" if role == "analyst" else "AI Critic"
-                    emit(f"ai_{role}", title, "ai", st, msg)
+                    dur = int((time.monotonic() - ai_step_t[0]) * 1000) if st in ("done", "error", "blocked") else None
+                    emit(f"ai_{role}", title, "ai", st, msg, duration_ms=dur)
+                    if st in ("done", "error", "blocked") or st == "running":
+                        ai_step_t[0] = time.monotonic()
 
                 try:
                     ai_res = await council.run(
@@ -266,17 +297,23 @@ class Pipeline:
                         proposals=eligible_proposals,
                         settings=settings,
                         on_event=on_ai_event,
+                        deterministic_blocks=det_blocks,
                     )
                     result["attempts"] = ai_res["attempts"]
                     decision = ai_res["decision"]
                     result["summary"] = ai_res["summary"]
                     result["decision_mode"] = "ai_agent"
-                    result["prompt_version"] = AGENT_PROMPT_VERSION
+                    if ai_provider == "chatgpt_web":
+                        from .chatgpt_web import CHATGPT_WEB_PROMPT_VERSION
+
+                        result["prompt_version"] = CHATGPT_WEB_PROMPT_VERSION
+                    else:
+                        result["prompt_version"] = AGENT_PROMPT_VERSION
                     method("ai", "done", f"{decision['direction']} · {decision.get('ai_verdict') or '—'}")
                 except AgentError as exc:
                     self.store.add_log(symbol, "AI", f"AI Agent không khả dụng ({exc})", level="WARN")
                     method("ai", "error", str(exc))
-                    emit("ai_fallback", "AI Agent", "ai", "error", str(exc))
+                    emit("ai_fallback", "AI Agent", "ai", "error", str(exc), duration_ms=int((time.monotonic() - t_ai) * 1000))
                     if getattr(settings, "ai_fallback_to_deterministic", True):
                         decision = decide_deterministic(
                             proposals,
@@ -337,6 +374,7 @@ class Pipeline:
             )
             result["summary"] = deterministic_summary(symbol, decision, regime_state, market)
 
+        t_gate = time.monotonic()
         if decision["direction"] != "NO TRADE":
             try:
                 if await self.market.client.clock() >= decision["expires_at"]:
@@ -386,7 +424,15 @@ class Pipeline:
             else "Quyết định NO TRADE" + (f" · {'; '.join(decision['unresolved_issues'])}" if decision["unresolved_issues"] else "")
         )
         method("decision", "done", gate_summary)
-        emit("gate", "Gate kiểm chứng & Quyết định cuối cùng", "gate", "done" if gate_ok else "blocked", gate_summary)
+        emit(
+            "gate",
+            "Gate kiểm chứng & Quyết định cuối cùng",
+            "gate",
+            "done" if gate_ok else "blocked",
+            gate_summary,
+            duration_ms=int((time.monotonic() - t_gate) * 1000),
+        )
+        result["duration_ms"] = max(0, (time.time_ns() // 1_000_000) - result["started_at"])
         result["decision"] = decision
         result["id"] = self.store.save("analysis", symbol, result)
         return result

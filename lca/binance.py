@@ -10,7 +10,9 @@ import httpx
 
 VENUE = "Binance USDⓈ-M Futures"
 MAINNET_URL = "https://fapi.binance.com"
-TESTNET_URL = "https://testnet.binancefuture.com"
+TESTNET_URL = "https://demo-fapi.binance.com"
+OI_CURRENT_ROUTE = "/fapi/v1/openInterest"
+OI_HISTORY_ROUTE = "/futures/data/openInterestHist"
 BASE_URL = MAINNET_URL
 INTERVALS = {"15m": 900_000, "1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}
 ANALYSIS_SYMBOLS = (
@@ -156,7 +158,9 @@ class Binance:
                         raise DataError("Binance đang giới hạn yêu cầu")
                     self.next_request = time.monotonic() + self.min_interval
             try:
-                response = await self.http.get(self.base_url + route, params=params)
+                # Keep both public OI series on the same market. Signed requests use the broker URL.
+                base = MAINNET_URL if self.base_url == TESTNET_URL and route in (OI_CURRENT_ROUTE, OI_HISTORY_ROUTE) else self.base_url
+                response = await self.http.get(base + route, params=params)
                 self._update_rate_limit(response)
                 response.raise_for_status()
                 value = response.json()

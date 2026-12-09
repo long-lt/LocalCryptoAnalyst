@@ -1,6 +1,7 @@
 """Multi-provider AI Agent Council (Analyst Selector + Critic Reviewer) with deterministic hard gates."""
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 import json
 import re
@@ -219,11 +220,12 @@ def _ollama_model_matches(configured: str, available: list[str]) -> bool:
 
 
 class LLMClient:
-    """Unified async JSON completion client for Ollama, OpenAI-compatible, and Gemini APIs."""
+    """Unified async JSON completion client for Ollama, OpenAI-compatible, Gemini, and ChatGPT Web."""
 
-    def __init__(self, http: httpx.AsyncClient | None = None, store=None):
+    def __init__(self, http: httpx.AsyncClient | None = None, store=None, chatgpt_web_caller=None):
         self.http = http
         self.store = store
+        self.chatgpt_web_caller = chatgpt_web_caller
 
     async def _post(self, url: str, *, json_body: dict, headers: dict[str, str], timeout: float) -> httpx.Response:
         if self.http is not None:
@@ -309,6 +311,32 @@ class LLMClient:
                 "status": "configured" if configured else "missing_key",
                 "model": model_label,
                 "detail": "Đã cấu hình (chưa gửi request kiểm tra trực tiếp)" if configured else "Thiếu GEMINI_API_KEY trong .env",
+            }
+
+        if provider == "chatgpt_web":
+            from .cockpit_desktop import fetch_desktop_chatgpt_status
+
+            desk = await fetch_desktop_chatgpt_status(getattr(settings, "db", None))
+            if desk is not None:
+                ok = bool(desk.get("logged_in"))
+                thread_count = len(desk.get("threads") or {})
+                return {
+                    "provider": "chatgpt_web",
+                    "status": "ok" if ok else "unavailable",
+                    "model": model_label,
+                    "base_url": "https://chatgpt.com/",
+                    "detail": (
+                        f"Tab ChatGPT tích hợp đã đăng nhập · {thread_count} session riêng theo mã"
+                        if ok
+                        else "Tab ChatGPT đang mở nhưng chưa đăng nhập — hãy đăng nhập 1 lần ở Tab ChatGPT"
+                    ),
+                }
+            return {
+                "provider": "chatgpt_web",
+                "status": "unavailable",
+                "model": model_label,
+                "base_url": "https://chatgpt.com/",
+                "detail": "Chưa mở ứng dụng Desktop (Tab ChatGPT tích hợp) — mở Desktop App và đăng nhập 1 lần",
             }
 
         return {"provider": str(provider), "status": "unavailable", "model": model_label}
@@ -508,6 +536,112 @@ class LLMClient:
             raise last_err or AgentError(f"Vai trò {role} thất bại")
         return parsed.model_dump()
 
+    async def complete_chatgpt_web_council(
+        self,
+        settings: Settings,
+        *,
+        symbol: str,
+        packet: dict,
+        deterministic_blocks: list[str] | None = None,
+        session: str,
+        source: str = "pipeline",
+        on_status: Callable[[str, str], None] | None = None,
+    ) -> tuple[dict, dict]:
+        """Run one ChatGPT Web Incognito session returning combined Analyst + Critic JSON."""
+        from .chatgpt_web import (
+            CHATGPT_WEB_MODEL_LABEL,
+            ChatGPTWebCouncilOutput,
+            build_signal_council_prompt,
+        )
+        from .cockpit_desktop import ask_desktop_chatgpt
+
+        prompt = build_signal_council_prompt(symbol, packet, deterministic_blocks=deterministic_blocks)
+        started_at = time.time_ns() // 1_000_000
+        t0 = time.monotonic()
+        raw_text = ""
+        last_err: AgentError | None = None
+        parsed: ChatGPTWebCouncilOutput | None = None
+
+        call_timeout = float(getattr(settings, "ai_timeout", 60.0))
+        try:
+            if self.chatgpt_web_caller is not None:
+                res = self.chatgpt_web_caller(prompt, settings)
+                raw_text = await asyncio.wait_for(res, timeout=call_timeout) if hasattr(res, "__await__") else str(res)
+            else:
+                desk_res = await asyncio.wait_for(
+                    ask_desktop_chatgpt(
+                        symbol=symbol,
+                        prompt=prompt,
+                        timeout_seconds=call_timeout,
+                        db_path=getattr(settings, "db", None),
+                    ),
+                    timeout=call_timeout,
+                )
+                raw_text = str(desk_res.get("reply") or "")
+            parsed = validate_schema_output(raw_text, ChatGPTWebCouncilOutput)
+        except AgentError as exc:
+            last_err = exc
+        except (RuntimeError, TimeoutError, ValueError, OSError) as exc:
+            last_err = AgentError(f"Tab ChatGPT tích hợp lỗi: {exc}")
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        if last_err is not None or parsed is None:
+            if self.store is not None:
+                self.store.save_agent_turn(
+                    session,
+                    symbol,
+                    source,
+                    CHATGPT_WEB_MODEL_LABEL,
+                    "chatgpt_web",
+                    "council",
+                    started_at,
+                    elapsed_ms,
+                    {
+                        "instructions": "ChatGPT Desktop Tab Council",
+                        "input": packet,
+                        "output": raw_text[:2000],
+                        "error": str(last_err),
+                    },
+                )
+            raise last_err or AgentError("Tab ChatGPT tích hợp không trả về kết quả hợp lệ")
+
+        analyst_dict = parsed.analyst.model_dump()
+        reviewer_dict = parsed.reviewer.model_dump()
+        if self.store is not None:
+            self.store.save_agent_turn(
+                session,
+                symbol,
+                source,
+                CHATGPT_WEB_MODEL_LABEL,
+                "chatgpt_web",
+                "analyst",
+                started_at,
+                elapsed_ms,
+                {
+                    "instructions": ANALYST_SYSTEM_PROMPT,
+                    "input": packet,
+                    "output": analyst_dict,
+                    "error": None,
+                },
+            )
+            self.store.save_agent_turn(
+                session,
+                symbol,
+                source,
+                CHATGPT_WEB_MODEL_LABEL,
+                "chatgpt_web",
+                "critic",
+                started_at,
+                elapsed_ms,
+                {
+                    "instructions": CRITIC_SYSTEM_PROMPT,
+                    "input": {"analyst_proposal": analyst_dict},
+                    "output": reviewer_dict,
+                    "error": None,
+                },
+            )
+        return analyst_dict, reviewer_dict
+
 
 def _validate_analyst_against_proposals(
     analyst: dict,
@@ -661,9 +795,51 @@ class AgentCouncil:
         proposals: dict,
         settings: Settings,
         on_event: Callable[[str, str, str], None] | None = None,
+        deterministic_blocks: list[str] | None = None,
     ) -> dict:
         packet = build_evidence_packet(symbol, market, regime_state, proposals)
         valid_ids = set(packet["valid_evidence_ids"])
+
+        if getattr(settings, "ai_provider", "off") == "chatgpt_web":
+            if on_event:
+                on_event("analyst", "running", "Đang gửi dữ liệu phân tích qua Tab ChatGPT tích hợp…")
+            raw_analyst, reviewer = await self.client.complete_chatgpt_web_council(
+                settings,
+                symbol=symbol,
+                packet=packet,
+                deterministic_blocks=deterministic_blocks,
+                session=session,
+                on_status=(
+                    (lambda _st, msg: on_event("analyst", "running", msg))
+                    if on_event
+                    else None
+                ),
+            )
+            analyst, gate_violations, _ = _validate_analyst_against_proposals(
+                raw_analyst, proposals, valid_ids
+            )
+            if gate_violations and reviewer.get("verdict") == "ACCEPT":
+                reviewer = {
+                    **reviewer,
+                    "verdict": "REJECT",
+                    "blocking_issues": list(dict.fromkeys([*reviewer.get("blocking_issues", []), *gate_violations])),
+                }
+            if on_event:
+                choice = analyst.get("plan_id") or analyst.get("direction")
+                on_event("analyst", "done", f"ChatGPT Analyst chọn {choice} ({analyst.get('confidence')})")
+                on_event("critic", "done", f"ChatGPT Critic kết luận {reviewer.get('verdict')}")
+            attempts = [
+                {
+                    "attempt": 1,
+                    "analyst": analyst,
+                    "reviewer": reviewer,
+                    "gate_violations": gate_violations,
+                }
+            ]
+            decision = lock_agent_decision(proposals, attempts, regime_state, market)
+            summary = agent_summary(symbol, decision, regime_state, attempts)
+            return {"attempts": attempts, "decision": decision, "summary": summary}
+
         max_attempts = 1 + int(getattr(settings, "ai_max_revisions", 1))
         attempts: list[dict] = []
         revision_feedback: dict | None = None

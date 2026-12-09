@@ -115,6 +115,7 @@ class Store:
                 ON trader_positions(status, opened_at DESC);
                 CREATE INDEX IF NOT EXISTS trader_positions_closed_at
                 ON trader_positions(status, closed_at);
+                CREATE TABLE IF NOT EXISTS close_intents (client_order_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS order_intents (
                     analysis_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, direction TEXT NOT NULL,
                     client_order_id TEXT NOT NULL, status TEXT NOT NULL, note TEXT,
@@ -134,6 +135,32 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS process_logs_lookup
                 ON process_logs(symbol, id DESC);
+                CREATE TABLE IF NOT EXISTS chatgpt_symbol_sessions (
+                    symbol TEXT PRIMARY KEY,
+                    project_name TEXT NOT NULL,
+                    project_url TEXT,
+                    active_session_url TEXT,
+                    session_index INTEGER NOT NULL DEFAULT 1,
+                    turns_in_session INTEGER NOT NULL DEFAULT 0,
+                    total_turns INTEGER NOT NULL DEFAULT 0,
+                    rotated_count INTEGER NOT NULL DEFAULT 0,
+                    last_rotated_reason TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chatgpt_session_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    project_url TEXT,
+                    session_url TEXT NOT NULL,
+                    session_index INTEGER NOT NULL,
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    reason TEXT,
+                    created_at INTEGER NOT NULL,
+                    closed_at INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS chatgpt_session_history_lookup
+                ON chatgpt_session_history(symbol, id DESC);
             """)
             db.execute("BEGIN IMMEDIATE")
             cols = {row["name"] for row in db.execute("PRAGMA table_info(records)")}
@@ -244,20 +271,348 @@ class Store:
             ))
         return record_id
 
-    def history(self, kind, limit, offset=0, symbol=""):
-        sym = (symbol or "").strip().upper()
+    def get_chatgpt_session(self, symbol: str) -> dict | None:
+        sym = str(symbol or "").strip().upper()
+        if not sym:
+            return None
         with self.connection() as db:
-            if sym:
-                return [dict(row) for row in db.execute("""
-                    SELECT id, kind, symbol, created_at,
-                        COALESCE(decision, CASE WHEN typeof(payload) = 'text' THEN json_extract(payload, '$.decision.direction') END) AS decision
-                    FROM records WHERE kind=? AND symbol=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
-                """, (kind, sym, limit, offset))]
-            return [dict(row) for row in db.execute("""
-                SELECT id, kind, symbol, created_at,
-                    COALESCE(decision, CASE WHEN typeof(payload) = 'text' THEN json_extract(payload, '$.decision.direction') END) AS decision
-                FROM records WHERE kind=? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
-            """, (kind, limit, offset))]
+            row = db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone()
+            return dict(row) if row else None
+
+    def list_chatgpt_sessions(self) -> dict[str, dict]:
+        with self.connection() as db:
+            rows = db.execute("SELECT * FROM chatgpt_symbol_sessions ORDER BY symbol ASC").fetchall()
+            out: dict[str, dict] = {}
+            for row in rows:
+                item = dict(row)
+                hist = [
+                    dict(h)
+                    for h in db.execute(
+                        "SELECT id, session_url, session_index, turns, status, reason, created_at, closed_at "
+                        "FROM chatgpt_session_history WHERE symbol=? ORDER BY id DESC LIMIT 10",
+                        (item["symbol"],),
+                    )
+                ]
+                item["history"] = hist
+                out[item["symbol"]] = item
+            return out
+
+    def set_chatgpt_project(self, symbol: str, project_url: str | None, *, project_name: str | None = None) -> dict:
+        sym = str(symbol or "").strip().upper()
+        now_ms = time.time_ns() // 1_000_000
+        pname = (project_name or f"LCA - {sym}").strip() or f"LCA - {sym}"
+        purl = str(project_url or "").strip() or None
+        with self.connection() as db:
+            existing = db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone()
+            if existing:
+                # If project URL changed, close old active session so next turn starts fresh inside the new project.
+                old_purl = existing["project_url"]
+                reset_session = purl is not None and old_purl != purl
+                if reset_session and existing["active_session_url"]:
+                    db.execute(
+                        "UPDATE chatgpt_session_history SET status='project_changed', reason=?, closed_at=? "
+                        "WHERE symbol=? AND session_url=? AND status='active'",
+                        ("Chuyển sang Project mới", now_ms, sym, existing["active_session_url"]),
+                    )
+                db.execute(
+                    """
+                    UPDATE chatgpt_symbol_sessions
+                    SET project_name=?,
+                        project_url=?,
+                        active_session_url=CASE WHEN ? THEN NULL ELSE active_session_url END,
+                        turns_in_session=CASE WHEN ? THEN 0 ELSE turns_in_session END,
+                        updated_at=?
+                    WHERE symbol=?
+                    """,
+                    (pname, purl, 1 if reset_session else 0, 1 if reset_session else 0, now_ms, sym),
+                )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO chatgpt_symbol_sessions (
+                        symbol, project_name, project_url, active_session_url,
+                        session_index, turns_in_session, total_turns, rotated_count, last_rotated_reason, updated_at
+                    ) VALUES (?, ?, ?, NULL, 1, 0, 0, 0, NULL, ?)
+                    """,
+                    (sym, pname, purl, now_ms),
+                )
+            return dict(db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone())
+
+    def record_chatgpt_turn(
+        self,
+        symbol: str,
+        session_url: str,
+        *,
+        project_url: str | None = None,
+        project_name: str | None = None,
+    ) -> dict:
+        sym = str(symbol or "").strip().upper()
+        now_ms = time.time_ns() // 1_000_000
+        surl = str(session_url or "").strip()
+        purl = str(project_url or "").strip() or None
+        pname = (project_name or f"LCA - {sym}").strip() or f"LCA - {sym}"
+        with self.connection() as db:
+            existing = db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone()
+            if existing:
+                eff_project_url = purl or existing["project_url"]
+                eff_project_name = project_name.strip() if (project_name and project_name.strip()) else existing["project_name"]
+                same_session = existing["active_session_url"] == surl
+                turns_in_session = int(existing["turns_in_session"]) + 1 if same_session else 1
+                total_turns = int(existing["total_turns"]) + 1
+                session_index = int(existing["session_index"])
+                db.execute(
+                    """
+                    UPDATE chatgpt_symbol_sessions
+                    SET project_name=?, project_url=?, active_session_url=?,
+                        turns_in_session=?, total_turns=?, updated_at=?
+                    WHERE symbol=?
+                    """,
+                    (eff_project_name, eff_project_url, surl, turns_in_session, total_turns, now_ms, sym),
+                )
+                hist = db.execute(
+                    "SELECT id FROM chatgpt_session_history WHERE symbol=? AND session_url=? AND status='active' ORDER BY id DESC LIMIT 1",
+                    (sym, surl),
+                ).fetchone()
+                if hist:
+                    db.execute(
+                        "UPDATE chatgpt_session_history SET turns=?, project_url=? WHERE id=?",
+                        (turns_in_session, eff_project_url, hist["id"]),
+                    )
+                else:
+                    db.execute(
+                        """
+                        INSERT INTO chatgpt_session_history (
+                            symbol, project_url, session_url, session_index, turns, status, reason, created_at, closed_at
+                        ) VALUES (?, ?, ?, ?, ?, 'active', NULL, ?, NULL)
+                        """,
+                        (sym, eff_project_url, surl, session_index, turns_in_session, now_ms),
+                    )
+            else:
+                db.execute(
+                    """
+                    INSERT INTO chatgpt_symbol_sessions (
+                        symbol, project_name, project_url, active_session_url,
+                        session_index, turns_in_session, total_turns, rotated_count, last_rotated_reason, updated_at
+                    ) VALUES (?, ?, ?, ?, 1, 1, 1, 0, NULL, ?)
+                    """,
+                    (sym, pname, purl, surl, now_ms),
+                )
+                db.execute(
+                    """
+                    INSERT INTO chatgpt_session_history (
+                        symbol, project_url, session_url, session_index, turns, status, reason, created_at, closed_at
+                    ) VALUES (?, ?, ?, 1, 1, 'active', NULL, ?, NULL)
+                    """,
+                    (sym, purl, surl, now_ms),
+                )
+            return dict(db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone())
+
+    def rotate_chatgpt_session(self, symbol: str, reason: str) -> dict | None:
+        """Close the current active session due to ChatGPT length/limit and prepare a new session inside the same Project."""
+        sym = str(symbol or "").strip().upper()
+        now_ms = time.time_ns() // 1_000_000
+        with self.connection() as db:
+            existing = db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone()
+            if not existing:
+                return None
+            if existing["active_session_url"]:
+                db.execute(
+                    """
+                    UPDATE chatgpt_session_history
+                    SET status='limit_reached', reason=?, closed_at=?
+                    WHERE symbol=? AND session_url=? AND status='active'
+                    """,
+                    (reason, now_ms, sym, existing["active_session_url"]),
+                )
+            db.execute(
+                """
+                UPDATE chatgpt_symbol_sessions
+                SET active_session_url=NULL,
+                    session_index=session_index + 1,
+                    turns_in_session=0,
+                    rotated_count=rotated_count + 1,
+                    last_rotated_reason=?,
+                    updated_at=?
+                WHERE symbol=?
+                """,
+                (reason, now_ms, sym),
+            )
+            return dict(db.execute("SELECT * FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,)).fetchone())
+
+    def clear_chatgpt_session(self, symbol: str | None = None, *, keep_project: bool = True) -> int:
+        now_ms = time.time_ns() // 1_000_000
+        with self.connection() as db:
+            if symbol is None or not str(symbol).strip():
+                if keep_project:
+                    db.execute(
+                        "UPDATE chatgpt_session_history SET status='reset', reason='Manual reset', closed_at=? WHERE status='active'",
+                        (now_ms,),
+                    )
+                    cur = db.execute(
+                        "UPDATE chatgpt_symbol_sessions SET active_session_url=NULL, turns_in_session=0, updated_at=?",
+                        (now_ms,),
+                    )
+                    return cur.rowcount
+                db.execute("DELETE FROM chatgpt_session_history")
+                cur = db.execute("DELETE FROM chatgpt_symbol_sessions")
+                return cur.rowcount
+            sym = str(symbol).strip().upper()
+            if keep_project:
+                db.execute(
+                    "UPDATE chatgpt_session_history SET status='reset', reason='Manual reset', closed_at=? WHERE symbol=? AND status='active'",
+                    (now_ms, sym),
+                )
+                cur = db.execute(
+                    "UPDATE chatgpt_symbol_sessions SET active_session_url=NULL, turns_in_session=0, updated_at=? WHERE symbol=?",
+                    (now_ms, sym),
+                )
+                return cur.rowcount
+            db.execute("DELETE FROM chatgpt_session_history WHERE symbol=?", (sym,))
+            cur = db.execute("DELETE FROM chatgpt_symbol_sessions WHERE symbol=?", (sym,))
+            return cur.rowcount
+
+    def save_agent_qa_record(
+        self,
+        symbol: str,
+        payload: dict,
+        *,
+        source: str,
+        model: str,
+        provider: str,
+        role: str,
+        started_at: int,
+        elapsed_ms: int,
+        transcript: dict,
+    ) -> str:
+        """Atomically persist an agent_qa record and its agent_turn transcript in one SQLite transaction."""
+        record_id = uuid4().hex
+        now_ms = time.time_ns() // 1_000_000
+        session = f"qa-{record_id}"
+        prompt_sha = hashlib.sha256(transcript["instructions"].encode()).hexdigest()
+        with self.connection() as db:
+            db.execute(
+                "INSERT INTO records (id, kind, symbol, created_at, payload, decision) VALUES (?, ?, ?, ?, ?, ?)",
+                (record_id, "agent_qa", symbol, now_ms, _pack(payload), None),
+            )
+            db.execute(
+                """
+                INSERT INTO agent_turns(session, symbol, source, model, provider, role, started_at,
+                                        elapsed_ms, success, transcript, prompt_sha256)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session,
+                    symbol,
+                    source,
+                    model,
+                    provider,
+                    role,
+                    started_at,
+                    elapsed_ms,
+                    transcript["error"] is None,
+                    _pack(transcript),
+                    prompt_sha,
+                ),
+            )
+        return record_id
+
+    def history(self, kind, limit, offset=0, symbol="", decision=""):
+        sym = (symbol or "").strip().upper()
+        dec_filter = (decision or "").strip().upper()
+        dec_expr = "COALESCE(decision, CASE WHEN typeof(payload) = 'text' THEN json_extract(payload, '$.decision.direction') END)"
+        clauses = ["kind=?"]
+        params: list[object] = [kind]
+        if sym:
+            clauses.append("symbol=?")
+            params.append(sym)
+        if dec_filter == "TRADE":
+            clauses.append(f"{dec_expr} IN ('LONG', 'SHORT')")
+        elif dec_filter in ("LONG", "SHORT", "NO TRADE"):
+            clauses.append(f"{dec_expr}=?")
+            params.append(dec_filter)
+        where_sql = " AND ".join(clauses)
+        cols = f"id, kind, symbol, created_at, {dec_expr} AS decision"
+        if kind == "analysis":
+            cols += ", payload"
+        with self.connection() as db:
+            rows = [
+                dict(row)
+                for row in db.execute(
+                    f"SELECT {cols} FROM records WHERE {where_sql} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (*params, limit, offset),
+                )
+            ]
+        if kind == "analysis":
+            for item in rows:
+                raw_payload = item.pop("payload", None)
+                try:
+                    payload = _unpack(raw_payload) if raw_payload is not None else {}
+                except (ValueError, zlib.error, TypeError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                summary = str(payload.get("summary") or "").strip()
+                if len(summary) > 140:
+                    summary = summary[:137].rstrip() + "…"
+                item["decision_mode"] = payload.get("decision_mode") or "deterministic"
+                item["model"] = payload.get("model") or "Deterministic Core"
+                regime = payload.get("regime")
+                item["regime"] = regime.get("regime") if isinstance(regime, dict) else None
+                item["summary"] = summary
+        return rows
+
+    def latest_analysis_summary(self, symbols: list[str] | tuple[str, ...]) -> list[dict]:
+        """Return the latest saved analysis summary row for each requested symbol (hydrates /api/automation)."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in symbols:
+            sym = str(raw or "").strip().upper()
+            if sym and sym not in seen:
+                seen.add(sym)
+                cleaned.append(sym)
+        if not cleaned:
+            return []
+        rows_out: list[dict] = []
+        with self.connection() as db:
+            for sym in cleaned:
+                row = db.execute(
+                    "SELECT id, symbol, created_at, payload, decision FROM records "
+                    "WHERE kind='analysis' AND symbol=? ORDER BY created_at DESC, id DESC LIMIT 1",
+                    (sym,),
+                ).fetchone()
+                if not row:
+                    continue
+                try:
+                    payload = _unpack(row["payload"]) if row["payload"] is not None else {}
+                except (ValueError, zlib.error, TypeError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                decision_obj = payload.get("decision") if isinstance(payload.get("decision"), dict) else {}
+                regime_obj = payload.get("regime") if isinstance(payload.get("regime"), dict) else {}
+                plans_obj = payload.get("plans") if isinstance(payload.get("plans"), dict) else {}
+                direction = decision_obj.get("direction") or row["decision"] or "NO TRADE"
+                summary = str(payload.get("summary") or "").strip()
+                if not summary:
+                    issues = decision_obj.get("unresolved_issues") or []
+                    summary = "; ".join(str(x) for x in issues) if isinstance(issues, list) else ""
+                rows_out.append({
+                    "symbol": sym,
+                    "id": row["id"],
+                    "direction": direction,
+                    "decision_mode": payload.get("decision_mode") or "deterministic",
+                    "model": payload.get("model") or "Deterministic Core",
+                    "regime": regime_obj.get("regime"),
+                    "risk_reward": decision_obj.get("risk_reward"),
+                    "confidence": decision_obj.get("confidence"),
+                    "plans_count": len(plans_obj),
+                    "duration_ms": payload.get("duration_ms"),
+                    "summary": summary,
+                    "expires_at": decision_obj.get("expires_at"),
+                    "telegram": "—",
+                    "created_at": row["created_at"],
+                })
+        return rows_out
 
     def get(self, record_id):
         with self.connection() as db:
@@ -269,6 +624,13 @@ class Store:
             db.execute("UPDATE records SET payload=? WHERE id=? AND kind='alert'", (
                 _pack(payload), record_id,
             ))
+
+    def delete_record(self, record_id: str, *, kind: str) -> bool:
+        with self.connection() as db:
+            cur = db.execute("DELETE FROM records WHERE id=? AND kind=?", (record_id, kind))
+            if cur.rowcount > 0 and kind == "agent_qa":
+                db.execute("DELETE FROM agent_turns WHERE session=?", (f"qa-{record_id}",))
+            return cur.rowcount > 0
 
     def settings(self):
         with self.connection() as db:
@@ -848,6 +1210,14 @@ class Store:
                     (limit,),
                 ).fetchall()
         return [dict(row) for row in rows]
+
+    def claim_close(self, client_id):
+        with self.connection() as db:
+            return bool(db.execute("INSERT OR IGNORE INTO close_intents VALUES (?)", (client_id,)).rowcount)
+
+    def release_close(self, client_id):
+        with self.connection() as db:
+            db.execute("DELETE FROM close_intents WHERE client_order_id=?", (client_id,))
 
     def close_position(
         self, pos_id, exit_price, exit_fee, realized_pnl, close_reason, cash_return,

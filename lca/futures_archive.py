@@ -3,7 +3,7 @@ from bisect import bisect_right
 from math import isfinite
 
 from .archive import VALID_NETWORKS
-from .binance import DataError, INTERVALS, analysis_symbol
+from .binance import DataError, INTERVALS, OI_HISTORY_ROUTE, analysis_symbol
 from .funding import funding_events
 
 STEP = INTERVALS["15m"]
@@ -21,10 +21,10 @@ class FuturesArchive:
                 at INTEGER NOT NULL, value REAL NOT NULL,
                 PRIMARY KEY(network,symbol,source,at)) WITHOUT ROWID""")
 
-    def save(self, symbol, points):
+    def save(self, symbol, points, *, network=None):
         with self.store.connection() as db:
             db.executemany("INSERT OR IGNORE INTO futures_history_v2 VALUES(?,?,?,?,?)",
-                           ((self.network, symbol, source, at, value) for source, at, value in points))
+                           ((network or self.network, symbol, source, at, value) for source, at, value in points))
 
     async def collect_mark(self, client, symbol, end):
         with self.store.connection() as db:
@@ -48,7 +48,7 @@ class FuturesArchive:
             self.save(symbol, [(source, at, rate) for at, rate, _ in events])
             return {"received": len(events)}
         mark = source == "mark"
-        route = "/fapi/v1/markPriceKlines" if mark else "/futures/data/openInterestHist"
+        route = "/fapi/v1/markPriceKlines" if mark else OI_HISTORY_ROUTE
         extra = {"interval": "15m"} if mark else {"period": "15m"}
         cursor = start
         while cursor <= end:
@@ -81,10 +81,10 @@ class FuturesArchive:
                     raise DataError("Quan sát Futures không hợp lệ") from exc
                 points.append((source, at, value))
                 last = at
-            self.save(symbol, points)
+            self.save(symbol, points, network=self.network if mark else "mainnet")
             count += len(points)
             cursor = page_end + 1
-        return {"received": count}
+        return {"received": count, "network": self.network if mark else "mainnet"}
 
 
 class HistoricalFutures:

@@ -1,6 +1,7 @@
 """Broker execution abstraction: realistic PaperBroker and signed BinanceFuturesBroker."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
 import hashlib
@@ -239,6 +240,8 @@ class BinanceFuturesBroker:
         self.mode = mode
         self.live_trading_armed = bool(live_trading_armed)
         self.entries_enabled = bool(entries_enabled)
+        self.close_store = None
+        self._pending_closes: set[str] = set()
 
     def _assert_armed(self) -> None:
         if self.mode == "live" and not self.live_trading_armed:
@@ -709,13 +712,28 @@ class BinanceFuturesBroker:
                 warnings.append("Khối lượng TP1 sau làm tròn nhỏ hơn minQty/minNotional; tắt TP1 cho vị thế này")
 
         eff_fee = 5.0 if fee_bps is None else float(fee_bps)
+        entry_fee = avg_price * exec_qty * eff_fee / 10_000
+        for delay in (0, 0.25, 0.5):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                fills = await self._order_fills(sym, entry_side, order, exec_qty, eff_fee)
+            except DataError:
+                fills = None
+            if fills is not None:
+                avg_price, entry_fee, estimated, _ = fills
+                if estimated:
+                    warnings.append("Phí vào ước lượng do commission không phải USDT")
+                break
+        else:
+            warnings.append("Chưa có đủ userTrades để xác minh phí vào; dùng phí ước lượng")
         notional = avg_price * exec_qty
         return {
             "execution_mode": self.mode,
             "fill_price": avg_price,
             "quantity": exec_qty,
             "margin": round(notional / lev_int, 2),
-            "entry_fee": round(notional * (eff_fee / 10_000.0), 2),
+            "entry_fee": entry_fee,
             "stop": float(q_stop),
             "target": float(q_target),
             "tp1": float(q_tp1) if q_tp1 is not None else None,
@@ -778,6 +796,20 @@ class BinanceFuturesBroker:
         if str(order.get("status") or "").upper() != "FILLED":
             return None
 
+        fills = await self._order_fills(symbol, closing_side, order, expected_qty, fee_bps)
+        if fills is None:
+            return None
+        price, fee, estimated, gross = fills
+        result = {"exit_price": price, "exit_fee": fee, "fee_estimated": estimated,
+                  "exchange_order_id": str(order_id)}
+        if gross is not None:
+            result["gross_pnl"] = gross
+        return result
+
+    async def _order_fills(self, symbol, side, order, expected_qty, fee_bps):
+        order_id = order.get("orderId")
+        if order_id is None:
+            return None
         # Local quantities may contain floating-point subtraction residue after TP1.
         # Keep tolerance below one lot, even for minimum-size positions.
         rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(symbol))
@@ -824,11 +856,11 @@ class BinanceFuturesBroker:
             row for row in (trades if isinstance(trades, list) else [])
             if isinstance(row, dict)
             and str(row.get("orderId")) == str(order_id)
-            and row.get("side") in (None, closing_side)
+            and row.get("side") in (None, side)
             and _d(row.get("qty")) > 0
             and _d(row.get("price")) > 0
         ]
-        if not rows:
+        if not rows or any(row.get("commission") is None for row in rows):
             return None
         total_qty = sum((_d(row.get("qty")) for row in rows), Decimal("0"))
         if abs(float(total_qty) - float(expected_qty)) > tolerance:
@@ -852,12 +884,10 @@ class BinanceFuturesBroker:
             # explicitly as an estimate instead of misreading BNB as USDT.
             exit_fee = exit_price * float(expected_qty) * (float(fee_bps) / 10_000.0)
             fee_estimated = True
-        return {
-            "exit_price": exit_price,
-            "exit_fee": exit_fee,
-            "fee_estimated": fee_estimated,
-            "exchange_order_id": str(order_id),
-        }
+        gross = None
+        if all(row.get("realizedPnl") is not None for row in rows):
+            gross = float(sum(_d(row["realizedPnl"]) for row in rows))
+        return exit_price, exit_fee, fee_estimated, gross
 
     async def _confirmed_close_execution(self, pos: dict, expected_qty: float, fee_bps: float) -> dict | None:
         """Prove the close using our deterministic MARKET ID or this position's own SL/TP."""
@@ -1084,54 +1114,43 @@ class BinanceFuturesBroker:
         rules = SymbolRules.from_exchange_info(await self.binance.symbol_filters(sym))
         q_qty = rules.quantize_qty(amt)
         tolerance = min(float(rules.step_size) * 0.01, expected_qty * 1e-8)
-        if q_qty <= 0 or abs(float(q_qty) - expected_qty) > tolerance or abs(amt - expected_qty) > tolerance:
+        close_cid = exit_client_order_id(str(pos["id"]))
+        exit_side = "SELL" if pos["direction"] == "LONG" else "BUY"
+        order = None
+        if self.close_store is not None or close_cid in self._pending_closes:
+            # Also recover closes submitted by a previous version, before intent tracking.
+            try:
+                order = await self._lookup_order(sym, close_cid)
+            except DataError as exc:
+                if not _is_order_not_found(exc):
+                    raise ExecutionUnknown(f"Không thể kiểm tra mã lệnh đóng {sym}: {exc}") from exc
+        if order is None and (q_qty <= 0 or abs(float(q_qty) - expected_qty) > tolerance
+                              or abs(amt - expected_qty) > tolerance):
             raise ExecutionError(
                 f"Khối lượng Binance {amt:g} {sym} (làm tròn {_fmt_dec(q_qty)}) lệch vị thế bot {expected_qty:g}; "
                 "không tự đóng để tránh tác động vị thế ngoài bot"
             )
-        exit_side = "SELL" if pos["direction"] == "LONG" else "BUY"
-        close_cid = exit_client_order_id(str(pos["id"]))
-        try:
-            order = await self.binance.signed(
-                "POST",
-                "/fapi/v1/order",
-                symbol=sym,
-                side=exit_side,
-                type="MARKET",
-                quantity=_fmt_dec(q_qty),
-                reduceOnly="true",
-                newClientOrderId=close_cid,
-                newOrderRespType="RESULT",
-            )
-        except DataError as submit_error:
-            # A timeout can occur after Binance accepted the close. Recover by our stable ID;
-            # never submit a second MARKET close blindly.
+        # Claim before the POST. Other workers and restarts only query this client ID.
+        if self.close_store is not None:
+            first_attempt = self.close_store.claim_close(close_cid)
+        else:
+            first_attempt = close_cid not in self._pending_closes
+            self._pending_closes.add(close_cid)
+        if first_attempt and order is None:
             try:
                 order = await self.binance.signed(
-                    "GET", "/fapi/v1/order", symbol=sym, origClientOrderId=close_cid
+                    "POST", "/fapi/v1/order", symbol=sym, side=exit_side, type="MARKET",
+                    quantity=_fmt_dec(q_qty), reduceOnly="true", newClientOrderId=close_cid,
+                    newOrderRespType="RESULT",
                 )
-            except DataError as lookup_error:
-                raise ExecutionUnknown(
-                    f"Không rõ trạng thái lệnh đóng {sym}; đã tra client ID nhưng chưa xác minh được: {lookup_error}"
-                ) from submit_error
+            except DataError as exc:
+                if _definitely_rejected(exc):
+                    if self.close_store is not None:
+                        self.close_store.release_close(close_cid)
+                    self._pending_closes.discard(close_cid)
+                    raise
 
-        exit_price = float(order.get("avgPrice") or 0.0)
-        exec_qty = float(order.get("executedQty") or 0.0)
-        if exec_qty <= 0 or exit_price <= 0:
-            raise ExecutionUnknown(
-                f"Lệnh đóng {sym} chưa có khớp lệnh xác nhận; giữ nguyên SL/TP bảo vệ"
-            )
-        if abs(exec_qty - float(q_qty)) > tolerance:
-            raise ExecutionError(
-                f"Lệnh đóng {sym} chỉ khớp {exec_qty:g}/{float(q_qty):g}; "
-                "vị thế chưa được đánh dấu đóng và SL/TP vẫn được giữ"
-            )
-        confirmed = await self._summarize_close_order(pos, order, expected_qty, fee_bps)
-        if confirmed is None:
-            raise ExecutionUnknown(
-                f"Lệnh đóng {sym} đã báo khớp nhưng userTrades chưa xác nhận đủ fill; "
-                "giữ vị thế local để đối soát lại, không gửi lệnh đóng trùng"
-            )
+        confirmed = await self._wait_for_close(pos, expected_qty, fee_bps, close_cid, order)
 
         cleanup_warnings.extend(await self._cancel_position_orders(pos))
         if confirmed.get("fee_estimated"):
@@ -1139,6 +1158,31 @@ class BinanceFuturesBroker:
                 "Phí thoát dùng ước lượng theo fee_bps vì commission được thu bằng tài sản không phải USDT"
             )
         return {**confirmed, "warnings": cleanup_warnings}
+
+    async def _wait_for_close(self, pos, expected_qty, fee_bps, close_cid, order):
+        sym = normalize_symbol(pos["symbol"])
+        confirmed = None
+        for delay in (0, 0.25, 0.5, 1):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                if not order or order.get("status") != "FILLED":
+                    order = await self._lookup_order(sym, close_cid)
+                if order.get("clientOrderId", close_cid) != close_cid:
+                    raise ExecutionUnknown("Binance trả sai mã lệnh đóng")
+                confirmed = await self._summarize_close_order(pos, order, expected_qty, fee_bps)
+                if confirmed is not None:
+                    break
+            except DataError:
+                pass
+            order = None
+        if confirmed is None:
+            raise ExecutionUnknown(
+                f"Không rõ trạng thái lệnh đóng {sym} ({close_cid}); "
+                "chờ đối soát lệnh và phí, giữ nguyên bảo vệ"
+            )
+
+        return confirmed
 
     async def available_balance(self) -> float:
         """USDT the exchange will currently accept as margin. Raises rather than guessing."""
@@ -1183,10 +1227,13 @@ class BinanceFuturesBroker:
             (b for b in (balances if isinstance(balances, list) else []) if b.get("asset") == "USDT"),
             None,
         )
-        balance_summary = {
-            "wallet": float(usdt_bal.get("balance") or 0.0),
-            "available": float(usdt_bal.get("availableBalance") or 0.0),
-        } if usdt_bal else None
+        balance_summary = None
+        if usdt_bal:
+            wallet = _d(usdt_bal.get("balance"), "NaN")
+            available = _d(usdt_bal.get("availableBalance"), "NaN")
+            if not wallet.is_finite() or not available.is_finite():
+                raise ExecutionError("Số dư USDT Binance không hợp lệ")
+            balance_summary = {"wallet": float(wallet), "available": float(available)}
 
         managed = [
             pos for pos in open_positions

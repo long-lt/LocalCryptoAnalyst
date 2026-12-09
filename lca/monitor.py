@@ -24,7 +24,7 @@ from .store import Store
 from .trader import Trader
 
 log = logging.getLogger("lca.monitor")
-DEFAULT_INTERVAL = 120
+DEFAULT_INTERVAL = 600
 
 
 def _load_effective_settings(base: Settings, store: Store) -> Settings:
@@ -89,7 +89,11 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
             if rotation_ctx:
                 options["rotation"] = rotation_ctx
             if progress is not None:
-                current = {"symbol": sym, "step": "Đang lấy dữ liệu"}
+                current = {
+                    "symbol": sym,
+                    "step": "Đang lấy dữ liệu",
+                    "started_at": time.time_ns() // 1_000_000,
+                }
                 progress["current"] = current
 
                 def update_step(steps):
@@ -98,6 +102,7 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
                         item["id"].split(":")[1]: {"state": item["status"], "output": item["summary"]}
                         for item in steps if item.get("kind") == "method"
                     }
+                    current["trace"] = [dict(item) for item in steps if item.get("kind") != "method"]
                     current["step"] = step["title"]
                     current["output"] = step.get("summary", "")
 
@@ -111,6 +116,13 @@ async def run_cycle(symbols, store, market, pipeline, telegram, base_settings, t
                 "symbol": sym,
                 "id": result.get("id"),
                 "direction": direction,
+                "decision_mode": result.get("decision_mode"),
+                "model": result.get("model"),
+                "regime": (result.get("regime") or {}).get("regime"),
+                "risk_reward": result["decision"].get("risk_reward"),
+                "confidence": result["decision"].get("confidence"),
+                "plans_count": len(result.get("plans") or {}),
+                "duration_ms": result.get("duration_ms"),
                 "summary": result.get("summary") or "; ".join(result["decision"].get("unresolved_issues") or []),
                 "expires_at": result["decision"].get("expires_at"),
                 "telegram": "pending",
@@ -212,7 +224,7 @@ async def watch_entries(trader, store, settings, symbols, status, live_quotes=No
 
 
 async def run_automation(symbols, store, market, pipeline, telegram, settings, trader,
-                         status, *, interval=None, once=False, live_quotes=None):
+                         status, *, interval=None, once=False, live_quotes=None, trigger_event=None):
     # A separate SQLite file holds the process lock without blocking wallet transactions.
     with closing(sqlite3.connect(str(settings.db.resolve()) + ".monitor.sqlite3", timeout=0)) as lock:
         while True:
@@ -250,6 +262,9 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                 started = time.monotonic()
                 status["next_cycle_at"] = None
                 status["last_cycle_started"] = time.time_ns() // 1_000_000
+                status["cycle_running"] = True
+                status["results"] = []
+                status["current"] = None
                 try:
                     if getattr(getattr(trader, "broker", None), "mode", "paper") == "paper":
                         try:
@@ -291,12 +306,21 @@ async def run_automation(symbols, store, market, pipeline, telegram, settings, t
                 except Exception as exc:
                     status["cycle_error"] = type(exc).__name__
                     log.exception("Monitor cycle failed")
+                finally:
+                    status["cycle_running"] = False
                 if once:
                     await trader.process_pending(eff, selected)
                     return
                 delay = max(0, eff_interval - (time.monotonic() - started))
                 status["next_cycle_at"] = int((time.time() + delay) * 1000)
-                await asyncio.sleep(delay)
+                if trigger_event is not None:
+                    try:
+                        await asyncio.wait_for(trigger_event.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+                    trigger_event.clear()
+                else:
+                    await asyncio.sleep(delay)
         finally:
             if watcher is not None:
                 watcher.cancel()

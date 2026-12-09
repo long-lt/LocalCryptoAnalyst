@@ -88,6 +88,23 @@ function syncWatchlistSelectors(list) {
     sel.replaceChildren(...next);
     sel.value = list.includes(prev) ? prev : list[0];
   }
+  const histSym = $("history-symbol");
+  if (histSym) {
+    const prev = histSym.value;
+    const allOpt = document.createElement("option");
+    allOpt.value = "";
+    allOpt.textContent = "Tất cả mã";
+    histSym.replaceChildren(
+      allOpt,
+      ...list.map((s) => {
+        const opt = document.createElement("option");
+        opt.value = s;
+        opt.textContent = s;
+        return opt;
+      }),
+    );
+    histSym.value = list.includes(prev) ? prev : "";
+  }
   const datalist = $("analysis-symbol-list");
   if (datalist) {
     datalist.replaceChildren(...list.map((s) => {
@@ -130,16 +147,162 @@ function themeTokens() {
   const cs = getComputedStyle(document.documentElement);
   const read = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
   return {
-    line: read("--line", "#242830"),
-    lineStrong: read("--line-strong", "#343a46"),
-    muted: read("--muted", "#9aa2b1"),
-    text: read("--text", "#f1f3f6"),
-    accent: read("--accent", "#e5be73"),
-    green: read("--green", "#4ec898"),
-    red: read("--red", "#ec7a84"),
-    blue: read("--blue", "#8cbef7"),
-    surface: read("--surface", "#111316"),
+    line: read("--line", "#243650"),
+    lineStrong: read("--line-strong", "#324869"),
+    muted: read("--muted", "#8ea0bc"),
+    text: read("--text", "#f1f5fc"),
+    primary: read("--primary", "#125ecc"),
+    accent: read("--accent", "#f5a623"),
+    green: read("--green", "#00d68f"),
+    profit: read("--tr-profit", "#00c98d"),
+    red: read("--red", "#ff5364"),
+    loss: read("--tr-loss", "#f05260"),
+    dangerSolid: read("--danger-solid", "#c82838"),
+    blue: read("--blue", "#1e9bff"),
+    surface: read("--surface", "#0b1424"),
   };
+}
+
+function showTraderConfirmDialog({
+  title = "Xác nhận thao tác",
+  lines = [],
+  bullets = [],
+  note = "",
+  confirmLabel = "Xác nhận",
+  confirmCls = "danger",
+  cancelLabel = "Hủy",
+} = {}) {
+  const dlg = $("trader-confirm-dialog");
+  if (!dlg || typeof dlg.showModal !== "function") {
+    const plain = [...lines, ...bullets.map((b) => `- ${b}`), note].filter(Boolean).join("\n");
+    return Promise.resolve(window.confirm(`${title}\n\n${plain}`));
+  }
+
+  const titleEl = $("tr-dialog-title");
+  const bodyEl = $("tr-dialog-body");
+  const inputWrap = $("tr-dialog-input-wrap");
+  const cancelBtn = $("tr-dialog-cancel");
+  const confirmBtn = $("tr-dialog-confirm");
+  if (inputWrap) inputWrap.hidden = true;
+  if (titleEl) titleEl.textContent = title;
+  if (bodyEl) {
+    const nodes = [];
+    for (const line of lines) {
+      if (line) nodes.push(el("p", line));
+    }
+    if (bullets.length) {
+      const ul = el("ul");
+      for (const b of bullets) ul.append(el("li", b));
+      nodes.push(ul);
+    }
+    if (note) nodes.push(el("p", note, "tr-dialog-note"));
+    bodyEl.replaceChildren(...nodes);
+  }
+  if (cancelBtn) cancelBtn.textContent = cancelLabel;
+  if (confirmBtn) {
+    confirmBtn.textContent = confirmLabel;
+    confirmBtn.className = confirmCls;
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      dlg.removeEventListener("cancel", onCancel);
+      dlg.removeEventListener("close", onClose);
+      cancelBtn?.removeEventListener("click", onCancelClick);
+      confirmBtn?.removeEventListener("click", onConfirmClick);
+      if (dlg.open) dlg.close(ok ? "confirm" : "cancel");
+      resolve(ok);
+    };
+    const onCancelClick = () => finish(false);
+    const onConfirmClick = () => finish(true);
+    const onCancel = (e) => {
+      e.preventDefault();
+      finish(false);
+    };
+    const onClose = () => finish(dlg.returnValue === "confirm");
+
+    cancelBtn?.addEventListener("click", onCancelClick);
+    confirmBtn?.addEventListener("click", onConfirmClick);
+    dlg.addEventListener("cancel", onCancel);
+    dlg.addEventListener("close", onClose);
+    dlg.showModal();
+    cancelBtn?.focus();
+  });
+}
+
+function showPromptDialog({
+  title = "Nhập thông tin",
+  lines = [],
+  defaultValue = "",
+  placeholder = "",
+  confirmLabel = "Lưu",
+  cancelLabel = "Hủy",
+} = {}) {
+  const dlg = $("trader-confirm-dialog");
+  const inputWrap = $("tr-dialog-input-wrap");
+  const inputEl = $("tr-dialog-input");
+  if (!dlg || typeof dlg.showModal !== "function" || !inputWrap || !inputEl) {
+    return Promise.resolve(window.prompt(lines.join("\n") || title, defaultValue));
+  }
+
+  const titleEl = $("tr-dialog-title");
+  const bodyEl = $("tr-dialog-body");
+  const cancelBtn = $("tr-dialog-cancel");
+  const confirmBtn = $("tr-dialog-confirm");
+  if (titleEl) titleEl.textContent = title;
+  if (bodyEl) {
+    const nodes = lines.filter(Boolean).map((line) => el("p", line));
+    bodyEl.replaceChildren(...nodes);
+  }
+  inputWrap.hidden = false;
+  inputEl.value = defaultValue || "";
+  inputEl.placeholder = placeholder || "";
+  if (cancelBtn) cancelBtn.textContent = cancelLabel;
+  if (confirmBtn) {
+    confirmBtn.textContent = confirmLabel;
+    confirmBtn.className = "primary";
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      inputWrap.hidden = true;
+      dlg.removeEventListener("cancel", onCancel);
+      dlg.removeEventListener("close", onClose);
+      inputEl.removeEventListener("keydown", onKeyDown);
+      cancelBtn?.removeEventListener("click", onCancelClick);
+      confirmBtn?.removeEventListener("click", onConfirmClick);
+      if (dlg.open) dlg.close(val === null ? "cancel" : "confirm");
+      resolve(val);
+    };
+    const onCancelClick = () => finish(null);
+    const onConfirmClick = () => finish(inputEl.value);
+    const onKeyDown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        finish(inputEl.value);
+      }
+    };
+    const onCancel = (e) => {
+      e.preventDefault();
+      finish(null);
+    };
+    const onClose = () => finish(dlg.returnValue === "confirm" ? inputEl.value : null);
+
+    cancelBtn?.addEventListener("click", onCancelClick);
+    confirmBtn?.addEventListener("click", onConfirmClick);
+    inputEl.addEventListener("keydown", onKeyDown);
+    dlg.addEventListener("cancel", onCancel);
+    dlg.addEventListener("close", onClose);
+    dlg.showModal();
+    inputEl.focus();
+    inputEl.select();
+  });
 }
 
 async function api(path, method = "GET", data) {
