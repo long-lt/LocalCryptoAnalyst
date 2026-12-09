@@ -47,7 +47,7 @@
         </a>
         <a href="#agent">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3"/><rect x="4" y="6" width="16" height="12" rx="3"/><circle cx="9.5" cy="12" r="1"/><circle cx="14.5" cy="12" r="1"/><path d="M9 15.5h6"/></svg>
-          AI Agent
+          Trợ lý AI
         </a>
         <a href="#backtest">
           <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
@@ -140,20 +140,6 @@
         <h2>Lịch sử lệnh đã đóng</h2>
         <div id="trader-closed"></div>
       </article>
-      <details class="workspace-details"><summary>Sao lưu và khôi phục ví</summary><article>
-        <div class="panel-header">
-          <div>
-            <h2>Sao lưu Trader</h2>
-            <p class="sub-line">Xuất/nhập số dư, vị thế và lịch sử lệnh.</p>
-          </div>
-          <div class="controls">
-            <a href="/api/trader/backup" class="btn-link secondary" download>Tải backup</a>
-            <button type="button" class="secondary" id="trader-restore">Nhập backup</button>
-            <input type="file" id="trader-restore-file" accept=".json,application/json" hidden>
-          </div>
-        </div>
-        <p id="trader-backup-status" class="status" role="status"></p>
-      </article></details>
       <article class="toolbar-card">
         <details id="trader-capital-details">
           <summary id="trader-capital-summary">Cấu hình vốn &amp; rủi ro · Đang tải…</summary>
@@ -191,15 +177,6 @@
           <button id="refresh" class="secondary">Làm mới</button>
         </div>
       </div>
-      <article aria-label="Trạng thái tự động">
-        <div class="panel-header"><h2>Vận hành tự động</h2><a href="#trader">Xem Bot Trader</a></div>
-        <dl class="operation-grid">
-          <div><dt>Nguồn giá Binance</dt><dd id="ops-feed">Đang tải…</dd></div>
-          <div><dt>Chu kỳ quét</dt><dd id="ops-scan">Đang tải…</dd></div>
-          <div><dt>Kiểm tra SL/TP gần nhất</dt><dd id="ops-watch">Đang tải…</dd></div>
-          <div><dt>Vị thế mở</dt><dd id="ops-open">Đang tải…</dd></div>
-        </dl>
-      </article>
       <div class="quotes" id="quotes" hidden></div>
       <article id="market-movers-card" class="movers-card" aria-label="Xếp hạng thị trường Futures">
         <div class="panel-header">
@@ -287,6 +264,7 @@
       </article>
       <details class="workspace-details"><summary>Phân tích thủ công theo mã</summary>
       <article class="toolbar-card">
+        <p class="panel-note">Phân tích thủ công sử dụng trực tiếp AI Provider đang cấu hình trong tab <strong>Cài đặt</strong> (bao gồm Tab ChatGPT tích hợp).</p>
         <form id="analysis-form" class="controls">
           <label>Mã hợp đồng
             <input id="analysis-symbol" list="analysis-symbol-list" value="BTCUSDT" maxlength="24" required>
@@ -309,8 +287,8 @@
     <section id="agent" hidden aria-labelledby="agent-title">
       <div class="section-head">
         <div>
-          <h1 id="agent-title">AI Agent (Tab ChatGPT tích hợp)</h1>
-          <p>Tự động gửi dữ liệu thật từ Binance &amp; Bot Trader sang <strong>Tab ChatGPT</strong> đã đăng nhập 1 lần trong ứng dụng Desktop — mỗi mã dùng 1 session riêng biệt, luôn khóa cứng giá bởi Python Core.</p>
+          <h1 id="agent-title">Trợ lý AI (Tab ChatGPT tích hợp)</h1>
+          <p>Hỏi đáp trực tiếp với dữ liệu thật từ Binance &amp; Bot Trader qua <strong>Tab ChatGPT</strong> đã đăng nhập 1 lần trong ứng dụng Desktop — mỗi mã dùng 1 session riêng biệt.</p>
         </div>
         <div class="controls">
           <span id="agent-desktop-badge" class="badge">Đang kiểm tra Tab ChatGPT…</span>
@@ -327,37 +305,13 @@
             <p id="agent-threads-summary" class="sub-line">Mỗi mã dùng 1 Project riêng và giữ nguyên 1 session liên tục cho tới khi ChatGPT chạm giới hạn độ dài mới tự động tạo session mới trong cùng Project đó.</p>
           </div>
           <div class="controls">
+            <button type="button" id="agent-sync-projects-btn" class="primary btn-xs">Tự tạo Project cho tất cả mã</button>
             <button type="button" id="agent-threads-refresh-btn" class="secondary btn-xs">Làm mới</button>
             <button type="button" id="agent-threads-clear-all" class="danger secondary btn-xs">Reset session tất cả mã</button>
           </div>
         </div>
         <div id="agent-threads-list"></div>
       </article>
-
-      <article id="agent-automation-card">
-        <div class="panel-header">
-          <div>
-            <h2>Tích hợp Hệ thống Chạy Tự động (Monitor 10 phút → Tab ChatGPT → Bot Trader)</h2>
-            <p id="agent-automation-summary" class="sub-line">Đang tải trạng thái vòng quét tự động…</p>
-          </div>
-          <div class="controls">
-            <label>Phạm vi gọi AI tự động
-              <select id="agent-auto-scope">
-                <option value="eligible">Chỉ khi đạt lọc Deterministic</option>
-                <option value="candidates">Kịch bản đạt R/R sau lọc Regime &amp; phong cách (bỏ qua lọc Deterministic cuối)</option>
-                <option value="all">Toàn bộ danh sách theo dõi</option>
-              </select>
-            </label>
-            <button type="button" id="agent-trigger-cycle-btn">Chạy vòng quét tự động ngay</button>
-          </div>
-        </div>
-        <div id="agent-recent-turns"></div>
-      </article>
-
-      <div class="tabs agent-mode-tabs" role="tablist" aria-label="Chế độ AI Agent">
-        <button type="button" id="agent-tab-signal" role="tab" aria-selected="true" aria-controls="agent-panel-signal" tabindex="0">Phân tích Tín hiệu (Analyst + Critic)</button>
-        <button type="button" id="agent-tab-qa" role="tab" aria-selected="false" aria-controls="agent-panel-qa" tabindex="-1">Trợ lý Hỏi đáp (Ngữ cảnh thật)</button>
-      </div>
 
       <article id="agent-auto-box" class="agent-auto-box" hidden aria-live="polite">
         <div class="panel-header">
@@ -372,41 +326,7 @@
         <p id="agent-auto-msg" class="panel-note"></p>
       </article>
 
-      <div id="agent-panel-signal" role="tabpanel" aria-labelledby="agent-tab-signal">
-        <article>
-          <div class="panel-header">
-            <div>
-              <h2>Phân tích Tín hiệu tự động qua Tab ChatGPT</h2>
-              <p class="sub-line">Lấy nến 4 khung (1D, 4H, 1H, 15m), Futures &amp; Regime → tự gửi sang session riêng của mã trên Tab ChatGPT → kiểm chứng JSON &amp; khóa mức giá Python.</p>
-            </div>
-          </div>
-          <form id="agent-signal-form" class="controls">
-            <label>Mã hợp đồng
-              <input id="agent-signal-symbol" list="analysis-symbol-list" value="BTCUSDT" maxlength="24" required>
-            </label>
-            <label class="check"><input type="checkbox" id="agent-signal-auto-notify"> Gửi Telegram khi xong</label>
-            <button type="submit" id="agent-signal-auto-btn">Phân tích tự động qua Tab ChatGPT</button>
-          </form>
-          <p id="agent-signal-status" class="status" role="status"></p>
-          <div id="agent-signal-prep-meta"></div>
-        </article>
-
-        <article id="agent-json-fix-box" hidden>
-          <h2>Sửa nhanh JSON phản hồi (khi ChatGPT trả sai định dạng)</h2>
-          <form id="agent-signal-apply-form">
-            <textarea id="agent-signal-response" class="agent-textarea agent-textarea-sm" placeholder='{"analyst": {...}, "reviewer": {...}}'></textarea>
-            <div class="form-actions">
-              <label class="check"><input type="checkbox" id="agent-signal-notify"> Gửi Telegram</label>
-              <button type="submit" id="agent-signal-apply-btn" disabled>Kiểm chứng JSON &amp; Chốt tín hiệu</button>
-            </div>
-          </form>
-          <p id="agent-signal-apply-status" class="status" role="status"></p>
-        </article>
-
-        <div id="agent-signal-result"></div>
-      </div>
-
-      <div id="agent-panel-qa" role="tabpanel" aria-labelledby="agent-tab-qa" hidden>
+      <div id="agent-panel-qa">
         <article>
           <h2>Trợ lý Hỏi đáp AI Agent (Ngữ cảnh thật)</h2>
           <p class="panel-note">Đóng gói dữ liệu thị trường trực tiếp, trạng thái ví/vị thế Bot Trader và Risk Guard → tự gửi sang session riêng của mã trên Tab ChatGPT và tự lưu vào nhật ký.</p>
@@ -486,7 +406,6 @@
             <select id="history-kind">
               <option value="analysis">Tín hiệu</option>
               <option value="backtest">Replay</option>
-              <option value="alert">Thông báo</option>
             </select>
           </label>
           <button id="history-prev" class="secondary">Trang trước</button>
@@ -581,7 +500,6 @@
           </label>
           <label>R/R tối thiểu<input name="min_rr" type="number" min="1" max="10" step="0.1" required></label>
           <label>Chu kỳ quét (giây)<input name="monitor_interval_seconds" type="number" min="30" max="3600" step="10" required></label>
-          <label>Trượt giá Paper (bps)<input name="paper_slippage_bps" type="number" min="0" max="50" step="0.5" required></label>
           <label class="span-2">AI Agent Provider
             <select name="ai_provider">
               <option value="off">Tắt · Chỉ Deterministic Core</option>
@@ -632,6 +550,20 @@
           <pre id="connection-details"></pre>
         </details>
       </article>
+      <details class="workspace-details"><summary>Sao lưu và khôi phục ví</summary><article>
+        <div class="panel-header">
+          <div>
+            <h2>Sao lưu Trader</h2>
+            <p class="sub-line">Xuất/nhập số dư, vị thế và lịch sử lệnh.</p>
+          </div>
+          <div class="controls">
+            <a href="/api/trader/backup" class="btn-link secondary" download>Tải backup</a>
+            <button type="button" class="secondary" id="trader-restore">Nhập backup</button>
+            <input type="file" id="trader-restore-file" accept=".json,application/json" hidden>
+          </div>
+        </div>
+        <p id="trader-backup-status" class="status" role="status"></p>
+      </article></details>
     </section>
   </main>
 </div>

@@ -177,6 +177,117 @@ _JS_TAB_STATUS = r"""
 })()
 """
 
+_JS_FIND_PROJECT_IN_SIDEBAR = r"""
+(() => {
+  const target = (%PROJECT_NAME_JSON% || '').trim().toLowerCase();
+  const href = String(window.location.href || '');
+  let clickedSidebar = false;
+  const nav = document.querySelector('nav');
+  if (!nav || nav.offsetWidth < 40) {
+    const openBtn = Array.from(document.querySelectorAll('button')).find((b) => {
+      const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).toLowerCase();
+      return lbl.includes('open sidebar') || lbl.includes('show sidebar') || lbl.includes('mở thanh bên');
+    });
+    if (openBtn) {
+      openBtn.click();
+      clickedSidebar = true;
+    }
+  }
+  const links = Array.from(document.querySelectorAll('a[href*="/g/g-p-"]'));
+  for (const a of links) {
+    const txt = (a.innerText || a.textContent || a.getAttribute('aria-label') || '').trim();
+    if (txt && txt.toLowerCase() === target) {
+      return JSON.stringify({ found: true, href: String(a.href || ''), text: txt, clickedSidebar, currentHref: href });
+    }
+  }
+  const addBtn = Array.from(document.querySelectorAll('button')).find((b) => {
+    const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+    return lbl === 'add new project' || lbl === 'new project' || lbl.includes('add new project') || lbl.includes('dự án mới') || lbl.includes('tạo dự án mới');
+  });
+  return JSON.stringify({ found: false, hasAddButton: Boolean(addBtn), clickedSidebar, currentHref: href });
+})()
+"""
+
+_JS_CLICK_ADD_PROJECT = r"""
+(() => {
+  const findAdd = () => Array.from(document.querySelectorAll('button')).find((b) => {
+    const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+    return lbl === 'add new project' || lbl === 'new project' || lbl.includes('add new project') || lbl.includes('dự án mới') || lbl.includes('tạo dự án mới');
+  });
+  let btn = findAdd();
+  if (!btn) {
+    const projToggle = Array.from(document.querySelectorAll('button')).find((b) => {
+      const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+      return lbl === 'projects' || lbl === 'dự án';
+    });
+    if (projToggle) {
+      projToggle.click();
+      btn = findAdd();
+    }
+  }
+  if (!btn) {
+    return JSON.stringify({ ok: false, reason: 'add_project_button_not_found' });
+  }
+  btn.click();
+  return JSON.stringify({ ok: true });
+})()
+"""
+
+_JS_FILL_PROJECT_NAME = r"""
+(() => {
+  const name = (%PROJECT_NAME_JSON% || '').trim();
+  if (!name) return JSON.stringify({ ok: false, reason: 'empty_name' });
+  const dialog = document.querySelector('[role="dialog"]') || document;
+  const input =
+    dialog.querySelector('#chatgpt-project-name') ||
+    document.querySelector('#chatgpt-project-name') ||
+    dialog.querySelector('input[type="text"], input:not([type])');
+  if (!input) {
+    return JSON.stringify({ ok: false, reason: 'project_name_input_not_found' });
+  }
+  input.focus();
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+  if (setter) {
+    setter.call(input, name);
+  } else {
+    input.value = name;
+  }
+  input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: name }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+  return JSON.stringify({ ok: true, value: input.value });
+})()
+"""
+
+_JS_CLICK_CREATE_PROJECT_SUBMIT = r"""
+(() => {
+  const dlg = document.querySelector('[role="dialog"]');
+  if (!dlg) {
+    return JSON.stringify({ ok: true, dialogClosed: true });
+  }
+  const buttons = Array.from(dlg.querySelectorAll('button'));
+  const submitBtn = buttons.find((b) => {
+    const lbl = ((b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '')).trim().toLowerCase();
+    return lbl === 'create project' || lbl.includes('create project') || lbl === 'tạo dự án' || lbl.includes('tạo dự án') || b.type === 'submit';
+  });
+  if (!submitBtn) {
+    return JSON.stringify({ ok: false, reason: 'create_project_button_not_found' });
+  }
+  if (submitBtn.disabled || submitBtn.getAttribute('aria-disabled') === 'true') {
+    return JSON.stringify({ ok: false, reason: 'create_project_button_disabled' });
+  }
+  const form = submitBtn.closest('form') || dlg.querySelector('form');
+  submitBtn.focus();
+  submitBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  submitBtn.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+  submitBtn.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+  submitBtn.click();
+  if (form && typeof form.requestSubmit === 'function') {
+    try { form.requestSubmit(submitBtn); } catch (_) {}
+  }
+  return JSON.stringify({ ok: true, clicked: true, text: (submitBtn.innerText || '').trim() });
+})()
+"""
+
 
 def is_chatgpt_project_url(raw_url: str) -> bool:
     """Return True if raw_url is a valid HTTPS chatgpt.com/g/g-p-<slug>[/project] URL."""
@@ -204,11 +315,17 @@ def is_chatgpt_conversation_url(raw_url: str) -> bool:
         return False
     parsed = urlsplit(str(raw_url or "").strip())
     parts = [p for p in (parsed.path or "").split("/") if p]
-    if len(parts) >= 2 and parts[0] == "c" and len(parts[1]) >= 8:
-        return True
-    if len(parts) >= 4 and parts[0] == "g" and parts[1].startswith("g-p-") and parts[2] == "c" and len(parts[3]) >= 8:
-        return True
-    return False
+    conv_id = ""
+    if len(parts) >= 2 and parts[0] == "c":
+        conv_id = parts[1]
+    elif len(parts) >= 4 and parts[0] == "g" and parts[1].startswith("g-p-") and parts[2] == "c":
+        conv_id = parts[3]
+    else:
+        return False
+    low_id = conv_id.lower()
+    if len(conv_id) < 8 or low_id.startswith("local-chatgpt"):
+        return False
+    return True
 
 
 def detect_session_limit(page_text: str) -> str | None:
@@ -356,6 +473,39 @@ async def clear_desktop_chatgpt_threads(
     return {"cleared": removed, "threads": store.snapshot()}
 
 
+async def ensure_desktop_chatgpt_project(
+    *,
+    symbol: str,
+    project_name: str | None = None,
+    db_path: Path | str | None = None,
+    timeout_seconds: float = 30.0,
+) -> dict:
+    """Create (or find existing) ChatGPT Project for a symbol via the Desktop App's ChatGPT tab and persist in SQLite."""
+    info = read_desktop_bridge_descriptor(db_path)
+    if info is None:
+        raise RuntimeError("Chưa mở ứng dụng Desktop (Tab ChatGPT tích hợp) — hãy mở Desktop App trước.")
+    http_timeout = max(float(timeout_seconds) + 10.0, 25.0)
+    try:
+        async with httpx.AsyncClient(timeout=http_timeout, trust_env=False) as client:
+            resp = await client.post(
+                f"{info['url']}/ensure-project",
+                headers={"X-Desktop-Token": info["token"]},
+                json={
+                    "symbol": str(symbol or "GENERAL").strip().upper(),
+                    "project_name": project_name,
+                },
+            )
+    except httpx.TimeoutException as exc:
+        raise TimeoutError(f"Quá thời gian tạo Project trên Tab ChatGPT cho {symbol}") from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"Không kết nối được tới Tab ChatGPT của ứng dụng Desktop: {exc}") from exc
+
+    data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
+    if resp.status_code != 200 or not data.get("ok"):
+        raise RuntimeError(str(data.get("error") or f"Không tạo được Project trên Tab ChatGPT (HTTP {resp.status_code})"))
+    return data
+
+
 def _server_healthy(host: str, port: int, timeout: float = 0.8) -> bool:
     url = f"http://{host}:{port}/api/health"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -470,8 +620,132 @@ class _DesktopBridge:
             "threads": self.threads.snapshot(),
         }
 
+    def _ensure_symbol_project_locked(self, sym: str, project_name: str | None = None) -> dict:
+        """Find or create a dedicated ChatGPT Project for `sym` in the Desktop ChatGPT tab (caller holds _ask_lock)."""
+        win = self.chatgpt_window
+        if win is None:
+            return {"ok": False, "error": "Tab ChatGPT chưa sẵn sàng"}
+
+        entry = self.threads.get_entry(sym) or {}
+        existing_url = extract_chatgpt_project_url(entry.get("project_url") or "")
+        target_name = str(project_name or entry.get("project_name") or f"LCA - {sym}").strip()
+        if existing_url:
+            return {
+                "ok": True,
+                "created": False,
+                "reused": True,
+                "symbol": sym,
+                "project_url": existing_url,
+                "project_name": target_name,
+            }
+
+        cur_url = self._safe_chatgpt_url()
+        if not is_chatgpt_origin(cur_url):
+            win.load_url(CHATGPT_WEB_URL)
+            time.sleep(2.0)
+
+        find_script = _JS_FIND_PROJECT_IN_SIDEBAR.replace(
+            "%PROJECT_NAME_JSON%", json.dumps(target_name, ensure_ascii=False)
+        )
+        found_res = self._eval_chatgpt(find_script)
+        if found_res.get("clickedSidebar"):
+            time.sleep(0.7)
+            found_res = self._eval_chatgpt(find_script)
+
+        if found_res.get("found"):
+            canonical = extract_chatgpt_project_url(str(found_res.get("href") or ""))
+            if canonical:
+                saved_session = entry.get("active_session_url") or ""
+                self.threads.set_project(sym, canonical, project_name=target_name)
+                if saved_session and extract_chatgpt_project_url(saved_session) != canonical:
+                    self.threads.clear(sym, keep_project=True)
+                return {
+                    "ok": True,
+                    "created": False,
+                    "reused": True,
+                    "symbol": sym,
+                    "project_url": canonical,
+                    "project_name": target_name,
+                }
+
+        prev_project = extract_chatgpt_project_url(self._safe_chatgpt_url())
+        click_res = self._eval_chatgpt(_JS_CLICK_ADD_PROJECT)
+        if not click_res.get("ok"):
+            return {
+                "ok": False,
+                "error": f"Không tìm thấy nút tạo Project trên ChatGPT ({click_res.get('reason') or 'unknown'})",
+            }
+
+        fill_script = _JS_FILL_PROJECT_NAME.replace(
+            "%PROJECT_NAME_JSON%", json.dumps(target_name, ensure_ascii=False)
+        )
+        fill_deadline = time.monotonic() + 5.0
+        filled = False
+        last_reason = "dialog_timeout"
+        while time.monotonic() < fill_deadline:
+            time.sleep(0.35)
+            fill_res = self._eval_chatgpt(fill_script)
+            if fill_res.get("ok"):
+                filled = True
+                break
+            last_reason = str(fill_res.get("reason") or last_reason)
+        if not filled:
+            return {"ok": False, "error": f"Không mở được hộp thoại tạo Project ({last_reason})"}
+
+        # Wait briefly for React to enable the Create Project button, then click & verify.
+        submit_deadline = time.monotonic() + 4.0
+        submitted = False
+        submit_reason = "submit_timeout"
+        while time.monotonic() < submit_deadline:
+            time.sleep(0.3)
+            sub_res = self._eval_chatgpt(_JS_CLICK_CREATE_PROJECT_SUBMIT)
+            if sub_res.get("ok"):
+                submitted = True
+                break
+            submit_reason = str(sub_res.get("reason") or submit_reason)
+        if not submitted:
+            return {"ok": False, "error": f"Không bấm được nút Create project ({submit_reason})"}
+
+        # Wait for ChatGPT to navigate to /g/g-p-<slug>/project or show it in sidebar.
+        wait_deadline = time.monotonic() + 12.0
+        created_url = None
+        while time.monotonic() < wait_deadline:
+            time.sleep(0.6)
+            href = self._safe_chatgpt_url()
+            cand = extract_chatgpt_project_url(href)
+            if cand and cand != prev_project:
+                created_url = cand
+                break
+            check_sidebar = self._eval_chatgpt(find_script)
+            if check_sidebar.get("found"):
+                sb_cand = extract_chatgpt_project_url(str(check_sidebar.get("href") or ""))
+                if sb_cand:
+                    created_url = sb_cand
+                    break
+
+        if not created_url:
+            return {"ok": False, "error": f"Đã bấm tạo Project '{target_name}' nhưng chưa nhận được URL Project từ ChatGPT"}
+
+        saved_session = entry.get("active_session_url") or ""
+        self.threads.set_project(sym, created_url, project_name=target_name)
+        if saved_session and extract_chatgpt_project_url(saved_session) != created_url:
+            self.threads.clear(sym, keep_project=True)
+        return {
+            "ok": True,
+            "created": True,
+            "reused": False,
+            "symbol": sym,
+            "project_url": created_url,
+            "project_name": target_name,
+        }
+
+    def ensure_symbol_project(self, symbol: str, project_name: str | None = None) -> dict:
+        sym = str(symbol or "GENERAL").strip().upper()
+        with self._ask_lock:
+            return self._ensure_symbol_project_locked(sym, project_name=project_name)
+
     def ask_symbol(self, symbol: str, prompt: str, timeout_seconds: float = 90.0) -> dict:
-        """Route to symbol's single active session (inside its Project if configured), rotating only on length limit."""
+        """Route to symbol's single active session inside its dedicated Project, rotating only on length limit."""
         sym = str(symbol or "GENERAL").strip().upper()
         text = str(prompt or "").strip()
         if not text:
@@ -481,11 +755,27 @@ class _DesktopBridge:
             return {"ok": False, "error": "Tab ChatGPT chưa sẵn sàng"}
 
         with self._ask_lock:
+            project_created = False
+            project_error = None
+            initial_entry = self.threads.get_entry(sym) or {}
+            if not extract_chatgpt_project_url(initial_entry.get("project_url") or ""):
+                proj_res = self._ensure_symbol_project_locked(sym)
+                if proj_res.get("ok"):
+                    project_created = bool(proj_res.get("created"))
+                else:
+                    project_error = str(proj_res.get("error") or "")
+
             rotated = False
             for attempt in range(2):
                 entry = self.threads.get_entry(sym) or {}
-                project_url = entry.get("project_url")
+                project_url = extract_chatgpt_project_url(entry.get("project_url") or "")
                 saved_url = entry.get("active_session_url")
+                if saved_url and not is_chatgpt_conversation_url(saved_url):
+                    self.threads.clear(sym, keep_project=True)
+                    saved_url = None
+                if saved_url and project_url and extract_chatgpt_project_url(saved_url) != project_url:
+                    self.threads.clear(sym, keep_project=True)
+                    saved_url = None
                 new_chat_url = project_url or CHATGPT_WEB_URL
                 cur_url = self._safe_chatgpt_url()
 
@@ -584,6 +874,13 @@ class _DesktopBridge:
                             last_candidate = cur_text
                             stable_ticks = 1
                         if stable_ticks >= 2:
+                            if not is_chatgpt_conversation_url(cur_url):
+                                for _ in range(6):
+                                    time.sleep(0.5)
+                                    settled = self._safe_chatgpt_url()
+                                    if is_chatgpt_conversation_url(settled):
+                                        cur_url = settled
+                                        break
                             if is_chatgpt_conversation_url(cur_url):
                                 self.threads.record(sym, cur_url, project_url=project_url)
                             updated = self.threads.get_entry(sym) or {}
@@ -593,6 +890,8 @@ class _DesktopBridge:
                                 "reply": cur_text,
                                 "conversation_url": cur_url,
                                 "project_url": updated.get("project_url"),
+                                "project_created": project_created,
+                                "project_error": project_error,
                                 "session_index": updated.get("session_index", 1),
                                 "session_rotated": rotated,
                             }
@@ -669,7 +968,7 @@ def _start_local_rpc_server(bridge: _DesktopBridge, descriptor_file: Path) -> tu
             if not self._auth_ok():
                 self._send_json(403, {"error": "forbidden"})
                 return
-            if self.path != "/ask":
+            if self.path not in ("/ask", "/ensure-project"):
                 self._send_json(404, {"error": "not_found"})
                 return
             try:
@@ -680,6 +979,13 @@ def _start_local_rpc_server(bridge: _DesktopBridge, descriptor_file: Path) -> tu
                 body = json.loads(self.rfile.read(length).decode("utf-8"))
             except (OSError, ValueError):
                 self._send_json(400, {"ok": False, "error": "JSON không hợp lệ"})
+                return
+            if self.path == "/ensure-project":
+                res = bridge.ensure_symbol_project(
+                    symbol=str(body.get("symbol") or "GENERAL"),
+                    project_name=body.get("project_name"),
+                )
+                self._send_json(200 if res.get("ok") else 409, res)
                 return
             res = bridge.ask_symbol(
                 symbol=str(body.get("symbol") or "GENERAL"),

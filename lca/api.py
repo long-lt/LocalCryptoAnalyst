@@ -32,6 +32,7 @@ from .chatgpt_web import (
 )
 from .cockpit_desktop import (
     clear_desktop_chatgpt_threads,
+    ensure_desktop_chatgpt_project,
     extract_chatgpt_project_url,
     fetch_desktop_chatgpt_status,
 )
@@ -777,6 +778,7 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             "url": CHATGPT_WEB_URL,
             "desktop_tab": desk,
             "threads": state.store.list_chatgpt_sessions(),
+            "watchlist": list(current.watchlist()),
             "active_sessions": state.chatgpt_bridge.active_count(),
             "recent_qa_count": len(state.store.history("agent_qa", 20)),
         }
@@ -793,6 +795,48 @@ def create_app(config=None, transport=None, binance_interval=0.45):
             )
         entry = state.store.set_chatgpt_project(sym, canonical, project_name=body.project_name)
         return {"entry": entry, "threads": state.store.list_chatgpt_sessions()}
+
+    @app.post("/api/chatgpt-web/threads/{symbol}/project/auto")
+    async def chatgpt_web_auto_create_project(symbol: str):
+        current = settings()
+        sym = analysis_symbol(symbol)
+        try:
+            res = await ensure_desktop_chatgpt_project(symbol=sym, db_path=current.db)
+        except (RuntimeError, TimeoutError) as exc:
+            raise HTTPException(502, str(exc)) from exc
+        return {
+            "result": res,
+            "entry": state.store.get_chatgpt_session(sym),
+            "threads": state.store.list_chatgpt_sessions(),
+        }
+
+    @app.post("/api/chatgpt-web/projects/sync")
+    async def chatgpt_web_sync_watchlist_projects():
+        current = settings()
+        symbols = list(current.watchlist())
+        results = []
+        created_count = 0
+        reused_count = 0
+        failed_count = 0
+        for sym in symbols:
+            try:
+                res = await ensure_desktop_chatgpt_project(symbol=sym, db_path=current.db)
+                if res.get("created"):
+                    created_count += 1
+                else:
+                    reused_count += 1
+                results.append(res)
+            except (RuntimeError, TimeoutError) as exc:
+                failed_count += 1
+                results.append({"ok": False, "symbol": sym, "error": str(exc)})
+        return {
+            "symbols": symbols,
+            "created_count": created_count,
+            "reused_count": reused_count,
+            "failed_count": failed_count,
+            "results": results,
+            "threads": state.store.list_chatgpt_sessions(),
+        }
 
     @app.delete("/api/chatgpt-web/threads")
     async def chatgpt_web_clear_all_threads(keep_project: bool = Query(True)):

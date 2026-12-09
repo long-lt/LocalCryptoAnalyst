@@ -284,6 +284,7 @@ def test_desktop_tab_bridge_per_symbol_threads_and_rpc(tmp_path):
         == "https://chatgpt.com/g/g-p-12345678-btcusdt/project"
     )
     assert is_chatgpt_conversation_url("https://chatgpt.com/g/g-p-12345678-btcusdt/c/99887766-aaaa") is True
+    assert is_chatgpt_conversation_url("https://chatgpt.com/c/local-chatgpt%3A6c1ff394-0ef2-4f8a-b4f8-926746935b0d") is False
     assert detect_session_limit("You've reached the maximum length for this conversation.") is not None
     assert detect_session_limit("Normal ChatGPT reply") is None
 
@@ -314,10 +315,24 @@ def test_desktop_tab_bridge_per_symbol_threads_and_rpc(tmp_path):
             self.sent = False
 
         def evaluate_js(self, script):
+            if "clickedSidebar" in script:
+                return {"found": False, "hasAddButton": True, "clickedSidebar": False, "currentHref": self.url}
+            if "add_project_button_not_found" in script:
+                return {"ok": True}
+            if "create_project_button_not_found" in script:
+                return {"ok": True, "clicked": True}
+            if "chatgpt-project-name" in script:
+                if "AVAXUSDT" in script:
+                    self.url = "https://chatgpt.com/g/g-p-aaaa1111-avaxusdt/project"
+                elif "SOLUSDT" in script:
+                    self.url = "https://chatgpt.com/g/g-p-22223333-solusdt/project"
+                return {"ok": True, "value": "LCA - TEST"}
             if "autoSend" in script:
                 self.sent = True
                 if "/g/g-p-12345678-btcusdt/project" in self.url:
                     self.url = "https://chatgpt.com/g/g-p-12345678-btcusdt/c/btc-sess-0002"
+                elif "/g/g-p-22223333-solusdt/project" in self.url:
+                    self.url = "https://chatgpt.com/g/g-p-22223333-solusdt/c/sol-thread-9999"
                 elif self.url == "https://chatgpt.com/":
                     self.url = "https://chatgpt.com/c/sol-thread-9999"
                 return {"ok": True, "sent": True}
@@ -353,11 +368,13 @@ def test_desktop_tab_bridge_per_symbol_threads_and_rpc(tmp_path):
         st = asyncio.run(fetch_desktop_chatgpt_status(db_file))
         assert st["logged_in"] is True
 
-        # 1. SOLUSDT creates its own session and persists in SQLite
+        # 1. SOLUSDT auto-creates its own Project + session and persists in SQLite
         res = asyncio.run(ask_desktop_chatgpt(symbol="SOLUSDT", prompt="Analyze SOL", timeout_seconds=10.0, db_path=db_file))
         assert res["ok"] is True
-        assert res["conversation_url"] == "https://chatgpt.com/c/sol-thread-9999"
-        assert threads.get("SOLUSDT") == "https://chatgpt.com/c/sol-thread-9999"
+        assert res["project_created"] is True
+        assert res["project_url"] == "https://chatgpt.com/g/g-p-22223333-solusdt/project"
+        assert res["conversation_url"] == "https://chatgpt.com/g/g-p-22223333-solusdt/c/sol-thread-9999"
+        assert threads.get("SOLUSDT") == "https://chatgpt.com/g/g-p-22223333-solusdt/c/sol-thread-9999"
 
         # 2. BTCUSDT hits conversation length limit on old session -> auto-rotates into a new session inside its Project!
         threads.record("BTCUSDT", "https://chatgpt.com/g/g-p-12345678-btcusdt/c/btc-sess-0001")
@@ -385,6 +402,11 @@ def test_desktop_tab_bridge_per_symbol_threads_and_rpc(tmp_path):
             )
             assert put_proj.status_code == 200
             assert put_proj.json()["entry"]["project_url"] == "https://chatgpt.com/g/g-p-99999999-solusdt/project"
+
+            auto_proj = client.post("/api/chatgpt-web/threads/AVAXUSDT/project/auto")
+            assert auto_proj.status_code == 200
+            assert auto_proj.json()["result"]["created"] is True
+            assert auto_proj.json()["entry"]["project_url"] == "https://chatgpt.com/g/g-p-aaaa1111-avaxusdt/project"
 
             clr = client.delete("/api/chatgpt-web/threads/SOLUSDT?keep_project=false")
             assert clr.status_code == 200

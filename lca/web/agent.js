@@ -2,8 +2,6 @@
 // AI Agent UI backed by the integrated Desktop ChatGPT tab (per-symbol isolated sessions, no Playwright).
 
 const agentState = {
-  mode: "signal",
-  signalBridgeId: "",
   desktopTabActive: false,
   desktopTabLoggedIn: false,
   desktopThreads: {},
@@ -39,28 +37,10 @@ function hasDesktopChatGPTTab() {
   return Boolean(window.pywebview?.api && typeof window.pywebview.api.focus_chatgpt === "function");
 }
 
-function setAgentMode(mode, {focus = false} = {}) {
-  agentState.mode = mode === "qa" ? "qa" : "signal";
-  const isSignal = agentState.mode === "signal";
-  const tabSig = $("agent-tab-signal");
-  const tabQa = $("agent-tab-qa");
-  if (tabSig) {
-    tabSig.setAttribute("aria-selected", String(isSignal));
-    tabSig.tabIndex = isSignal ? 0 : -1;
-  }
-  if (tabQa) {
-    tabQa.setAttribute("aria-selected", String(!isSignal));
-    tabQa.tabIndex = isSignal ? -1 : 0;
-  }
-  if ($("agent-panel-signal")) $("agent-panel-signal").hidden = !isSignal;
-  if ($("agent-panel-qa")) $("agent-panel-qa").hidden = isSignal;
-  if (focus) (isSignal ? tabSig : tabQa)?.focus();
-}
-
 function setAutoButtonsDisabled(busy) {
   const canRun = agentState.desktopTabActive;
-  if ($("agent-signal-auto-btn")) $("agent-signal-auto-btn").disabled = busy || !canRun;
   if ($("agent-qa-auto-btn")) $("agent-qa-auto-btn").disabled = busy || !canRun;
+  if ($("agent-sync-projects-btn")) $("agent-sync-projects-btn").disabled = busy || !canRun;
 }
 
 function renderDesktopStatus(info) {
@@ -68,6 +48,7 @@ function renderDesktopStatus(info) {
   agentState.desktopTabActive = Boolean(desk?.available);
   agentState.desktopTabLoggedIn = Boolean(desk?.logged_in);
   agentState.desktopThreads = info?.threads || desk?.threads || {};
+  agentState.desktopWatchlist = Array.isArray(info?.watchlist) ? info.watchlist : [];
   agentState.desktopCurrentUrl = desk?.url || "";
 
   const badge = $("agent-desktop-badge");
@@ -76,9 +57,10 @@ function renderDesktopStatus(info) {
       badge.className = "badge blocked";
       badge.textContent = "Chưa mở Desktop App (Tab ChatGPT)";
     } else if (agentState.desktopTabLoggedIn) {
+      const projCount = Object.values(agentState.desktopThreads).filter((t) => Boolean(t?.project_url)).length;
       const n = Object.keys(agentState.desktopThreads).length;
       badge.className = "badge done";
-      badge.textContent = `Tab ChatGPT đã đăng nhập ✓ (${n} mã có session riêng)`;
+      badge.textContent = `Tab ChatGPT đã đăng nhập ✓ (${projCount} Project · ${n} mã có session)`;
     } else {
       badge.className = "badge blocked";
       badge.textContent = "Tab ChatGPT đang mở · Hãy đăng nhập 1 lần";
@@ -88,18 +70,26 @@ function renderDesktopStatus(info) {
     $("agent-focus-tab-btn").textContent = hasDesktopChatGPTTab() ? "Chuyển sang Tab ChatGPT" : "Mở Tab ChatGPT";
   }
   setAutoButtonsDisabled(agentState.autoJobActive);
-  renderSymbolThreads(agentState.desktopThreads);
+  renderSymbolThreads(agentState.desktopThreads, agentState.desktopWatchlist);
 }
 
-function renderSymbolThreads(threads) {
+function renderSymbolThreads(threads, watchlist = []) {
   const host = $("agent-threads-list");
   if (!host) return;
-  const entries = Object.entries(threads || {});
+  const merged = new Map();
+  for (const sym of watchlist || []) {
+    const k = String(sym || "").trim().toUpperCase();
+    if (k) merged.set(k, (threads && threads[k]) || { symbol: k, project_name: `LCA - ${k}`, project_url: null, active_session_url: null, session_index: 1, turns_in_session: 0, total_turns: 0, rotated_count: 0 });
+  }
+  for (const [sym, item] of Object.entries(threads || {})) {
+    merged.set(sym, item);
+  }
+  const entries = Array.from(merged.entries());
   if (!entries.length) {
     host.replaceChildren(
       el(
         "p",
-        "Chưa có Project/Session nào trong DB. Khi chạy phân tích hoặc hỏi đáp cho một mã, hệ thống sẽ tự lưu session riêng trong SQLite (bạn cũng có thể gắn URL Project ChatGPT riêng cho từng mã).",
+        "Chưa có Project/Session nào trong DB. Khi chạy phân tích hoặc hỏi đáp cho một mã, hệ thống sẽ tự tạo Project ChatGPT riêng và lưu session trong SQLite.",
         "panel-note",
       ),
     );
@@ -112,15 +102,35 @@ function renderSymbolThreads(threads) {
         const hasProject = Boolean(item.project_url);
         const projBadge = hasProject
           ? el("span", `${item.project_name || sym} ✓`, "badge done")
-          : el("span", "Chưa gắn Project", "badge");
+          : el("span", "Chưa có Project", "badge blocked");
         const sessTxt = item.active_session_url
           ? `Session #${item.session_index || 1} (đang dùng)`
           : `Chờ tạo Session #${item.session_index || 1}`;
         const turnsTxt = `${item.turns_in_session || 0} / ${item.total_turns || 0}`;
         const rotTxt = item.rotated_count ? `${item.rotated_count} lần` : "0";
         const actions = el("div", null, "controls");
+        if (!hasProject) {
+          actions.append(
+            button("Tạo Project", async () => {
+              status("agent-status", `Đang tự động tạo Project 'LCA - ${sym}' trên Tab ChatGPT…`);
+              try {
+                const res = await api(`chatgpt-web/threads/${encodeURIComponent(sym)}/project/auto`, "POST");
+                const created = res?.result?.created;
+                status(
+                  "agent-status",
+                  created
+                    ? `Đã tạo mới Project 'LCA - ${sym}' trên ChatGPT và lưu vào SQLite DB.`
+                    : `Đã liên kết Project sẵn có 'LCA - ${sym}' từ ChatGPT vào SQLite DB.`,
+                );
+                await loadAgentBridge();
+              } catch (err) {
+                status("agent-status", err.message, true);
+              }
+            }, "primary btn-xs"),
+          );
+        }
         actions.append(
-          button("Gắn Project", async () => {
+          button(hasProject ? "Đổi URL" : "Gắn URL", async () => {
             const suggested = (agentState.desktopCurrentUrl || "").includes("/g/g-p-")
               ? agentState.desktopCurrentUrl
               : (item.project_url || "");
@@ -157,77 +167,6 @@ function renderSymbolThreads(threads) {
   );
 }
 
-function renderSignalPrepareSummary(prep) {
-  const host = $("agent-signal-prep-meta");
-  if (!host || !prep) return;
-  const plans = Object.entries(prep.eligible_plans || {});
-  const nodes = [
-    definitions([
-      ["Mã phân tích", prep.symbol],
-      ["Regime hiện tại", `${prep.regime?.regime || "—"} (Tradable: ${prep.regime?.tradable ? "Có" : "Không"})`],
-      ["Kịch bản đạt lọc", plans.length ? `${plans.length} kịch bản` : "0 (Deterministic chặn / đứng ngoài)"],
-      ["Hạn hiệu lực", prep.expires_at ? time(prep.expires_at) : "—"],
-    ]),
-  ];
-  if (plans.length) {
-    nodes.push(
-      table(
-        ["Kịch bản", "Chiều", "Entry", "SL", "TP1", "TP", "R/R"],
-        plans.map(([pid, p]) => [
-          pid,
-          el("span", p.direction, `badge ${dirBadgeCls(p.direction)}`),
-          price(p.entry),
-          price(p.stop),
-          p.tp1 != null ? price(p.tp1) : "—",
-          price(p.target),
-          dec(p.risk_reward, 2),
-        ]),
-      ),
-    );
-  } else if (prep.deterministic_blocks?.length) {
-    nodes.push(el("div", `Lưu ý lọc Deterministic: ${prep.deterministic_blocks.join(" · ")}`, "notice-strip"));
-  }
-  host.replaceChildren(...nodes);
-}
-
-function renderAgentSignalResult(result) {
-  const host = $("agent-signal-result");
-  if (!host) return;
-  const nodes = [];
-  const d = result.decision || {};
-  const expired = d.direction !== "NO TRADE" && d.expires_at != null && Date.now() >= d.expires_at;
-  if (d.direction === "LONG" || d.direction === "SHORT") {
-    const bar = el("div", null, "agent-action-bar");
-    const info = el(
-      "span",
-      expired
-        ? "Tín hiệu đã hết hạn — không thể mở lệnh mới."
-        : `Tín hiệu ${result.symbol} (${d.direction}) đã được khóa giá từ dữ liệu Python thật.`,
-    );
-    const openBtn = button(
-      "Mở vị thế trên Bot Trader",
-      async () => {
-        openBtn.disabled = true;
-        status("agent-signal-status", "Đang kiểm tra & mở vị thế trên Bot Trader…");
-        try {
-          await api("trader/open/" + encodeURIComponent(result.id), "POST");
-          status("agent-signal-status", `Đã mở vị thế ${result.symbol} (${d.direction}) trên Bot Trader.`);
-        } catch (err) {
-          status("agent-signal-status", err.message, true);
-        } finally {
-          openBtn.disabled = false;
-        }
-      },
-      "",
-    );
-    if (expired) openBtn.disabled = true;
-    bar.append(info, openBtn);
-    nodes.push(bar);
-  }
-  nodes.push(...analysisResult(result));
-  host.replaceChildren(...nodes);
-}
-
 function stopAutoPolling() {
   if (agentState.autoTimer) {
     clearTimeout(agentState.autoTimer);
@@ -246,8 +185,7 @@ function renderAutoJob(job) {
     badge.className = `badge ${badgeCls}`;
   }
   if ($("agent-auto-title")) {
-    $("agent-auto-title").textContent =
-      job.mode === "qa" ? `Hỏi đáp tự động (${job.symbol})` : `Phân tích tín hiệu tự động (${job.symbol})`;
+    $("agent-auto-title").textContent = `Hỏi đáp tự động (${job.symbol})`;
   }
   if ($("agent-auto-msg")) {
     $("agent-auto-msg").textContent = job.message || "";
@@ -255,41 +193,11 @@ function renderAutoJob(job) {
   const terminal = AUTO_TERMINAL_STATES.has(job.status);
   if ($("agent-auto-cancel-btn")) $("agent-auto-cancel-btn").hidden = terminal;
   setAutoButtonsDisabled(!terminal);
-  if (job.mode === "signal" && job.prep) {
-    agentState.signalBridgeId = job.prep.bridge_id || "";
-    renderSignalPrepareSummary(job.prep);
-  }
 }
 
 async function handleAutoJobDone(job) {
   stopAutoPolling();
   setAutoButtonsDisabled(false);
-  if (job.mode === "signal") {
-    if (job.status === "completed" && job.result) {
-      agentState.signalBridgeId = "";
-      if ($("agent-json-fix-box")) $("agent-json-fix-box").hidden = true;
-      renderAgentSignalResult(job.result);
-      const notiMsg = notification(job.result.notification);
-      status(
-        "agent-signal-status",
-        `Đã tự động nhận phản hồi từ Tab ChatGPT, chốt ${job.result.decision?.direction || "NO TRADE"} và lưu vào Lịch sử.${notiMsg ? " " + notiMsg : ""}`,
-      );
-      await loadAgentBridge();
-    } else if (job.status === "needs_manual_fix") {
-      if ($("agent-json-fix-box")) $("agent-json-fix-box").hidden = false;
-      if ($("agent-signal-response")) $("agent-signal-response").value = job.raw_response || "";
-      if ($("agent-signal-apply-btn")) $("agent-signal-apply-btn").disabled = !agentState.signalBridgeId;
-      status(
-        "agent-signal-apply-status",
-        `${job.error || "JSON chưa hợp lệ"} — Bạn có thể chỉnh trực tiếp JSON bên trên rồi bấm "Kiểm chứng JSON & Chốt tín hiệu".`,
-        true,
-      );
-    } else if (job.status === "failed") {
-      status("agent-signal-status", job.error || job.message || "Phiên tự động thất bại", true);
-    }
-    return;
-  }
-
   if (job.mode === "qa") {
     if (job.status === "completed") {
       status("agent-qa-status", "Đã nhận câu trả lời từ Tab ChatGPT và tự động lưu vào Nhật ký AI Agent.");
@@ -359,30 +267,6 @@ async function pollAutoJob(jobId) {
   }
 }
 
-async function startAutoSignal(event) {
-  if (event) event.preventDefault();
-  const sym = ($("agent-signal-symbol")?.value || "BTCUSDT").trim().toUpperCase();
-  const notify = Boolean($("agent-signal-auto-notify")?.checked);
-  if ($("agent-signal-notify")) $("agent-signal-notify").checked = notify;
-  if ($("agent-json-fix-box")) $("agent-json-fix-box").hidden = true;
-  $("agent-signal-result")?.replaceChildren();
-  status("agent-signal-apply-status", "");
-  status("agent-signal-status", `Đang lấy dữ liệu thật ${sym} & gửi sang session riêng trên Tab ChatGPT…`);
-  setAutoButtonsDisabled(true);
-  try {
-    const job = await api("chatgpt-web/auto/signal", "POST", {symbol: sym, notify});
-    agentState.autoJobId = job.id;
-    agentState.autoJobActive = true;
-    agentState.autoPollFailures = 0;
-    renderAutoJob(job);
-    pollAutoJob(job.id);
-  } catch (err) {
-    agentState.autoJobActive = false;
-    setAutoButtonsDisabled(false);
-    status("agent-signal-status", err.message, true);
-  }
-}
-
 async function startAutoQa(event) {
   if (event) event.preventDefault();
   const sym = ($("agent-qa-symbol")?.value || "BTCUSDT").trim().toUpperCase();
@@ -432,32 +316,6 @@ async function cancelAutoJob() {
     status("agent-status", err.message, true);
   } finally {
     if (btn) btn.disabled = false;
-  }
-}
-
-async function applyFixedSignal(event) {
-  if (event) event.preventDefault();
-  if (!agentState.signalBridgeId) return;
-  const rawResponse = ($("agent-signal-response")?.value || "").trim();
-  if (!rawResponse) return;
-  const btn = $("agent-signal-apply-btn");
-  if (btn) btn.disabled = true;
-  status("agent-signal-apply-status", "Đang kiểm chứng JSON & khóa mức giá Python…");
-  try {
-    const res = await api("chatgpt-web/signal/apply", "POST", {
-      bridge_id: agentState.signalBridgeId,
-      raw_response: rawResponse,
-      notify: Boolean($("agent-signal-notify")?.checked),
-    });
-    agentState.signalBridgeId = "";
-    if ($("agent-json-fix-box")) $("agent-json-fix-box").hidden = true;
-    renderAgentSignalResult(res);
-    const notiMsg = notification(res.notification);
-    status("agent-signal-status", `Đã chốt quyết định ${res.decision?.direction || "NO TRADE"}.${notiMsg ? " " + notiMsg : ""}`);
-  } catch (err) {
-    status("agent-signal-apply-status", err.message, true);
-  } finally {
-    if (btn) btn.disabled = !agentState.signalBridgeId;
   }
 }
 
@@ -523,54 +381,15 @@ function syncDefaultAiButton(activeProvider) {
   }
 }
 
-function renderAgentAutomationStatus(sysSettings, autoData, turns) {
-  const summaryEl = $("agent-automation-summary");
-  const scopeEl = $("agent-auto-scope");
-  const turnsEl = $("agent-recent-turns");
-  if (scopeEl && sysSettings?.ai_periodic_scope) scopeEl.value = sysSettings.ai_periodic_scope;
-  if (summaryEl) {
-    const providerLabel = sysSettings?.active_ai_model || autoData?.active_ai_model || "Deterministic Core";
-    const isAutoOn = (sysSettings?.ai_provider || autoData?.ai_provider) === "chatgpt_web";
-    const interval = autoData?.interval_seconds || sysSettings?.monitor_interval_seconds || 600;
-    const nextTxt = autoData?.next_cycle_at ? ` · Lần quét kế tiếp: ${time(autoData.next_cycle_at)}` : "";
-    summaryEl.textContent =
-      `AI mặc định: ${providerLabel}${isAutoOn ? " (Đang bật)" : " (Chưa bật chatgpt_web)"} · Chu kỳ quét: ${Math.round(interval / 60)} phút (${interval}s)${nextTxt}`;
-  }
-  if (turnsEl) {
-    const list = Array.isArray(turns) ? turns : [];
-    if (!list.length) {
-      turnsEl.replaceChildren(el("p", "Chưa có lượt gọi AI Agent nào được ghi nhận.", "panel-note"));
-    } else {
-      turnsEl.replaceChildren(
-        table(
-          ["Mã", "Provider", "Vai trò", "Nguồn", "Thời gian", "Kết quả"],
-          list.map((t) => [
-            t.symbol,
-            t.provider,
-            t.role,
-            t.source,
-            time(t.started_at),
-            el("span", t.success ? "Thành công" : "Lỗi", `badge ${t.success ? "done" : "error"}`),
-          ]),
-        ),
-      );
-    }
-  }
-}
-
 async function loadAgentBridge() {
   renderQaPresets();
-  setAgentMode(agentState.mode);
   try {
-    const [webStatus, sysSettings, autoData, turns] = await Promise.all([
+    const [webStatus, sysSettings] = await Promise.all([
       api("chatgpt-web/status"),
       api("settings").catch(() => null),
-      api("automation").catch(() => null),
-      api("agent/turns?limit=12").catch(() => []),
     ]);
     renderDesktopStatus(webStatus);
     if (sysSettings) syncDefaultAiButton(sysSettings.ai_provider);
-    renderAgentAutomationStatus(sysSettings, autoData, turns);
   } catch (err) {
     status("agent-status", err.message, true);
   }
@@ -586,29 +405,31 @@ async function loadAgentBridge() {
   }
 }
 
-$("agent-tab-signal")?.addEventListener("click", () => setAgentMode("signal"));
-$("agent-tab-qa")?.addEventListener("click", () => setAgentMode("qa"));
-for (const tabId of ["agent-tab-signal", "agent-tab-qa"]) {
-  $(tabId)?.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
-      event.preventDefault();
-      setAgentMode(agentState.mode === "signal" ? "qa" : "signal", {focus: true});
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      setAgentMode("signal", {focus: true});
-    } else if (event.key === "End") {
-      event.preventDefault();
-      setAgentMode("qa", {focus: true});
-    }
-  });
-}
-
 $("agent-focus-tab-btn")?.addEventListener("click", async () => {
   if (hasDesktopChatGPTTab()) {
     await window.pywebview.api.focus_chatgpt();
     return;
   }
   status("agent-status", "Hãy mở ứng dụng Desktop (`.venv/bin/python -m lca.cockpit_desktop`) để dùng Tab ChatGPT tích hợp.", true);
+});
+
+$("agent-sync-projects-btn")?.addEventListener("click", async () => {
+  const btn = $("agent-sync-projects-btn");
+  if (btn) btn.disabled = true;
+  status("agent-status", "Đang tự động tạo Project ChatGPT cho toàn bộ danh mục theo dõi (có thể mất 10–30 giây)…");
+  try {
+    const res = await api("chatgpt-web/projects/sync", "POST");
+    status(
+      "agent-status",
+      `Hoàn tất đồng bộ Project: tạo mới ${res.created_count}, liên kết sẵn ${res.reused_count}, lỗi ${res.failed_count}.`,
+      res.failed_count > 0,
+    );
+    await loadAgentBridge();
+  } catch (err) {
+    status("agent-status", err.message, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 });
 
 $("agent-threads-refresh-btn")?.addEventListener("click", () => loadAgentBridge());
@@ -653,39 +474,6 @@ $("agent-set-default-btn")?.addEventListener("click", async () => {
   }
 });
 
-$("agent-auto-scope")?.addEventListener("change", async (event) => {
-  const sel = event.target;
-  sel.disabled = true;
-  status("agent-status", "Đang cập nhật phạm vi gọi AI trong vòng quét tự động…");
-  try {
-    await api("settings", "PUT", {ai_periodic_scope: sel.value});
-    if (typeof connection === "function") connection();
-    await loadAgentBridge();
-    status("agent-status", "Đã lưu phạm vi gọi AI tự động.");
-  } catch (err) {
-    status("agent-status", err.message, true);
-  } finally {
-    sel.disabled = false;
-  }
-});
-
-$("agent-trigger-cycle-btn")?.addEventListener("click", async () => {
-  const btn = $("agent-trigger-cycle-btn");
-  if (btn) btn.disabled = true;
-  status("agent-status", "Đang kích hoạt vòng quét tự động ngay…");
-  try {
-    const res = await api("automation/run-now", "POST");
-    status("agent-status", `${res.detail}. Theo dõi kết quả chi tiết ở tab Tín hiệu.`);
-    await loadAgentBridge();
-  } catch (err) {
-    status("agent-status", err.message, true);
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-});
-
-$("agent-signal-form")?.addEventListener("submit", startAutoSignal);
 $("agent-qa-form")?.addEventListener("submit", startAutoQa);
 $("agent-auto-cancel-btn")?.addEventListener("click", cancelAutoJob);
-$("agent-signal-apply-form")?.addEventListener("submit", applyFixedSignal);
 window.addEventListener("pywebviewready", () => loadAgentBridge());
