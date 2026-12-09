@@ -19,7 +19,23 @@ from .sleeves import active_sleeve_symbols, compute_sleeve_metrics, sleeve_for_s
 ENTRY_INTERVAL_MS = INTERVALS["15m"]
 DISLOCATED_MAX_AGE_MS = 2 * ENTRY_INTERVAL_MS
 TP1_CLOSE_RATIO = 0.5
+TP1_PROFIT_LOCK_RATIO = 0.4
+TP2_HALFWAY_RATIO = 0.5
 EXCHANGE_RECHECK_SECONDS = 5.0
+
+
+def tp1_profit_lock_stop(pos: dict, *, mark: float | None = None) -> float:
+    """Compute Stage-1 post-TP1 stop: lock 40% of Entry->TP1 gain, falling back to Entry if mark pulled back."""
+    entry = float(pos["entry"])
+    tp1 = pos.get("tp1")
+    sign = 1 if pos["direction"] == "LONG" else -1
+    if isinstance(tp1, (int, float)) and not isinstance(tp1, bool) and isfinite(tp1):
+        tp1_f = float(tp1)
+        if sign * (tp1_f - entry) > 0:
+            locked = round(entry + TP1_PROFIT_LOCK_RATIO * (tp1_f - entry), 8)
+            if mark is None or sign * (float(mark) - locked) > 0:
+                return locked
+    return entry
 RISK_PROFILES = {
     "safe": {"label": "An toàn", "max_risk_pct": 0.75, "max_leverage": 2.0, "scale": 0.75},
     "balanced": {"label": "Cân bằng", "max_risk_pct": 1.5, "max_leverage": 3.0, "scale": 1.0},
@@ -296,7 +312,7 @@ class Trader:
         return await self._handle_tp1_hit(pos, settings=settings, move_stop=False) or pos
 
     async def _retry_breakeven(self, pos, mark, settings=None):
-        """After TP1, finish a stop move that failed. Returns (position, closed)."""
+        """After TP1, finish a Stage-1 profit-lock/breakeven stop move that failed. Returns (position, closed)."""
         if (self.broker.mode == "paper" or not pos.get("tp1_hit") or pos.get("initial_stop") is None
                 or not isclose(float(pos["stop"]), float(pos["initial_stop"]))
                 or not self._due(("stop", pos["id"]))):
@@ -309,20 +325,70 @@ class Trader:
                 pos["id"], mark, "SL", settings=settings,
                 trigger_note="Giá đã về điểm vào khi SL hòa vốn chưa đặt được",
             )
+        target_stop = tp1_profit_lock_stop(pos, mark=mark)
         try:
-            moved = await self.broker.move_stop(pos, entry)
+            moved = await self.broker.move_stop(pos, target_stop)
         except DataError as exc:
-            self._report_once(("stop", pos["id"]), pos["symbol"], f"Vẫn chưa dời được SL lên hòa vốn: {exc}")
+            self._report_once(("stop", pos["id"]), pos["symbol"], f"Vẫn chưa dời được SL khóa lãi sau TP1: {exc}")
             return pos, None
+        new_stop_val = float(moved["stop"])
+        rem_risk = 0.0 if sign * (new_stop_val - entry) >= 0 else round(abs(entry - new_stop_val) * float(pos["quantity"]), 2)
         updated = self.store.update_position_stop(
-            pos["id"], stop=moved["stop"], sl_order_id=moved.get("sl_order_id"),
-            risk_amount=round(abs(entry - float(moved["stop"])) * float(pos["quantity"]), 2),
+            pos["id"], stop=new_stop_val, sl_order_id=moved.get("sl_order_id"),
+            risk_amount=rem_risk,
         )
         self.invalidate_cache()
-        self.store.add_log(pos["symbol"], "TRADER", f"Đã dời SL về {float(moved['stop']):g} sau khi thử lại")
+        self.store.add_log(pos["symbol"], "TRADER", f"Đã dời SL khóa lãi về {new_stop_val:g} sau khi thử lại")
         for warning in moved.get("warnings") or ():
             self.store.add_log(pos["symbol"], "RISK", warning, level="WARN")
         return {**pos, **updated}, None
+
+    async def _maybe_trail_stop_to_tp1(self, pos, mark: float, settings=None):
+        """Stage-2 trailing stop: once mark passes 50% of TP1->TP2, move SL to TP1 to lock full TP1 gain."""
+        if not pos.get("tp1_hit") or pos.get("tp1") is None or pos.get("target") is None:
+            return pos
+        sign = 1 if pos["direction"] == "LONG" else -1
+        tp1 = float(pos["tp1"])
+        target = float(pos["target"])
+        cur_stop = float(pos["stop"])
+        if sign * (target - tp1) <= 0:
+            return pos
+        # Already at or beyond TP1
+        tol = max(1e-8, abs(tp1) * 1e-6)
+        if sign * (tp1 - cur_stop) <= tol:
+            return pos
+        trigger_mark = tp1 + TP2_HALFWAY_RATIO * (target - tp1)
+        passed_halfway = (mark >= trigger_mark) if sign > 0 else (mark <= trigger_mark)
+        if not passed_halfway or sign * (mark - tp1) <= 0:
+            return pos
+        if self.broker.mode != "paper" and not self._due(("trail_tp1", pos["id"])):
+            return pos
+        try:
+            moved = await self.broker.move_stop(pos, tp1)
+        except DataError as exc:
+            self._report_once(("trail_tp1", pos["id"]), pos["symbol"], f"Chưa dời được SL lên TP1 ({tp1:g}): {exc}")
+            return pos
+        new_stop = float(moved["stop"])
+        updated = self.store.update_position_stop(
+            pos["id"], stop=new_stop, sl_order_id=moved.get("sl_order_id"), risk_amount=0.0,
+        )
+        self.invalidate_cache()
+        self.store.add_log(
+            pos["symbol"],
+            "TRADER",
+            f"Trailing SL bậc 2: giá đã vượt 50% đoạn TP1→TP2 (@ {mark:g}), dời SL {cur_stop:g} → {new_stop:g} (TP1) để khóa lãi",
+        )
+        for warning in moved.get("warnings") or ():
+            self.store.add_log(pos["symbol"], "RISK", warning, level="WARN")
+        if self.telegram and settings and hasattr(self.telegram, "sl_trailed_to_tp1"):
+            await self.telegram.sl_trailed_to_tp1(
+                settings,
+                {**pos, **updated},
+                old_stop=cur_stop,
+                new_stop=new_stop,
+                mark_price=mark,
+            )
+        return {**pos, **updated}
 
     async def _flush_pending_order_cleanups(self):
         cancel_fn = getattr(self.broker, "_cancel_algo_or_legacy_order", None)
@@ -1045,22 +1111,39 @@ class Trader:
         entry_fee_part = float(pos["entry_fee"]) * (closed_qty / qty)
         tp1_realized_pnl = cash_return - closed_margin - entry_fee_part
 
-        # Paper has no venue order, so breakeven applies at once. Testnet/live keep the old stop
-        # in the ledger unless the replacement has been verified on Binance.
-        new_stop = float(pos["entry"]) if self.broker.mode == "paper" else old_stop
+        # Stage 1 after TP1: move SL into profit-lock zone (40% of Entry->TP1) with safe buffer.
+        # Paper applies immediately; testnet/live only update the ledger after Binance verifies the new SL.
+        target_stop = tp1_profit_lock_stop(pos, mark=pos.get("mark_price"))
+        if sign * (target_stop - old_stop) <= 0:
+            target_stop = old_stop
+        new_stop = target_stop if self.broker.mode == "paper" else old_stop
         new_sl_order_id = None
         move_warnings = []
-        if self.broker.mode != "paper" and move_stop:
+        if self.broker.mode != "paper" and move_stop and target_stop != old_stop:
             self._exchange_checks[("stop", pos["id"])] = time.monotonic()
             try:
-                moved = await self.broker.move_stop(pos, float(pos["entry"]))
+                moved = await self.broker.move_stop(pos, target_stop)
                 new_stop = float(moved["stop"])
                 new_sl_order_id = moved.get("sl_order_id")
                 move_warnings.extend(moved.get("warnings") or [])
             except DataError as exc:
-                move_warnings.append(f"Không dời được SL lên Breakeven; giữ SL cũ {old_stop:g}: {exc}")
+                # If profit-lock stop was too close to current mark (-2021), fall back to Entry (breakeven).
+                entry_val = float(pos["entry"])
+                if target_stop != entry_val and sign * (entry_val - old_stop) > 0:
+                    try:
+                        moved = await self.broker.move_stop(pos, entry_val)
+                        new_stop = float(moved["stop"])
+                        new_sl_order_id = moved.get("sl_order_id")
+                        move_warnings.extend(moved.get("warnings") or [])
+                    except DataError as exc2:
+                        move_warnings.append(f"Không dời được SL khóa lãi/hòa vốn; giữ SL cũ {old_stop:g}: {exc2}")
+                else:
+                    move_warnings.append(f"Không dời được SL khóa lãi; giữ SL cũ {old_stop:g}: {exc}")
 
-        remaining_risk_amount = round(abs(float(pos["entry"]) - new_stop) * remaining_qty, 2)
+        remaining_risk_amount = (
+            0.0 if sign * (new_stop - float(pos["entry"])) >= 0
+            else round(abs(float(pos["entry"]) - new_stop) * remaining_qty, 2)
+        )
         now_ms = time.time_ns() // 1_000_000
         mark_at = pos.get("mark_event_at_live")
         hit_at = int(mark_at) if isinstance(mark_at, int) and mark_at >= int(pos["opened_at"]) else now_ms
@@ -1370,6 +1453,7 @@ class Trader:
         pos, closed = await self._retry_breakeven(pos, mark, settings=settings)
         if closed is not None:
             return None, closed
+        pos = await self._maybe_trail_stop_to_tp1(pos, mark, settings=settings)
         closed = await self._evaluate_position_intervention(pos, settings=settings)
         return (None, closed) if closed is not None else (pos, None)
 

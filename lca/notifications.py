@@ -547,7 +547,14 @@ class Telegram:
         pnl_label = "Lãi TP1" if pnl_val >= 0 else "Lỗ TP1"
         res_emoji = "🟢" if pnl_val >= 0 else "🔴"
         wallet_cash = self._wallet_cash(cash_after, pos=pos)
-        sl_note = "(Breakeven)" if new_stop != old_stop else "(giữ nguyên)"
+        entry_val = float(pos.get("entry") or 0.0)
+        sign = 1 if direction == "LONG" else -1
+        if new_stop == old_stop:
+            sl_note = "(giữ nguyên)"
+        elif entry_val > 0 and sign * (float(new_stop) - entry_val) > 0:
+            sl_note = "(Khóa lãi)"
+        else:
+            sl_note = "(Breakeven)"
 
         lines = [
             f"🏁 <b>{mode_title}</b> - {escape(symbol)} | {escape(direction)} {dot}",
@@ -576,7 +583,13 @@ class Telegram:
         if reason == "TP":
             action_label = "Chốt lời (Chốt hết TP2)" if has_tp1 else "Chốt lời (Chốt hết)"
         elif reason == "SL":
-            action_label = "Cắt lỗ (Hòa vốn sau TP1)" if tp1_hit else "Cắt lỗ (SL)"
+            net_check = float(pos.get("realized_pnl") or 0.0)
+            if tp1_hit and net_check > 0:
+                action_label = "Chốt lãi bảo vệ (Trailing SL sau TP1)"
+            elif tp1_hit:
+                action_label = "Cắt lỗ (Hòa vốn sau TP1)"
+            else:
+                action_label = "Cắt lỗ (SL)"
         elif reason == "OPPOSITE_SIGNAL":
             action_label = "Đóng lệnh (Tín hiệu đảo chiều)"
         elif reason == "REGIME_DISLOCATED":
@@ -623,6 +636,21 @@ class Telegram:
         ]
         if wallet_cash is not None:
             lines.append(f"💼 <b>TỔNG VÍ:</b> <code>{_fmt_money_unit(wallet_cash)}</code>")
+        return "\n".join(lines)
+
+    def format_sl_trailed_to_tp1(self, pos, *, old_stop, new_stop, mark_price=None):
+        symbol = str(pos["symbol"])
+        direction = pos["direction"]
+        dot = _dir_dot(direction)
+        mode_title = self._trade_mode_title(pos)
+        lines = [
+            f"🔒 <b>{mode_title}</b> - {escape(symbol)} | {escape(direction)} {dot}",
+            "🟢 <b>Dời SL lên TP1 (Khóa lãi)</b>",
+            "",
+            f"• Giá hiện tại: <code>{_fmt_price(mark_price)}</code>",
+            f"• SL cũ: <code>{_fmt_price(old_stop)}</code> -&gt; SL mới: <code>{_fmt_price(new_stop)}</code> (TP1)",
+            f"• Mục tiêu TP2: <code>{_fmt_price(pos.get('target'))}</code>",
+        ]
         return "\n".join(lines)
 
     async def analysis(self, settings, result, *, dedup: bool = True):
@@ -713,6 +741,12 @@ class Telegram:
         )
         return await self._publish_tracked_trade(
             settings, pos, event_type="TP1_HIT", source_id=f"{pos['id']}:tp1", text=text, dedup=dedup,
+        )
+
+    async def sl_trailed_to_tp1(self, settings, pos, *, old_stop, new_stop, mark_price=None, dedup: bool = True):
+        text = self.format_sl_trailed_to_tp1(pos, old_stop=old_stop, new_stop=new_stop, mark_price=mark_price)
+        return await self._publish_tracked_trade(
+            settings, pos, event_type="SL_TRAIL_TP1", source_id=f"{pos['id']}:trail_tp1", text=text, dedup=dedup,
         )
 
     async def paper_trade_closed(self, settings, pos, *, cash_after=None, dedup: bool = True):

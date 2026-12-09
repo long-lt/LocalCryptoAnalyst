@@ -237,7 +237,8 @@ def test_full_paper_lifecycle_notifications_tp1_partial_close_and_tp2_hit(tmp_pa
             assert len(enriched) == 1
             after_tp1 = store.get_position(pos["id"])
             assert after_tp1["tp1_hit"] == 1
-            assert after_tp1["stop"] == 99.6
+            # Stage-1 profit lock: SHORT entry=99.6, tp1=98.0 -> 99.6 - 0.4*(99.6 - 98.0) = 98.96
+            assert after_tp1["stop"] == pytest.approx(98.96)
             assert after_tp1["quantity"] == pytest.approx(init_qty * 0.5)
             assert after_tp1["tp1_closed_qty"] == pytest.approx(init_qty * 0.5)
             assert after_tp1["tp1_price"] == 98.0
@@ -275,7 +276,7 @@ def test_full_paper_lifecycle_notifications_tp1_partial_close_and_tp2_hit(tmp_pa
     # Partial TP1 must NEVER send CLOSED AT WIN/LOSS
     assert "Chốt lời TP1 (Chốt 1 phần)" in tp1_msg
     assert "CLOSED AT WIN" not in tp1_msg
-    assert "Breakeven" in tp1_msg
+    assert "Khóa lãi" in tp1_msg
     assert "TỔNG VÍ:" in tp1_msg
 
     assert "PAPER TRADE</b> - BTCUSDT | SHORT" in close_msg
@@ -318,10 +319,10 @@ def test_tp1_then_breakeven_sl_close_preserves_profit_and_funding_split(tmp_path
             pos = await trader.open_from_analysis(analysis_id, settings)
             # Advance quote clock before TP1 trigger so tp1_hit_at > opened_at within the 8h funding window
             binance.event_at = pos["opened_at"] + 20_000
-            # Hit TP1 -> moves SL to 100.0
+            # Hit TP1 -> Stage-1 profit lock moves SL to 100 + 0.4*(102 - 100) = 100.8
             await trader.sync_positions(settings)
             mid = store.get_position(pos["id"])
-            assert mid["tp1_hit"] == 1 and mid["stop"] == 100.0
+            assert mid["tp1_hit"] == 1 and mid["stop"] == pytest.approx(100.8)
 
             # Funding event before TP1 uses initial_quantity, funding event after TP1 uses remaining quantity
             t_before = mid["tp1_hit_at"] - 10_000
@@ -350,7 +351,7 @@ def test_tp1_then_breakeven_sl_close_preserves_profit_and_funding_split(tmp_path
 
     asyncio.run(exercise())
     assert "PAPER TRADE</b> - ETHUSDT | LONG" in sent[-1]
-    assert "🟢 <b>Cắt lỗ (Hòa vốn sau TP1) · CLOSED AT WIN</b>" in sent[-1]
+    assert "🟢 <b>Chốt lãi bảo vệ (Trailing SL sau TP1) · CLOSED AT WIN</b>" in sent[-1]
     assert "💼 <b>TỔNG VÍ:</b>" in sent[-1]
 
 

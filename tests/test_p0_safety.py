@@ -215,7 +215,8 @@ def test_tp1_wick_is_booked_without_the_mark_crossing(tmp_path, monkeypatch):
         return store.get_position(pos["id"])
 
     pos = asyncio.run(run())
-    assert pos["tp1_hit"] == 1 and pos["quantity"] == 0.5 and pos["stop"] == 100.0
+    # Stage-1 profit-lock after TP1: Entry(100) + 40% * (TP1(110) - 100) = 104.0
+    assert pos["tp1_hit"] == 1 and pos["quantity"] == 0.5 and pos["stop"] == pytest.approx(104.0)
 
 
 @pytest.mark.parametrize("mark_after,closed", [(105.0, False), (99.0, True)])
@@ -240,7 +241,36 @@ def test_failed_breakeven_move_is_retried(tmp_path, monkeypatch, mark_after, clo
     if closed:
         assert pos["status"] == "CLOSED" and venue.position_amt == 0.0
     else:
-        assert pos["status"] == "OPEN" and pos["stop"] == 100.0
+        assert pos["status"] == "OPEN" and pos["stop"] == pytest.approx(104.0)
+
+
+def test_two_stage_trailing_stop_moves_to_tp1_after_halfway_to_tp2(tmp_path, monkeypatch):
+    venue = Venue()
+    quotes = Quotes(111.0)
+    store, trader, signal = make_trader(tmp_path, monkeypatch, venue_broker(venue), quotes=quotes)
+
+    async def run():
+        # LONG: entry=100, stop=90, tp1=110, target=130 -> Stage-1 SL=104, Stage-2 trigger=120 -> SL=110 (TP1)
+        pos = await trader.open_from_analysis(signal(), force=True)
+        fill_tp1(venue, pos)
+        await trader.sync_positions()
+        stage1 = store.get_position(pos["id"])
+        assert stage1["tp1_hit"] == 1 and stage1["stop"] == pytest.approx(104.0)
+
+        # Mark moves to 118 (< 120 halfway): SL stays at 104
+        trader._exchange_checks.clear()
+        quotes.mark = 118.0
+        await trader.sync_positions()
+        assert store.get_position(pos["id"])["stop"] == pytest.approx(104.0)
+
+        # Mark moves to 121 (>= 120 halfway TP1->TP2): Stage-2 trails SL up to TP1 (110.0)
+        trader._exchange_checks.clear()
+        quotes.mark = 121.0
+        await trader.sync_positions()
+        return store.get_position(pos["id"])
+
+    stage2 = asyncio.run(run())
+    assert stage2["status"] == "OPEN" and stage2["stop"] == pytest.approx(110.0)
 
 
 class FlakyBroker:
